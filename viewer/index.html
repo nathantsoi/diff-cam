@@ -44,6 +44,14 @@
         <div id="variant-buttons" class="segmented-group"></div>
       </div>
 
+      <div class="field-group" role="group" aria-label="Display and G-code post units">
+        <span class="field-label">Units (GUI &amp; Post)</span>
+        <div class="segmented-group">
+          <button type="button" id="unit-mm-btn" class="btn btn-active" title="Metric display and G21 millimeter G-code post">mm (G21)</button>
+          <button type="button" id="unit-in-btn" class="btn" title="Imperial inch display and G20 inch G-code post">in (G20)</button>
+        </div>
+      </div>
+
       <div class="field-group" role="group" aria-label="Artifact downloads">
         <span class="field-label">Export to External Simulator / CNC</span>
         <div class="download-group">
@@ -118,8 +126,8 @@
             <select id="path-color-select" class="select-compact" aria-label="Toolpath color mode">
               <option value="chipload" selected="selected">Chip Load h_ex (Tight Fit)</option>
               <option value="engagement">Engagement a_e %D (Tight Fit)</option>
-              <option value="feedrate">Feedrate mm/s (Tight Fit)</option>
-              <option value="mrr">Inst. MRR mm³/s (Tight Fit)</option>
+              <option value="feedrate">Feedrate (Tight Fit)</option>
+              <option value="mrr">Inst. MRR (Tight Fit)</option>
               <option value="engaged_air">Engaged vs. Air-Cut</option>
               <option value="tool_number">Tool Number (Multi-Tool TAMP)</option>
               <option value="operation">Operation Sequence (Multi-Op TAMP)</option>
@@ -304,6 +312,14 @@
             </select>
           </label>
 
+          <label class="field-group" for="mach-output-units">
+            <span class="field-label">Machine Post Units (G20 / G21)</span>
+            <select id="mach-output-units" class="select-input select-highlight">
+              <option value="inch">Inch Machine Post — G20 (in, IPM)</option>
+              <option value="mm" selected="selected">Metric Machine Post — G21 (mm, mm/min)</option>
+            </select>
+          </label>
+
           <label class="field-group" for="mach-crib-mode">
             <span class="field-label">Available Tool Choices</span>
             <select id="mach-crib-mode" class="select-input">
@@ -334,8 +350,8 @@
           <label class="field-group" for="mach-dialect">
             <span class="field-label">CNC Controller Post Dialect</span>
             <select id="mach-dialect" class="select-input">
-              <option value="haas_ngc" selected="selected">Haas Mini Mill NGC (G187 P2 E0.05)</option>
-              <option value="rs274">LinuxCNC / CAMotics RS-274 (G64 P0.05)</option>
+              <option value="haas_ngc" selected="selected">Haas Mini Mill NGC (G187 P2)</option>
+              <option value="rs274">LinuxCNC / CAMotics RS-274 (G64)</option>
               <option value="fanuc">FANUC 31i-B (G05.1 Q1 AICC)</option>
               <option value="robodrill">FANUC Robodrill High-Speed</option>
               <option value="makino">Makino Pro6 (SGI.4)</option>

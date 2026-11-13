@@ -65,7 +65,11 @@ def test_tamp_us_vs_metric_library_and_restricted_tool_crib() -> None:
         opt_iters_per_op=8,
     )
     assert res_us.safety_pass is True
+    assert res_us.gouge_volume_mm3 == pytest.approx(0.0, abs=1e-6)
     assert res_us.opt_chipload_total_time_s < res_us.naive_total_time_s
+    us_kinds = [op.op_kind for op in res_us.operations]
+    assert "contour_finish" in us_kinds, f"expected contour_finish in Titan-M1 ops: {us_kinds}"
+    assert max(i for i, k in enumerate(us_kinds) if "levelset_rough" in k or "rest_finish" in k) < us_kinds.index("contour_finish")
     # Verify stay-down depth-first clearing avoids excessive Z-safe lifts on roughing & rest-finishing
     m1_segs = res_us.viewer_variants["chipload_ste"]["segments"]
     rough_lifts = sum(
@@ -162,6 +166,8 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     assert "99" in res_op2.tools_table
     assert res_op2.tools_table["99"]["entity_type"] == "probe"
     assert "omp40_2" in res_op2.tools_table["99"]["tool_id"]
+    if any(op.op_kind == "op2_levelset_rough" for op in res_op2.operations):
+        assert any(op.op_kind == "op2_contour_finish" for op in res_op2.operations)
 
     # Verify Setup Sheet metadata for webapp (both G54 initial & G55 post-flip + pre-measured OTS tool schedule)
     sheet = res_op2.setup_sheet
@@ -436,7 +442,7 @@ def test_interactive_upload_replan_and_csrf_security(tmp_path: Path) -> None:
         opt_var = next(v for v in case_doc["variants"] if v["id"] == "chipload_ste")
         assert "fanuc" in opt_var["gcode_by_dialect"]
 
-        # 6. Re-plan same case with Metric Starter Shop Crib!
+        # 6. Re-plan same case with Metric Starter Shop Crib + Inch G20 Output Post!
         cribs_val = sess_payload["tool_catalog"]["starter_cribs"]
         cribs_iter = cribs_val.values() if isinstance(cribs_val, dict) else cribs_val
         metric_crib = next(c["tool_ids"] for c in cribs_iter if c["unit_system"] == "millimeters")
@@ -446,6 +452,7 @@ def test_interactive_upload_replan_and_csrf_security(tmp_path: Path) -> None:
                 "case_id": new_cid,
                 "source_cad_id": case_entry["source_cad_id"],
                 "unit_system": "millimeters",
+                "output_units": "inch",
                 "crib_mode": "selected_crib",
                 "allowed_tool_ids": metric_crib,
                 "controller_dialect": "mazak",
@@ -454,6 +461,40 @@ def test_interactive_upload_replan_and_csrf_security(tmp_path: Path) -> None:
         )
         assert st_re == 200, res_re
         assert res_re["ok"] is True
+
+        # Fetch updated case JSON and confirm G20 inch + G21 mm exports both exist on disk
+        re_case_url = res_re["case_json_url"] if res_re["case_json_url"].startswith("/") else f"/{res_re['case_json_url']}"
+        c_re = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            c_re.request("GET", re_case_url)
+            r_re_case = c_re.getresponse()
+            re_case_doc = json.loads(r_re_case.read().decode("utf-8"))
+            assert r_re_case.status == 200
+            assert re_case_doc["output_units"] == "inch"
+            in_nc_url = re_case_doc["haas_nc_inch_url"]
+            mm_nc_url = re_case_doc["haas_nc_mm_url"]
+            c_re.request("GET", in_nc_url if in_nc_url.startswith("/") else f"/{in_nc_url}")
+            r_in = c_re.getresponse()
+            in_nc_body = r_in.read().decode("utf-8")
+            assert r_in.status == 200 and "G20" in in_nc_body
+            c_re.request("GET", mm_nc_url if mm_nc_url.startswith("/") else f"/{mm_nc_url}")
+            r_mm = c_re.getresponse()
+            mm_nc_body = r_mm.read().decode("utf-8")
+            assert r_mm.status == 200 and "G21" in mm_nc_body
+        finally:
+            c_re.close()
+
+        # Invalid output_units value rejected with HTTP 400
+        st_bad_u, _ = _post_machine(
+            {
+                "source_mode": "replan_case",
+                "case_id": new_cid,
+                "source_cad_id": case_entry["source_cad_id"],
+                "unit_system": "millimeters",
+                "output_units": "bad_unit",
+            }
+        )
+        assert st_bad_u == 400
     finally:
         srv.shutdown()
         srv.server_close()

@@ -225,3 +225,109 @@ def test_kurt_dx6_workholding_selection_and_viewer_export(tmp_path) -> None:
     segs = case_json["variants"][0]["plan"]["segments"]
     assert len(segs) > 5
     assert all("op_id" in s and "op_kind" in s and "op_index" in s for s in segs)
+
+
+def test_tamp_pocket_rough_stock_to_leave_and_contour_finish_and_inch_post(tmp_path) -> None:
+    from cam.multi_dialect_post import SUPPORTED_MULTI_DIALECTS
+
+    # Pocket large enough (> 2*D + 1 mm) so roughing leaves 0.254 mm (0.010 in) stock and runs contour_finish
+    bp = PrismaticPartBlueprint(
+        part_id="tamp-finish-in-00",
+        title="Pocket Contour Finish & Inch Post Test",
+        outer_min_mm=(-24.0, -18.0, -9.0),
+        outer_max_mm=(24.0, 18.0, 0.0),
+        stock_top_margin_mm=1.0,
+        vise_grip_z_mm=2.0,
+        pockets=(PocketBlueprint(min_xy_mm=(-16.0, -11.0), max_xy_mm=(16.0, 11.0), floor_z_mm=-3.0, corner_fillet_mm=2.5),),
+        holes=(HoleBlueprint(center_xy_mm=(0.0, 0.0), diameter_mm=4.0, z_top_mm=0.0, z_bottom_mm=-6.0),),
+    )
+    stl_bytes = build_stl_from_blueprint(bp, pitch_mm=0.25)
+
+    # Decoupled: metric cutting tools + INCH G20 CNC output!
+    res = execute_tamp_pipeline(
+        stl_bytes,
+        part_id="tamp-finish-in-00",
+        title="Finish & G20 Post",
+        unit_system="millimeters",
+        output_units="inch",
+        opt_iters_per_op=8,
+    )
+    assert res.safety_pass is True
+    assert res.gouge_volume_mm3 == pytest.approx(0.0, abs=1e-6)
+    assert res.output_units == "inch"
+
+    op_kinds = [op.op_kind for op in res.operations]
+    assert "contour_finish" in op_kinds, f"expected contour_finish op, got {op_kinds}"
+    rough_idxs = [
+        i
+        for i, k in enumerate(op_kinds)
+        if k in ("levelset_rough", "levelset_rest_finish", "pocket_rough", "pocket_adaptive", "pocket_rest_finish")
+    ]
+    finish_idx = op_kinds.index("contour_finish")
+    assert rough_idxs and max(rough_idxs) < finish_idx, f"contour_finish must run after roughing: {op_kinds}"
+
+    # Verify roughing/rest cuts leave ~0.010 in (0.254 mm) radial & axial stock before contour_finish cleans to nominal
+    opt_segs = res.viewer_variants["chipload_ste"]["segments"]
+    rough_pocket_feeds = [
+        s
+        for s in opt_segs
+        if s.get("op_kind") in ("levelset_rough", "levelset_rest_finish", "pocket_rough", "pocket_rest_finish")
+        and s.get("kind") == "feed"
+        and s["end"][2] < -2.0
+        and abs(s["end"][0]) < 16.5
+    ]
+    fin_pocket_feeds = [
+        s
+        for s in opt_segs
+        if s.get("op_kind") == "contour_finish"
+        and s.get("kind") == "feed"
+        and s["end"][2] < -2.0
+        and abs(s["end"][0]) < 16.5
+    ]
+    assert rough_pocket_feeds, "expected pocket roughing/rest feed segments"
+    assert fin_pocket_feeds, "expected pocket contour_finish feed segments"
+
+    rough_min_z = min(s["end"][2] for s in rough_pocket_feeds)
+    fin_min_z = min(s["end"][2] for s in fin_pocket_feeds)
+    assert rough_min_z >= fin_min_z + 0.20, (
+        f"expected roughing min Z ({rough_min_z:.3f}) to leave ~0.254 mm axial stock above finish floor ({fin_min_z:.3f})"
+    )
+
+    rough_max_x = max(abs(s["end"][0]) for s in rough_pocket_feeds)
+    fin_max_x = max(abs(s["end"][0]) for s in fin_pocket_feeds)
+    assert fin_max_x >= rough_max_x + 0.20, (
+        f"expected contour_finish ({fin_max_x:.3f}) to step outward past roughing radial stock ({rough_max_x:.3f})"
+    )
+
+    # Primary posted program uses G20 inch mode (with E0.002 HSM smoothing and no G21)
+    assert "G20" in res.haas_ngc_program
+    assert "G187 P2 E0.002" in res.haas_ngc_program
+    assert "G21" not in res.haas_ngc_program
+
+    # Dual-unit 6-dialect G-code bundles pre-compiled for live GUI switching
+    assert "mm" in res.gcode_by_units and "inch" in res.gcode_by_units
+    assert "G21" in res.gcode_by_units["mm"]["haas_ngc"]["text"]
+    assert "G187 P2 E0.05" in res.gcode_by_units["mm"]["haas_ngc"]["text"]
+    for dial in SUPPORTED_MULTI_DIALECTS:
+        in_txt = res.gcode_by_units["inch"][dial]["text"]
+        mm_txt = res.gcode_by_units["mm"][dial]["text"]
+        assert "G20" in in_txt, f"{dial} inch post missing G20"
+        assert "G21" in mm_txt, f"{dial} mm post missing G21"
+    assert "G64 P0.002" in res.gcode_by_units["inch"]["rs274"]["text"]
+
+    # Viewer export writes both _mm.nc and _in.nc and exposes unit URLs
+    bundle_dir = tmp_path / "finish_in_run"
+    case_json, _ = export_tamp_result_to_viewer_bundle(res, bundle_dir)
+    assert case_json["output_units"] == "inch"
+    assert case_json["haas_nc_mm_url"].endswith("_mm.nc")
+    assert case_json["haas_nc_inch_url"].endswith("_in.nc")
+    opt_v = next(v for v in case_json["variants"] if v["id"] == "chipload_ste")
+    assert "mm" in opt_v["gcode_by_units"] and "inch" in opt_v["gcode_by_units"]
+
+    mm_rel = case_json["haas_nc_mm_url"].lstrip("/")
+    in_rel = case_json["haas_nc_inch_url"].lstrip("/")
+    # URL paths map under downloads/haas_ngc/ -> haas_ngc_packets/ in run_dir
+    mm_file = bundle_dir / "haas_ngc_packets" / mm_rel.split("/")[-1]
+    in_file = bundle_dir / "haas_ngc_packets" / in_rel.split("/")[-1]
+    assert mm_file.is_file() and "G21" in mm_file.read_text(encoding="utf-8")
+    assert in_file.is_file() and "G20" in in_file.read_text(encoding="utf-8")

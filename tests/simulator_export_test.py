@@ -263,6 +263,9 @@ def test_viewer_frontend_has_zero_unsafe_dom_or_storage_sinks() -> None:
         'id="op-pills-strip"',
         'id="op-timeline-mount"',
         'value="operation"',
+        'id="unit-mm-btn"',
+        'id="unit-in-btn"',
+        'id="mach-output-units"',
     ):
         assert required_id in html_src
 
@@ -430,6 +433,28 @@ assert(sheet.setups[1].side_touch_z_mm - sheet.setups[1].jaw_top_z_mm >= 1.27);
 assert.strictEqual(sheet.tools_schedule[0].tool_number, 99);
 const md = app.formatSetupSheetMarkdown(sheet);
 assert(md.includes("OMP40-2") && md.includes("G54") && md.includes("G55") && md.includes("OTS"));
+const mdIn = app.formatSetupSheetMarkdown(sheet, "inch");
+assert(mdIn.includes("G20 INCH") && mdIn.includes(" in") && !mdIn.includes("100.0 × 50.0"));
+
+// 4. GUI mm <-> inch formatting helpers & client-side G20 vs G21 multi-dialect G-code synthesis
+assert.strictEqual(app.normalizeDisplayUnits("inches"), "inch");
+assert.strictEqual(app.normalizeDisplayUnits("mm"), "mm");
+assert.strictEqual(app.formatCoord(25.4, "inch"), "1.0000 in");
+assert.strictEqual(app.formatCoord(25.4, "mm"), "25.400 mm");
+assert.strictEqual(app.formatFeedRate(25.4 / 60.0, "inch"), "1.0 IPM");
+assert.strictEqual(app.formatChipLoad(0.0254, "inch"), "0.0010 IPT");
+assert.strictEqual(app.formatShortOpKind("contour_finish"), "Contour Finish");
+assert.strictEqual(app.formatShortOpKind("op2_contour_finish"), "Op2 Finish");
+
+const gIn = app.synthesizeClientGcode(dualCase, variant, "haas_ngc", "inch", {});
+assert(gIn.text.includes("G20") && !gIn.text.includes("G21"), "inch client G-code must emit G20");
+assert(gIn.text.includes("G187 P2 E0.002"), "inch Haas smoothing must emit E0.002");
+assert(gIn.text.includes("X1.7717"), "45.0 mm coordinate must scale to X1.7717 in inch mode");
+
+const gMm = app.synthesizeClientGcode(dualCase, variant, "haas_ngc", "mm", {});
+assert(gMm.text.includes("G21") && !gMm.text.includes("G20"), "mm client G-code must emit G21");
+assert(gMm.text.includes("G187 P2 E0.05"), "mm Haas smoothing must emit E0.05");
+assert(gMm.text.includes("X45.000"), "45.0 mm coordinate must remain X45.000 in mm mode");
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],

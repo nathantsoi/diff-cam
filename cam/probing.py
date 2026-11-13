@@ -541,6 +541,7 @@ class ProbingDriver(ABC):
         *,
         config: ProbingConfig,
         dialect_id: str = "haas_ngc",
+        unit_output: str = "mm",
     ) -> str:
         """Return a concise single-line preview of the tool-setter macro for the Setup Sheet."""
         mode_id, _ = classify_ots_tool_mode(tool, config)
@@ -549,16 +550,21 @@ class ProbingDriver(ABC):
             return f"T{t_num} Master OMP40-2 (G65 P9832 / P9811 / P9812)"
         if mode_id == "manual_offset":
             return f"Manual H{t_num} / D{t_num}"
+        is_in = str(unit_output).lower() in {"in", "inch", "inches", "imperial", "g20"}
+        e_val = (tool.stickout_mm / INCH_MM) if is_in else tool.stickout_mm
+        d_val = (tool.diameter_mm / INCH_MM) if is_in else tool.diameter_mm
+        e_fmt = f"{e_val:.3f}" if is_in else f"{e_val:.1f}"
+        d_fmt = f"{d_val:.4f}" if is_in else f"{d_val:.2f}"
         if dialect_id == "haas_ngc":
             b_code = "B3." if mode_id == "ots_length_and_diameter" else ("B2." if mode_id == "ots_rotating_length" else "B1.")
             return (
                 f"G65 P9995 A0. {b_code} C2. T{t_num}. "
-                f"E{tool.stickout_mm:.1f} D{tool.diameter_mm:.2f}"
+                f"E{e_fmt} D{d_fmt}"
             )
         if dialect_id == "rs274":
             return f"G38.2 OTS Touch -> G10 L1 P{t_num}"
         b_code = "B3." if mode_id == "ots_length_and_diameter" else "B1."
-        return f"G65 P9857 {b_code} T{t_num}. D{tool.diameter_mm:.2f}"
+        return f"G65 P9857 {b_code} T{t_num}. D{d_fmt}"
 
     def emit_single_tool_ots_cycle_lines(
         self,
@@ -846,8 +852,10 @@ def build_setup_sheet(
     tools_table: Dict[str, Dict[str, Any]],
     operations_table: Sequence[Dict[str, Any]],
     probing_config: Optional[ProbingConfig] = None,
+    output_units: str = "mm",
 ) -> Dict[str, Any]:
     """Build a complete operator Setup Sheet & Per-Tool OTS schedule for the webapp."""
+    unit_norm = "inch" if str(output_units).lower() in {"in", "inch", "inches", "imperial", "g20"} else "mm"
     cfg = probing_config if probing_config is not None else make_probing_config(enabled=True)
     drv = get_probing_driver(cfg.profile_id)
     sp = cfg.spindle_probe
@@ -880,6 +888,35 @@ def build_setup_sheet(
         if clamp_axis == "Y"
         else "Fixed Left Jaw (-X / Stationary Vise Body) — set Y workstop on front (-Y) end of billet."
     )
+
+    s1_checklist_mm = [
+        (
+            f"Verify Renishaw OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in spindle/ATC and Renishaw OTS clear on right (+X) table."
+            if cfg.probe_tools_in_program
+            else f"Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in ATC."
+        ),
+        f"Seat {lx:.1f} × {ly:.1f} × {lz:.1f} mm billet on {float(s1_wh.get('parallel_height_mm', 42.45)):.2f} mm parallels in Kurt DX6 ({float(s1_wh.get('grip_z_mm', 2.0)):.1f} mm grip bite); tap down flush.",
+        f"Handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm:g} mm XY and Z = +{sp.pre_position_z_mm:g} mm (+{sp.pre_position_z_mm / INCH_MM:.2f} in) above top surface; set rough initial G54 XYZ.",
+        (
+            "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting."
+            if cfg.probe_tools_in_program
+            else f"Press Cycle Start: T{sp.tool_number} OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets."
+        ),
+    ]
+    s1_checklist_in = [
+        (
+            f"Verify Renishaw OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm / INCH_MM:.3f} in ruby ball) in spindle/ATC and Renishaw OTS clear on right (+X) table."
+            if cfg.probe_tools_in_program
+            else f"Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm / INCH_MM:.3f} in ruby ball) in ATC."
+        ),
+        f"Seat {lx / INCH_MM:.3f} × {ly / INCH_MM:.3f} × {lz / INCH_MM:.3f} in billet on {float(s1_wh.get('parallel_height_mm', 42.45)) / INCH_MM:.3f} in parallels in Kurt DX6 ({float(s1_wh.get('grip_z_mm', 2.0)) / INCH_MM:.3f} in grip bite); tap down flush.",
+        f"Handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm / INCH_MM:.2f} in XY and Z = +{sp.pre_position_z_mm / INCH_MM:.2f} in above top surface; set rough initial G54 XYZ.",
+        (
+            "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting."
+            if cfg.probe_tools_in_program
+            else f"Press Cycle Start: T{sp.tool_number} OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets."
+        ),
+    ]
 
     setups_out: List[Dict[str, Any]] = [
         {
@@ -916,26 +953,27 @@ def build_setup_sheet(
                 {"id": "Y_NEG", "label": "4. -Y Billet Wall", "xyz_mm": [cx, round(float(stock_min_mm[1]) - r_styl, 3), round(z_side_s1, 3)]},
                 {"id": "Y_POS", "label": "5. +Y Billet Wall", "xyz_mm": [cx, round(float(stock_max_mm[1]) + r_styl, 3), round(z_side_s1, 3)]},
             ],
-            "checklist": [
-                (
-                    f"Verify Renishaw OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in spindle/ATC and Renishaw OTS clear on right (+X) table."
-                    if cfg.probe_tools_in_program
-                    else f"Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in ATC."
-                ),
-                f"Seat {lx:.1f} × {ly:.1f} × {lz:.1f} mm billet on {float(s1_wh.get('parallel_height_mm', 42.45)):.2f} mm parallels in Kurt DX6 ({float(s1_wh.get('grip_z_mm', 2.0)):.1f} mm grip bite); tap down flush.",
-                f"Handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm:g} mm XY and Z = +{sp.pre_position_z_mm:g} mm (+{sp.pre_position_z_mm / INCH_MM:.2f} in) above top surface; set rough initial G54 XYZ.",
-                (
-                    "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting."
-                    if cfg.probe_tools_in_program
-                    else f"Press Cycle Start: T{sp.tool_number} OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets."
-                ),
-            ],
+            "checklist": s1_checklist_in if unit_norm == "inch" else s1_checklist_mm,
+            "checklist_mm": s1_checklist_mm,
+            "checklist_in": s1_checklist_in,
         }
     ]
 
     if has_op2:
         jaw_top_s2 = float(s2_wh.get("jaw_top_z_mm", -3.2))
         z_side_s2 = compute_safe_side_touch_z_mm(0.0, sp.side_touch_depth_mm, jaw_top_s2, stock_min_mm[2])
+        s2_checklist_mm = [
+            "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and install/clean G55 contoured 6061 soft jaws.",
+            "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat now faces +Z) and torque into G55 soft-jaw pocket.",
+            f"Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm:g} mm of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2:.2f} mm > jaw top {jaw_top_s2:.2f} mm).",
+            f"Press Cycle Start: T{sp.tool_number} OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2 features.",
+        ]
+        s2_checklist_in = [
+            "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and install/clean G55 contoured 6061 soft jaws.",
+            "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat now faces +Z) and torque into G55 soft-jaw pocket.",
+            f"Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm / INCH_MM:.2f} in of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2 / INCH_MM:.3f} in > jaw top {jaw_top_s2 / INCH_MM:.3f} in).",
+            f"Press Cycle Start: T{sp.tool_number} OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2 features.",
+        ]
         setups_out.append(
             {
                 "setup_index": 2,
@@ -970,12 +1008,9 @@ def build_setup_sheet(
                     {"id": "Y_NEG", "label": "4. -Y Flipped Hat Wall", "xyz_mm": [cx, round(float(stock_min_mm[1]) - r_styl, 3), round(z_side_s2, 3)]},
                     {"id": "Y_POS", "label": "5. +Y Flipped Hat Wall", "xyz_mm": [cx, round(float(stock_max_mm[1]) + r_styl, 3), round(z_side_s2, 3)]},
                 ],
-                "checklist": [
-                    "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and install/clean G55 contoured 6061 soft jaws.",
-                    "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat now faces +Z) and torque into G55 soft-jaw pocket.",
-                    f"Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm:g} mm of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2:.2f} mm > jaw top {jaw_top_s2:.2f} mm).",
-                    f"Press Cycle Start: T{sp.tool_number} OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2 features.",
-                ],
+                "checklist": s2_checklist_in if unit_norm == "inch" else s2_checklist_mm,
+                "checklist_mm": s2_checklist_mm,
+                "checklist_in": s2_checklist_in,
             }
         )
 
@@ -1016,7 +1051,8 @@ def build_setup_sheet(
             holder_label=hld_lbl,
         )
         ots_mode_id, ots_mode_lbl = classify_ots_tool_mode(ts_in, cfg)
-        ots_macro = drv.format_ots_macro_preview(ts_in, config=cfg, dialect_id=primary_dialect)
+        ots_macro_mm = drv.format_ots_macro_preview(ts_in, config=cfg, dialect_id=primary_dialect, unit_output="mm")
+        ots_macro_in = drv.format_ots_macro_preview(ts_in, config=cfg, dialect_id=primary_dialect, unit_output="inch")
 
         tools_schedule.append(
             {
@@ -1034,7 +1070,9 @@ def build_setup_sheet(
                 "holder_label": hld_lbl,
                 "ots_mode": ots_mode_id,
                 "ots_mode_label": ots_mode_lbl,
-                "ots_macro_preview": ots_macro,
+                "ots_macro_preview": ots_macro_in if unit_norm == "inch" else ots_macro_mm,
+                "ots_macro_preview_mm": ots_macro_mm,
+                "ots_macro_preview_in": ots_macro_in,
                 "used_in_ops": ops_by_tnum.get(tn, []),
             }
         )
@@ -1046,6 +1084,7 @@ def build_setup_sheet(
         "program_number": int(program_number),
         "stock_material_id": stock_material_id,
         "primary_dialect": primary_dialect,
+        "output_units": unit_norm,
         "probing_enabled": bool(cfg.enabled),
         "probe_after_flip": bool(cfg.enabled and cfg.probe_after_flip and has_op2),
         "ots_enabled": bool(cfg.enabled and cfg.enable_tool_setter),

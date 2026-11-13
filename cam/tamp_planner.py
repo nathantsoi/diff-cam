@@ -58,8 +58,10 @@ from benchmarks.milling_suite import (
     build_milling_task_bundle,
 )
 from cam.arbitrary_cad_ops import (
+    ROUGH_STOCK_TO_LEAVE_MM,
     build_3d_ball_scallop_motion_plan,
     build_chamfer_contour_motion_plan,
+    build_contour_finishing_motion_plan,
     build_countersink_motion_plan,
     build_facing_motion_plan,
     build_helical_bore_motion_plan,
@@ -1283,6 +1285,8 @@ class TAMPMultiToolResult:
     warnings: List[str] = field(default_factory=list)
     opt_probing_time_s: float = 0.0
     min_vise_clearance_mm: float = 0.0
+    output_units: str = "mm"
+    gcode_by_units: Dict[str, Dict[str, Dict[str, Any]]] = field(default_factory=dict)
 
 
 def _inject_ots_tool_setting_ops(
@@ -1550,7 +1554,7 @@ def _plan_arbitrary_cad_operations(
                     f"{wcs}: No ball end mill in active Tool Crib; substituting {ball_rec.nominal_label} for 3D surfacing."
                 )
             tnum_b, hld_b, asm_b = _assign_tnum(ball_rec)
-            ae_ball = min(0.28 * ball_rec.diameter_mm, max(0.55, math.sqrt(8.0 * (0.5 * ball_rec.diameter_mm) * 0.015)))
+            ae_ball = min(0.18 * ball_rec.diameter_mm, max(0.32, math.sqrt(8.0 * (0.5 * ball_rec.diameter_mm) * 0.008)))
             fs_b = compute_feeds_and_speeds(
                 stock_material_id=stock_material_id,
                 tool_material_id=_eff_tool_mat(ball_rec),
@@ -1977,11 +1981,43 @@ def _plan_arbitrary_cad_operations(
                     target_hex_mm=fs_fn.chip_thickness_mm,
                     doc_mm=doc_fn,
                     woc_mm=woc_fn,
-                    notes=f"G54 Persistent-IPW corner & wall rest-finishing with {t_finish.nominal_label}",
+                    notes=f"G54 Persistent-IPW corner & wall rest-adaptive clearing (0.010 in stock) with {t_finish.nominal_label}",
                     setup_index=1,
                     work_offset="G54",
                 )
             )
+
+        # Dedicated final 2.5D wall & floor contour finishing pass (removes 0.010 in stock to 0.000 in)
+        tnum_cf1, hld_cf1, asm_cf1 = _assign_tnum(t_finish)
+        doc_cf1 = min(8.0, 0.75 * t_finish.flute_length_mm, 1.00 * t_finish.diameter_mm)
+        woc_cf1 = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
+        fs_cf1 = compute_feeds_and_speeds(
+            stock_material_id=stock_material_id,
+            tool_material_id=_eff_tool_mat(t_finish),
+            cutter=t_finish.to_cutter_geometry(),
+            machine=mach,
+            doc_mm=doc_cf1,
+            woc_mm=woc_cf1,
+        )
+        ops.append(
+            PlannedOperationSpec(
+                op_index=len(ops) + 1,
+                op_id=f"s1_op{len(ops) + 1}_contour_finish",
+                op_kind="contour_finish",
+                tool_number=tnum_cf1,
+                tool_record=t_finish,
+                holder_spec=hld_cf1,
+                tool_assembly=asm_cf1,
+                spindle_rpm=fs_cf1.spindle_rpm,
+                base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, 0.90 * fs_cf1.feed_mm_s),
+                target_hex_mm=fs_cf1.chip_thickness_mm,
+                doc_mm=doc_cf1,
+                woc_mm=woc_cf1,
+                notes=f"G54 Wall & floor climb-contour finishing (0.010 in -> 0.000 in) with {t_finish.nominal_label}",
+                setup_index=1,
+                work_offset="G54",
+            )
+        )
 
     op1_holes_in = features.brep_op1_holes or tuple(
         BRepHoleFeature(
@@ -2067,7 +2103,69 @@ def _plan_arbitrary_cad_operations(
                         target_hex_mm=fs_r2.chip_thickness_mm,
                         doc_mm=doc_r2,
                         woc_mm=woc_r2,
-                        notes=f"G55 Op2 underside step/pocket clearing with {t_rough.nominal_label}",
+                        notes=f"G55 Op2 underside step/pocket clearing (0.010 in stock) with {t_rough.nominal_label}",
+                        setup_index=2,
+                        work_offset="G55",
+                    )
+                )
+                if t_finish.tool_id != t_rough.tool_id and t_finish.diameter_mm <= t_rough.diameter_mm - 1.0:
+                    tnum_rf2, hld_rf2, asm_rf2 = _assign_tnum(t_finish)
+                    doc_rf2 = min(9.0, 0.75 * t_finish.flute_length_mm, 1.15 * t_finish.diameter_mm)
+                    woc_rf2 = 0.25 * t_finish.diameter_mm
+                    fs_rf2 = compute_feeds_and_speeds(
+                        stock_material_id=stock_material_id,
+                        tool_material_id=_eff_tool_mat(t_finish),
+                        cutter=t_finish.to_cutter_geometry(),
+                        machine=mach,
+                        doc_mm=doc_rf2,
+                        woc_mm=woc_rf2,
+                    )
+                    ops.append(
+                        PlannedOperationSpec(
+                            op_index=len(ops) + 1,
+                            op_id=f"s2_op{len(ops) + 1}_op2_rest_finish",
+                            op_kind="op2_levelset_rest_finish",
+                            tool_number=tnum_rf2,
+                            tool_record=t_finish,
+                            holder_spec=hld_rf2,
+                            tool_assembly=asm_rf2,
+                            spindle_rpm=fs_rf2.spindle_rpm,
+                            base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_rf2.feed_mm_s),
+                            target_hex_mm=fs_rf2.chip_thickness_mm,
+                            doc_mm=doc_rf2,
+                            woc_mm=woc_rf2,
+                            notes=f"G55 Op2 corner & wall rest-adaptive clearing (0.010 in stock) with {t_finish.nominal_label}",
+                            setup_index=2,
+                            work_offset="G55",
+                        )
+                    )
+
+                tnum_cf2, hld_cf2, asm_cf2 = _assign_tnum(t_finish)
+                doc_cf2 = min(8.0, 0.75 * t_finish.flute_length_mm, 1.00 * t_finish.diameter_mm)
+                woc_cf2 = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
+                fs_cf2 = compute_feeds_and_speeds(
+                    stock_material_id=stock_material_id,
+                    tool_material_id=_eff_tool_mat(t_finish),
+                    cutter=t_finish.to_cutter_geometry(),
+                    machine=mach,
+                    doc_mm=doc_cf2,
+                    woc_mm=woc_cf2,
+                )
+                ops.append(
+                    PlannedOperationSpec(
+                        op_index=len(ops) + 1,
+                        op_id=f"s2_op{len(ops) + 1}_op2_contour_finish",
+                        op_kind="op2_contour_finish",
+                        tool_number=tnum_cf2,
+                        tool_record=t_finish,
+                        holder_spec=hld_cf2,
+                        tool_assembly=asm_cf2,
+                        spindle_rpm=fs_cf2.spindle_rpm,
+                        base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, 0.90 * fs_cf2.feed_mm_s),
+                        target_hex_mm=fs_cf2.chip_thickness_mm,
+                        doc_mm=doc_cf2,
+                        woc_mm=woc_cf2,
+                        notes=f"G55 Op2 wall & floor climb-contour finishing (0.010 in -> 0.000 in) with {t_finish.nominal_label}",
                         setup_index=2,
                         work_offset="G55",
                     )
@@ -2402,9 +2500,37 @@ def plan_tamp_operations(
                     target_hex_mm=fs_f.chip_thickness_mm,
                     doc_mm=max(0.5, p_depth),
                     woc_mm=woc_f,
-                    notes=f"Channel/island clearing with {t_finish.nominal_label}",
+                    notes=f"Channel/island rough clearing (0.010 in stock) with {t_finish.nominal_label}",
                 )
             )
+        # Dedicated final contour finishing pass on the legacy prismatic pocket to 0.000 in
+        tnum_cf, hld_cf, asm_cf = _assign_tnum(t_finish)
+        woc_cf = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
+        fs_cf = compute_feeds_and_speeds(
+            stock_material_id=stock_material_id,
+            tool_material_id=t_finish.tool_material_id,
+            cutter=t_finish.to_cutter_geometry(),
+            machine=mach,
+            doc_mm=max(0.5, p_depth),
+            woc_mm=woc_cf,
+        )
+        ops.append(
+            PlannedOperationSpec(
+                op_index=len(ops) + 1,
+                op_id=f"op{len(ops) + 1}_pocket{p_idx}_contour_finish",
+                op_kind="contour_finish",
+                tool_number=tnum_cf,
+                tool_record=t_finish,
+                holder_spec=hld_cf,
+                tool_assembly=asm_cf,
+                spindle_rpm=fs_cf.spindle_rpm,
+                base_feed_mm_s=min(mach.max_feed_mm_s * 0.90, 0.90 * fs_cf.feed_mm_s),
+                target_hex_mm=fs_cf.chip_thickness_mm,
+                doc_mm=max(0.5, p_depth),
+                woc_mm=woc_cf,
+                notes=f"Final pocket wall & floor contour finishing (0.010 in -> 0.000 in) with {t_finish.nominal_label}",
+            )
+        )
 
     # OP 5 & OP 6: Hole-Making (90° Spot Drill + Matched Carbide Twist Drill Peck Cycle)
     if features.holes:
@@ -2519,8 +2645,28 @@ def _build_milling_op_bundle(
     else:
         pck = features.pockets[0]
         fam = "adaptive_channel" if op.op_kind == "pocket_adaptive" else "pocket_island"
+        leave_xy = (
+            ROUGH_STOCK_TO_LEAVE_MM
+            if (
+                op.op_kind in ("pocket_rough", "pocket_rest_finish", "pocket_adaptive")
+                and (pck.max_xy_mm[0] - pck.min_xy_mm[0]) > 2.0 * op.tool_record.diameter_mm + 1.0
+                and (pck.max_xy_mm[1] - pck.min_xy_mm[1]) > 2.0 * op.tool_record.diameter_mm + 1.0
+            )
+            else 0.0
+        )
+        leave_z = (
+            ROUGH_STOCK_TO_LEAVE_MM
+            if (
+                op.op_kind in ("pocket_rough", "pocket_rest_finish", "pocket_adaptive")
+                and abs(z_part_top - pck.floor_z_mm) > 0.60
+            )
+            else 0.0
+        )
         isl_3d = tuple(
-            ((ix0, iy0, pck.floor_z_mm), (ix1, iy1, z_part_top))
+            (
+                (ix0 - leave_xy, iy0 - leave_xy, pck.floor_z_mm + leave_z),
+                (ix1 + leave_xy, iy1 + leave_xy, z_part_top),
+            )
             for (ix0, iy0), (ix1, iy1) in pck.islands_xy_mm
         )
         case = MillingCaseSpec(
@@ -2529,8 +2675,8 @@ def _build_milling_op_bundle(
             case_id=f"{part_id}-{op.op_id}",
             stock_min_mm=smin,
             stock_max_mm=(smax[0], smax[1], z_part_top),
-            pocket_min_mm=(pck.min_xy_mm[0], pck.min_xy_mm[1], pck.floor_z_mm),
-            pocket_max_mm=(pck.max_xy_mm[0], pck.max_xy_mm[1], z_part_top),
+            pocket_min_mm=(pck.min_xy_mm[0] + leave_xy, pck.min_xy_mm[1] + leave_xy, pck.floor_z_mm + leave_z),
+            pocket_max_mm=(pck.max_xy_mm[0] - leave_xy, pck.max_xy_mm[1] - leave_xy, z_part_top),
             islands_mm=isl_3d,
             mrr_limit_mm3_s=130.0,
             notes=op.notes,
@@ -2543,13 +2689,22 @@ def _format_multitool_haas_ngc(
     program_number: int,
     title: str,
     ops_and_plans: Sequence[Tuple[PlannedOperationSpec, C.MotionPlan]],
+    *,
+    unit_output: str = "mm",
 ) -> str:
     """Compile a multi-tool Haas Mini Mill Next-Gen Control (``.nc``) shop program."""
+    is_inch = str(unit_output).strip().lower() in ("in", "inch", "inches", "imperial", "g20")
+    len_div = 25.4 if is_inch else 1.0
+    xyz_fmt = ".4f" if is_inch else ".3f"
+    feed_fmt = ".2f" if is_inch else ".1f"
+    feed_tol = 0.002 if is_inch else 0.05
+    g_unit = "G20" if is_inch else "G21"
+    smooth_blk = "G187 P2 E0.002" if is_inch else "G187 P2 E0.05"
     lines: List[str] = [
         "%",
         f"O{int(program_number):05d} ({title[:40].upper()})",
         "(DIFFCAM AUTOMATED MULTI-TOOL TAMP PROGRAM - MIT CLEAN-ROOM)",
-        "G90 G94 G17 G40 G49 G80 G21",
+        f"G90 G94 G17 G40 G49 G80 {g_unit}",
         "G53 G0 Z0.",
     ]
     current_tool: Optional[int] = None
@@ -2558,13 +2713,14 @@ def _format_multitool_haas_ngc(
         if current_tool != op.tool_number:
             if current_tool is not None:
                 lines.extend(["M9", "M5", "G53 G0 Z0."])
+            z_init_out = plan.initial_state.position_mm[2] / len_div
             lines.extend(
                 [
                     f"T{op.tool_number} M6",
-                    "G54",
+                    op.work_offset or "G54",
                     f"S{int(round(op.spindle_rpm))} M3",
-                    f"G43 H{op.tool_number} Z{plan.initial_state.position_mm[2]:.3f}",
-                    "G187 P2 E0.05",
+                    f"G43 H{op.tool_number} Z{z_init_out:{xyz_fmt}}",
+                    smooth_blk,
                     "M8",
                 ]
             )
@@ -2572,24 +2728,24 @@ def _format_multitool_haas_ngc(
         else:
             lines.append(f"S{int(round(op.spindle_rpm))} M3")
 
-        x0, y0, z0 = plan.initial_state.position_mm
-        lines.append(f"G0 X{x0:.3f} Y{y0:.3f} Z{z0:.3f}")
+        x0, y0, z0 = [v / len_div for v in plan.initial_state.position_mm]
+        lines.append(f"G0 X{x0:{xyz_fmt}} Y{y0:{xyz_fmt}} Z{z0:{xyz_fmt}}")
         last_kind: Optional[C.SegmentKind] = None
-        last_f_min: Optional[float] = None
+        last_f_out: Optional[float] = None
         for seg in plan.segments:
-            ex, ey, ez = seg.end_mm
+            ex, ey, ez = [v / len_div for v in seg.end_mm]
             if seg.kind == C.SegmentKind.RAPID:
                 g_word = "G0 " if last_kind != C.SegmentKind.RAPID else ""
-                lines.append(f"{g_word}X{ex:.3f} Y{ey:.3f} Z{ez:.3f}")
+                lines.append(f"{g_word}X{ex:{xyz_fmt}} Y{ey:{xyz_fmt}} Z{ez:{xyz_fmt}}")
                 last_kind = C.SegmentKind.RAPID
             else:
-                f_min = float(seg.feed_mm_s or op.base_feed_mm_s) * 60.0
+                f_min = (float(seg.feed_mm_s or op.base_feed_mm_s) * 60.0) / len_div
                 g_word = "G1 " if last_kind != C.SegmentKind.FEED else ""
                 f_word = ""
-                if last_f_min is None or abs(f_min - last_f_min) > 0.05:
-                    f_word = f" F{f_min:.1f}"
-                    last_f_min = f_min
-                lines.append(f"{g_word}X{ex:.3f} Y{ey:.3f} Z{ez:.3f}{f_word}")
+                if last_f_out is None or abs(f_min - last_f_out) > feed_tol:
+                    f_word = f" F{f_min:{feed_fmt}}"
+                    last_f_out = f_min
+                lines.append(f"{g_word}X{ex:{xyz_fmt}} Y{ey:{xyz_fmt}} Z{ez:{xyz_fmt}}{f_word}")
                 last_kind = C.SegmentKind.FEED
 
     lines.extend(["M9", "M5", "G53 G0 Z0.", "G53 G0 X0. Y0.", "M30", "%"])
@@ -2604,6 +2760,8 @@ def _serialize_multitool_variant_for_viewer(
     atc_swap_time_s: float,
     gcode_by_dialect: Optional[Dict[str, Dict[str, Any]]] = None,
     primary_dialect: str = "haas_ngc",
+    gcode_by_units: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
+    output_units: str = "mm",
 ) -> Dict[str, Any]:
     """Serialize a multi-tool trajectory sequence into a viewer-compatible variant dict."""
     xs = features.xs_mm
@@ -2858,6 +3016,9 @@ def _serialize_multitool_variant_for_viewer(
     }
     if gcode_by_dialect is not None:
         out_dict["gcode_by_dialect"] = gcode_by_dialect
+    if gcode_by_units is not None:
+        out_dict["gcode_by_units"] = gcode_by_units
+    out_dict["output_units"] = output_units
     return out_dict
 
 
@@ -3173,6 +3334,7 @@ def execute_tamp_pipeline(
     probing_config: Optional[ProbingConfig] = None,
     enable_chamfer: bool = True,
     enable_threading: bool = True,
+    output_units: Optional[str] = None,
 ) -> TAMPMultiToolResult:
     """End-to-end STEP/STL CAD -> 6-axis B-Rep recognition -> Crib TAMP -> Persistent-IPW DiffCAM -> 6-dialect G-code."""
     t0 = time.perf_counter()
@@ -3482,12 +3644,15 @@ def execute_tamp_pipeline(
             )
             continue
 
-        # Arbitrary-CAD milling & surfacing kernels (facing, 2.5D levelset, 3D ball scallop, helical bore)
+        # Arbitrary-CAD milling & surfacing kernels (facing, 2.5D levelset, contour finish, 3D ball scallop, helical bore)
         if use_arbitrary or op.op_kind in (
             "op2_hat_facing",
             "levelset_rough",
             "levelset_rest_finish",
             "op2_levelset_rough",
+            "op2_levelset_rest_finish",
+            "contour_finish",
+            "op2_contour_finish",
             "3d_ball_scallop",
             "helical_bore",
         ):
@@ -3518,9 +3683,15 @@ def execute_tamp_pipeline(
                     doc_mm=op.doc_mm,
                     woc_mm=op.woc_mm,
                     base_feed_mm_s=op.base_feed_mm_s,
+                    finish_allowance_mm=ROUGH_STOCK_TO_LEAVE_MM,
                 )
                 r_opt_dex = r_cut
-            elif op.op_kind in ("levelset_rough", "levelset_rest_finish", "op2_levelset_rough"):
+            elif op.op_kind in (
+                "levelset_rough",
+                "levelset_rest_finish",
+                "op2_levelset_rough",
+                "op2_levelset_rest_finish",
+            ):
                 z_top_st = (
                     -carrier_hat_mm
                     if op.setup_index >= 2
@@ -3529,6 +3700,7 @@ def execute_tamp_pipeline(
                 z_bot_lim = float(np.min(z_tgt_active)) if op.setup_index >= 2 else float(features.part_min_mm[2])
                 if jaw_ceil_active is not None:
                     z_bot_lim = max(z_bot_lim, jaw_ceil_active)
+                is_rest_op = op.op_kind in ("levelset_rest_finish", "op2_levelset_rest_finish")
                 nom_p = build_levelset_clearing_motion_plan(
                     features.xs_mm,
                     features.ys_mm,
@@ -3540,12 +3712,13 @@ def execute_tamp_pipeline(
                     doc_mm=op.doc_mm,
                     woc_mm=op.woc_mm,
                     base_feed_mm_s=op.base_feed_mm_s,
-                    radial_stock_mm=0.04 if op.op_kind == "levelset_rest_finish" else 0.06,
-                    is_rest=(op.op_kind == "levelset_rest_finish"),
+                    radial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                    axial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                    is_rest=is_rest_op,
                     holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
                     holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
                 )
-                if op.op_kind == "levelset_rest_finish":
+                if is_rest_op:
                     z_unpruned = np.full_like(z_active, z_top_st)
                     naive_override = build_levelset_clearing_motion_plan(
                         features.xs_mm,
@@ -3558,7 +3731,8 @@ def execute_tamp_pipeline(
                         doc_mm=op.doc_mm,
                         woc_mm=op.woc_mm,
                         base_feed_mm_s=op.base_feed_mm_s,
-                        radial_stock_mm=0.04,
+                        radial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                        axial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
                         is_rest=False,
                         holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
                         holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
@@ -3567,6 +3741,30 @@ def execute_tamp_pipeline(
                         sum(s.duration_s for s in nom_p.segments) > sum(s.duration_s for s in naive_override.segments)
                     ):
                         nom_p = naive_override
+                r_opt_dex = r_cut
+            elif op.op_kind in ("contour_finish", "op2_contour_finish"):
+                z_top_st = (
+                    -carrier_hat_mm
+                    if op.setup_index >= 2
+                    else (0.0 - float(features.top_face_depth_mm))
+                )
+                z_bot_lim = float(np.min(z_tgt_active)) if op.setup_index >= 2 else float(features.part_min_mm[2])
+                if jaw_ceil_active is not None:
+                    z_bot_lim = max(z_bot_lim, jaw_ceil_active)
+                nom_p = build_contour_finishing_motion_plan(
+                    features.xs_mm,
+                    features.ys_mm,
+                    z_tgt_active,
+                    z_active,
+                    r_cut,
+                    z_top_start_mm=z_top_st,
+                    z_bottom_limit_mm=z_bot_lim,
+                    doc_mm=op.doc_mm,
+                    woc_mm=op.woc_mm,
+                    base_feed_mm_s=op.base_feed_mm_s,
+                    holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
+                    holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
+                )
                 r_opt_dex = r_cut
             elif op.op_kind == "3d_ball_scallop":
                 nom_p = build_3d_ball_scallop_motion_plan(
@@ -3578,6 +3776,7 @@ def execute_tamp_pipeline(
                     float(op.tool_record.corner_radius_mm),
                     stepover_mm=op.woc_mm,
                     base_feed_mm_s=op.base_feed_mm_s,
+                    stock_leave_z_mm=0.0,
                     z_ipw=z_active,
                     z_min_clamp_mm=jaw_ceil_active,
                 )
@@ -3605,6 +3804,7 @@ def execute_tamp_pipeline(
                 continue
 
             mrr_cap = max(350.0, 1.85 * float(op.doc_mm) * float(op.woc_mm) * float(op.base_feed_mm_s))
+            is_fin_op = op.op_kind in ("contour_finish", "op2_contour_finish", "3d_ball_scallop", "chamfer_contour")
             naive_p, same_p, opt_p, xy_sh = optimize_arbitrary_cwe_plan(
                 nom_p,
                 features.xs_mm,
@@ -3623,6 +3823,7 @@ def execute_tamp_pipeline(
                 opt_iters=opt_iters_per_op,
                 naive_nominal_override=naive_override,
                 rapid_check_radius_mm=r_cut,
+                is_finishing=is_fin_op,
             )
             naive_seq.append((op, naive_p))
             same_seq.append((op, same_p))
@@ -3653,12 +3854,12 @@ def execute_tamp_pipeline(
         nom_sub = subdivide_motion_plan(bundle.task, bundle.nominal_motion, max_cut_seg_mm=spec.subdivide_max_mm)
         naive_plan = retime_motion_plan_constant_speed(bundle.task, nom_sub, spec.base_feed_mm_s)
 
-        is_rest = op.op_kind == "pocket_rest_finish"
+        is_rough_or_rest = op.op_kind in ("pocket_rough", "pocket_rest_finish", "pocket_adaptive")
         res_opt = optimize_chipload_trajectory(
             bundle,
             spec=spec,
             num_iters=opt_iters_per_op,
-            verify_posted=not is_rest,
+            verify_posted=not is_rough_or_rest,
             initial_stock_z=z_ipw_op1,
         )
         opt_plan = res_opt.plan
@@ -3696,35 +3897,57 @@ def execute_tamp_pipeline(
         float(features.stock_max_mm[1] - features.stock_min_mm[1]),
         float(features.stock_max_mm[2] - features.stock_min_mm[2]),
     )
-    unit_out_str = "inch" if unit_filter == "inches" else "mm"
+    _out_u_raw = (output_units or "").strip().lower()
+    if _out_u_raw in ("in", "inch", "inches", "imperial", "g20"):
+        unit_out_str = "inch"
+    elif _out_u_raw in ("mm", "millimeter", "millimeters", "metric", "g21"):
+        unit_out_str = "mm"
+    else:
+        unit_out_str = "inch" if unit_filter == "inches" else "mm"
 
-    post_kw: Dict[str, Any] = {
-        "program_number": program_number,
-        "title": title,
-        "unit_output": unit_out_str,
-        "stock_dims_mm": stock_dims,
-        "probing_config": eff_probing,
-        "jaw_top_s1_mm": jaw_top_s1_mm,
-        "jaw_top_s2_mm": jaw_top_s2_mm,
-        "stock_min_z_mm": float(features.stock_min_mm[2]),
-    }
-    gcode_naive_full = _post_seq_all_dialects(naive_seq, **post_kw)
-    gcode_same_full = _post_seq_all_dialects(same_seq, **post_kw)
-    gcode_naive = {k: v for k, v in gcode_naive_full.items() if k in ("haas_ngc", primary_dialect)}
-    gcode_same = {k: v for k, v in gcode_same_full.items() if k in ("haas_ngc", primary_dialect)}
-    gcode_opt = _post_seq_all_dialects(opt_seq, **post_kw)
+    def _compile_dialects_for_unit(u_code: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        p_kw: Dict[str, Any] = {
+            "program_number": program_number,
+            "title": title,
+            "unit_output": u_code,
+            "stock_dims_mm": stock_dims,
+            "probing_config": eff_probing,
+            "jaw_top_s1_mm": jaw_top_s1_mm,
+            "jaw_top_s2_mm": jaw_top_s2_mm,
+            "stock_min_z_mm": float(features.stock_min_mm[2]),
+        }
+        g_nv_full = _post_seq_all_dialects(naive_seq, **p_kw)
+        g_sm_full = _post_seq_all_dialects(same_seq, **p_kw)
+        g_nv = {k: v for k, v in g_nv_full.items() if k in ("haas_ngc", primary_dialect)}
+        g_sm = {k: v for k, v in g_sm_full.items() if k in ("haas_ngc", primary_dialect)}
+        g_op = _post_seq_all_dialects(opt_seq, **p_kw)
+        return g_nv, g_sm, g_op
+
+    gcode_naive_mm, gcode_same_mm, gcode_opt_mm = _compile_dialects_for_unit("mm")
+    gcode_naive_in, gcode_same_in, gcode_opt_in = _compile_dialects_for_unit("inch")
+
+    gcode_by_units_naive = {"mm": gcode_naive_mm, "inch": gcode_naive_in}
+    gcode_by_units_same = {"mm": gcode_same_mm, "inch": gcode_same_in}
+    gcode_by_units_opt = {"mm": gcode_opt_mm, "inch": gcode_opt_in}
+
+    gcode_naive = gcode_by_units_naive[unit_out_str]
+    gcode_same = gcode_by_units_same[unit_out_str]
+    gcode_opt = gcode_by_units_opt[unit_out_str]
 
     v_naive = _serialize_multitool_variant_for_viewer(
         "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features, atc_swap_time_s,
         gcode_by_dialect=gcode_naive, primary_dialect=primary_dialect,
+        gcode_by_units=gcode_by_units_naive, output_units=unit_out_str,
     )
     v_same = _serialize_multitool_variant_for_viewer(
         "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features, atc_swap_time_s,
         gcode_by_dialect=gcode_same, primary_dialect=primary_dialect,
+        gcode_by_units=gcode_by_units_same, output_units=unit_out_str,
     )
     v_opt = _serialize_multitool_variant_for_viewer(
         "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features, atc_swap_time_s,
         gcode_by_dialect=gcode_opt, primary_dialect=primary_dialect,
+        gcode_by_units=gcode_by_units_opt, output_units=unit_out_str,
     )
 
     # Count actual physical ATC swaps in sequence
@@ -3738,7 +3961,11 @@ def execute_tamp_pipeline(
     atc_total = atc_swaps * atc_swap_time_s
 
     audit = _audit_multitool_safety(features, opt_seq, op2_jaw_top_z_mm=jaw_top_s2_mm)
-    haas_nc = gcode_opt["haas_ngc"]["text"] if "haas_ngc" in gcode_opt else _format_multitool_haas_ngc(program_number, title, opt_seq)
+    haas_nc = (
+        gcode_opt["haas_ngc"]["text"]
+        if "haas_ngc" in gcode_opt
+        else _format_multitool_haas_ngc(program_number, title, opt_seq, unit_output=unit_out_str)
+    )
 
     # Build viewer tools_table & operations_table & cad_metadata
     tools_table: Dict[str, Dict[str, Any]] = {}
@@ -3843,11 +4070,13 @@ def execute_tamp_pipeline(
         tools_table=tools_table,
         operations_table=operations_table,
         probing_config=eff_probing,
+        output_units=unit_out_str,
     )
 
     cad_metadata: Dict[str, Any] = {
         "is_step_cad": features.is_step_cad,
         "source_units": features.source_unit,
+        "output_units": unit_out_str,
         "setup_label": features.setup_axis_label,
         "setup_summary": setup_summary,
         "workholding_summary": workholding_spec["summary"],
@@ -3912,6 +4141,8 @@ def execute_tamp_pipeline(
         warnings=warnings_list,
         opt_probing_time_s=float(v_opt["engagement"].get("probing_time_s", 0.0)),
         min_vise_clearance_mm=float(audit["min_vise_clearance_mm"]),
+        output_units=unit_out_str,
+        gcode_by_units=gcode_by_units_opt,
     )
 
 
@@ -3936,8 +4167,24 @@ def export_tamp_result_to_viewer_bundle(
     haas_dir.mkdir(parents=True, exist_ok=True)
 
     pid = res.part_id
-    nc_name = f"O{((program_number - 1) % 99999) + 1:05d}_{pid}.nc"
+    prog_prefix = f"O{((program_number - 1) % 99999) + 1:05d}_{pid}"
+    nc_name = f"{prog_prefix}.nc"
     (haas_dir / nc_name).write_text(res.haas_ngc_program, encoding="utf-8")
+
+    nc_name_mm = f"{prog_prefix}_mm.nc"
+    nc_name_in = f"{prog_prefix}_in.nc"
+    mm_txt = str((res.gcode_by_units.get("mm") or {}).get("haas_ngc", {}).get("text") or "")
+    in_txt = str((res.gcode_by_units.get("inch") or {}).get("haas_ngc", {}).get("text") or "")
+    if not mm_txt:
+        mm_txt = res.haas_ngc_program if res.output_units == "mm" else ""
+    if not in_txt:
+        in_txt = res.haas_ngc_program if res.output_units == "inch" else ""
+    if mm_txt:
+        (haas_dir / nc_name_mm).write_text(mm_txt, encoding="utf-8")
+    if in_txt:
+        (haas_dir / nc_name_in).write_text(in_txt, encoding="utf-8")
+    haas_mm_url = f"/downloads/haas/{nc_name_mm}" if mm_txt else f"/downloads/haas/{nc_name}"
+    haas_in_url = f"/downloads/haas/{nc_name_in}" if in_txt else f"/downloads/haas/{nc_name}"
 
     feats = res.features
     target_stl = (
@@ -3978,6 +4225,9 @@ def export_tamp_result_to_viewer_bundle(
             "camotics_project_url": haas_url,
             "camotics_nc_url": haas_url,
             "haas_nc_url": haas_url,
+            "haas_nc_mm_url": haas_mm_url,
+            "haas_nc_inch_url": haas_in_url,
+            "output_units": str(raw_v.get("output_units") or res.output_units or "mm"),
             "metrics": {
                 "cycle_time_s": round(dur_s, 3),
                 "nominal_cycle_time_s": round(res.naive_total_time_s, 3),
@@ -4012,6 +4262,8 @@ def export_tamp_result_to_viewer_bundle(
         }
         if "gcode_by_dialect" in raw_v:
             out_v["gcode_by_dialect"] = raw_v["gcode_by_dialect"]
+        if "gcode_by_units" in raw_v:
+            out_v["gcode_by_units"] = raw_v["gcode_by_units"]
         return out_v
 
     pck0 = feats.pockets[0] if feats.pockets else PocketBlueprint((-10.0, -8.0), (10.0, 8.0), feats.part_min_mm[2] * 0.5)
@@ -4099,6 +4351,9 @@ def export_tamp_result_to_viewer_bundle(
         ),
         "target_stl_url": f"/data/meshes/{pid}_target.stl",
         "rustcnc_download_url": haas_url,
+        "haas_nc_mm_url": haas_mm_url,
+        "haas_nc_inch_url": haas_in_url,
+        "output_units": str(res.output_units or "mm"),
         "variants": viewer_vars,
         "benchmark_table": [
             {

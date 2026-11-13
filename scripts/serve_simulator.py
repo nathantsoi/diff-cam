@@ -85,6 +85,7 @@ SAFE_TITLE_CHARS_RE = re.compile(r"[^A-Za-z0-9 _.#+/()-]+")
 
 ALLOWED_CAD_EXTENSIONS = frozenset({".step", ".stp", ".stl"})
 ALLOWED_UNIT_SYSTEMS = frozenset({"inches", "millimeters", "both"})
+ALLOWED_OUTPUT_UNITS = frozenset({"mm", "inch"})
 ALLOWED_SETUP_MODES = frozenset({"auto", "single_op1", "dual_op1_op2"})
 ALLOWED_CRIB_MODES = frozenset({"selected_crib", "all_unit"})
 
@@ -611,6 +612,15 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid unit_system."})
             return
 
+        raw_out_units = req_data.get("output_units")
+        if raw_out_units is not None and str(raw_out_units).strip() != "":
+            out_units = str(raw_out_units).strip().lower()
+            if out_units not in ALLOWED_OUTPUT_UNITS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid output_units."})
+                return
+        else:
+            out_units = "inch" if unit_sys == "inches" else "mm"
+
         crib_mode = str(req_data.get("crib_mode") or "all_unit").strip().lower()
         if crib_mode not in ALLOWED_CRIB_MODES:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid crib_mode."})
@@ -715,6 +725,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 enable_ots_tool_setter=enable_ots,
                 enable_chamfer=enable_chamfer,
                 enable_threading=enable_threading,
+                output_units=out_units,
             )
             _, manifest_entry = export_tamp_result_to_viewer_bundle(
                 res,

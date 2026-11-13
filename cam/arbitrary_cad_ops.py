@@ -27,6 +27,11 @@ from benchmarks import contracts as C
 from cam.step_brep import BRepChamferFeature, BRepFreeformRegion, BRepHoleFeature
 
 
+# Standard roughing / rest-adaptive tolerance left for dedicated finishing passes (0.010 in)
+ROUGH_STOCK_TO_LEAVE_IN: float = 0.010
+ROUGH_STOCK_TO_LEAVE_MM: float = 0.254
+
+
 # ---------------------------------------------------------------------------
 # 1. Marching-Squares 2D Iso-Contour Extraction & Simplification
 # ---------------------------------------------------------------------------
@@ -208,10 +213,16 @@ def build_facing_motion_plan(
     doc_mm: float,
     woc_mm: float,
     base_feed_mm_s: float,
+    finish_allowance_mm: float = ROUGH_STOCK_TO_LEAVE_MM,
     rapid_mm_s: float = 100.0,
     z_safe_mm: float = 6.0,
 ) -> C.MotionPlan:
-    """Multi-pass bidirectional zig-zag facing across stock XY with outside-air lead-in/out."""
+    """Multi-pass bidirectional zig-zag facing with optional finishing skim pass at ``z_face_target_mm``.
+
+    When ``total_dz > 0.38`` mm and ``finish_allowance_mm > 0``, roughing passes stop at
+    ``z_face_target_mm + min(finish_allowance_mm, 0.5 * total_dz)`` and are followed by a
+    dedicated ``0.50 * D`` stepover finishing skim at ``z_face_target_mm``.
+    """
     x0, y0, _ = stock_min_mm
     x1, y1, _ = stock_max_mm
     segs: List[C.Segment] = []
@@ -241,27 +252,39 @@ def build_facing_motion_plan(
     if total_dz <= 1e-4:
         return _make_motion_plan_from_segs([], z_safe_mm, rapid_mm_s, provenance="diffcam:facing")
 
-    n_z = max(1, int(math.ceil(total_dz / max(doc_mm, 0.25))))
-    z_levels = [z_start_top_mm - (k + 1) * (total_dz / n_z) for k in range(n_z)]
-    z_levels[-1] = z_face_target_mm
+    fin_allow = min(max(0.0, float(finish_allowance_mm)), 0.5 * total_dz) if total_dz > 0.38 else 0.0
+    rough_dz = total_dz - fin_allow
+    z_passes: List[Tuple[float, float, float]] = []
+
+    if rough_dz > 1e-4:
+        n_z = max(1, int(math.ceil(rough_dz / max(doc_mm, 0.25))))
+        for k in range(n_z):
+            zc = z_face_target_mm + fin_allow if k == n_z - 1 else z_start_top_mm - (k + 1) * (rough_dz / n_z)
+            z_passes.append((zc, float(woc_mm), float(base_feed_mm_s)))
+
+    diam = 2.0 * cutter_radius_mm
+    fin_woc = min(float(woc_mm), max(0.5, 0.50 * diam)) if fin_allow > 1e-4 else float(woc_mm)
+    fin_feed = (0.85 * float(base_feed_mm_s)) if fin_allow > 1e-4 else float(base_feed_mm_s)
+    z_passes.append((z_face_target_mm, fin_woc, fin_feed))
 
     lead_x = cutter_radius_mm + 1.5
-    span_y = max(0.1, (y1 - y0) - 0.5 * cutter_radius_mm)
-    n_y = max(1, int(math.ceil((y1 - y0) / max(woc_mm, 0.5))))
-    ys_pass = np.linspace(y0 + 0.30 * woc_mm, y1 - 0.30 * woc_mm, n_y) if n_y > 1 else np.array([0.5 * (y0 + y1)])
-    _ = span_y
-
-    for z_cut in z_levels:
+    for z_cut, pass_woc, pass_feed in z_passes:
+        n_y = max(1, int(math.ceil((y1 - y0) / max(pass_woc, 0.5))))
+        ys_pass = (
+            np.linspace(y0 + 0.30 * pass_woc, y1 - 0.30 * pass_woc, n_y)
+            if n_y > 1
+            else np.array([0.5 * (y0 + y1)])
+        )
         x_left = x0 - lead_x
         x_right = x1 + lead_x
         _push((x_left, float(ys_pass[0]), z_safe_mm), C.SegmentKind.RAPID, None)
-        _push((x_left, float(ys_pass[0]), z_cut), C.SegmentKind.FEED, 0.65 * base_feed_mm_s)
+        _push((x_left, float(ys_pass[0]), z_cut), C.SegmentKind.FEED, 0.65 * pass_feed)
         for idx, yp in enumerate(ys_pass):
             yf = float(yp)
             if idx > 0:
-                _push((cur[0], yf, z_cut), C.SegmentKind.FEED, base_feed_mm_s)
+                _push((cur[0], yf, z_cut), C.SegmentKind.FEED, pass_feed)
             x_end = x_right if (idx % 2 == 0) else x_left
-            _push((x_end, yf, z_cut), C.SegmentKind.FEED, base_feed_mm_s)
+            _push((x_end, yf, z_cut), C.SegmentKind.FEED, pass_feed)
         _push((cur[0], cur[1], z_safe_mm), C.SegmentKind.RAPID, None)
 
     _push((0.0, 0.0, z_safe_mm), C.SegmentKind.RAPID, None)
@@ -296,6 +319,7 @@ def build_levelset_clearing_motion_plan(
     woc_mm: float,
     base_feed_mm_s: float,
     radial_stock_mm: float = 0.04,
+    axial_stock_mm: float = 0.0,
     is_rest: bool = False,
     rapid_mm_s: float = 100.0,
     z_safe_mm: float = 6.0,
@@ -312,13 +336,23 @@ def build_levelset_clearing_motion_plan(
     sid = 0
 
     z_hi = float(z_top_start_mm)
-    z_lo = max(float(z_bottom_limit_mm), float(np.min(z_target_safe)))
+    ax_stock = max(0.0, float(axial_stock_mm))
+    z_target_eff = (
+        np.where(
+            z_target_safe < (z_hi - 0.10),
+            np.minimum(z_hi - 0.05, z_target_safe + ax_stock),
+            z_target_safe,
+        )
+        if ax_stock > 1e-6
+        else z_target_safe
+    )
+    z_lo = max(float(z_bottom_limit_mm), float(np.min(z_target_eff)))
     if z_hi - z_lo <= 0.12:
         return _make_motion_plan_from_segs([], z_safe_mm, rapid_mm_s, provenance="diffcam:levelset_25d")
 
     # Live simulated dexel IPW updated on every FEED move for chronological stay-down routing
     z_sim = z_ipw.copy()
-    z_min_s = float(min(z_lo - 5.0, np.min(z_target_safe) - 2.0))
+    z_min_s = float(min(z_lo - 5.0, np.min(z_target_eff) - 2.0))
     z_max_s = float(max(z_safe_mm + 2.0, np.max(z_ipw) + 2.0))
 
     def _push(pt: Tuple[float, float, float], kind: C.SegmentKind, feed: Optional[float]) -> None:
@@ -345,19 +379,19 @@ def build_levelset_clearing_motion_plan(
         sid += 1
 
     # 1. Detect genuine horizontal floors (ignoring angled chamfer/countersink/fillet slopes)
-    gx_sl = np.zeros_like(z_target_safe)
-    gy_sl = np.zeros_like(z_target_safe)
+    gx_sl = np.zeros_like(z_target_eff)
+    gy_sl = np.zeros_like(z_target_eff)
     if nx >= 3:
-        gx_sl[1:-1, :] = 0.5 * np.abs(z_target_safe[2:, :] - z_target_safe[:-2, :])
+        gx_sl[1:-1, :] = 0.5 * np.abs(z_target_eff[2:, :] - z_target_eff[:-2, :])
     if ny >= 3:
-        gy_sl[:, 1:-1] = 0.5 * np.abs(z_target_safe[:, 2:] - z_target_safe[:, :-2])
+        gy_sl[:, 1:-1] = 0.5 * np.abs(z_target_eff[:, 2:] - z_target_eff[:, :-2])
     flat_tol = max(0.035, 0.09 * pitch)
-    in_band = (z_target_safe >= z_lo - 0.05) & (z_target_safe <= z_hi - 0.12)
+    in_band = (z_target_eff >= z_lo - 0.05) & (z_target_eff <= z_hi - 0.12)
     flat_cells = in_band & (gx_sl <= flat_tol) & (gy_sl <= flat_tol)
 
     true_floors: List[float] = []
     if np.any(flat_cells):
-        q_vals = np.round(z_target_safe[flat_cells] * 20.0) / 20.0
+        q_vals = np.round(z_target_eff[flat_cells] * 20.0) / 20.0
         u_vals, u_cnts = np.unique(q_vals, return_counts=True)
         min_floor_px = max(10, int(math.ceil(3.5 / max(pitch * pitch, 1e-4))))
         floor_cands = [
@@ -375,7 +409,7 @@ def build_levelset_clearing_motion_plan(
                 merged.append((fv, fc))
         true_floors = [round(fv, 4) for fv, _ in merged]
 
-    if np.any(z_target_safe <= z_lo + 0.08):
+    if np.any(z_target_eff <= z_lo + 0.08):
         if not true_floors or abs(true_floors[-1] - z_lo) > 0.18:
             if true_floors and (true_floors[-1] - z_lo) < 0.25:
                 true_floors[-1] = round(z_lo, 4)
@@ -435,7 +469,8 @@ def build_levelset_clearing_motion_plan(
     x0_p, y0_p = float(xs_pad[0]), float(ys_pad[0])
 
     step_xy = max(0.35, float(woc_mm))
-    r_req = cutter_radius_mm + max(0.05, radial_stock_mm) + 0.55 * pitch
+    grid_guard = (0.20 * pitch) if radial_stock_mm >= 0.15 else (0.55 * pitch)
+    r_req = cutter_radius_mm + max(0.05, radial_stock_mm) + grid_guard
     reach_r = cutter_radius_mm * (0.82 if is_rest else 0.96)
     simp_tol = min(0.10, 0.18 * pitch)
     closed_tol = max(0.35, 1.15 * pitch)
@@ -448,7 +483,7 @@ def build_levelset_clearing_motion_plan(
         if cached is not None:
             return cached
         p_sol = np.zeros((nx_p, ny_p), dtype=bool)
-        p_sol[pad : pad + nx, pad : pad + ny] = z_target_safe > (zk + 0.035)
+        p_sol[pad : pad + nx, pad : pad + ny] = z_target_eff > (zk + 0.035)
         d_prt = (
             distance_transform_edt(~p_sol) * pitch
             if np.any(p_sol)
@@ -1059,6 +1094,409 @@ def build_levelset_clearing_motion_plan(
     return _make_motion_plan_from_segs(segs, z_safe_mm, rapid_mm_s, provenance="diffcam:levelset_25d")
 
 
+def build_contour_finishing_motion_plan(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    z_target_safe: np.ndarray,
+    z_ipw: np.ndarray,
+    cutter_radius_mm: float,
+    *,
+    z_top_start_mm: float,
+    z_bottom_limit_mm: float,
+    doc_mm: float,
+    woc_mm: float,
+    base_feed_mm_s: float,
+    rapid_mm_s: float = 100.0,
+    z_safe_mm: float = 6.0,
+    holder_bottom_mm: float = 35.0,
+    holder_radius_mm: float = 0.0,
+) -> C.MotionPlan:
+    """2.5D horizontal floor skim & climb-milled wall iso-contour finishing passes to 0.000 in nominal."""
+    pitch = float(xs[1] - xs[0]) if len(xs) > 1 else 0.5
+    nx, ny = z_target_safe.shape
+    x0_g = float(xs[0])
+    y0_g = float(ys[0])
+    segs: List[C.Segment] = []
+    cur = (0.0, 0.0, z_safe_mm)
+    sid = 0
+
+    z_hi = float(z_top_start_mm)
+    z_lo = max(float(z_bottom_limit_mm), float(np.min(z_target_safe)))
+    if z_hi - z_lo <= 0.12:
+        return _make_motion_plan_from_segs([], z_safe_mm, rapid_mm_s, provenance="diffcam:contour_finish")
+
+    z_sim = z_ipw.copy()
+    z_min_s = float(min(z_lo - 5.0, np.min(z_target_safe) - 2.0))
+    z_max_s = float(max(z_safe_mm + 2.0, np.max(z_ipw) + 2.0))
+
+    def _push(pt: Tuple[float, float, float], kind: C.SegmentKind, feed: Optional[float]) -> None:
+        nonlocal cur, sid
+        dist = math.dist(cur, pt)
+        if dist <= 1e-6:
+            return
+        if kind != C.SegmentKind.RAPID:
+            _sweep_removes_or_updates_dexels(
+                xs, ys, z_sim, x0_g, y0_g, pitch, cutter_radius_mm, z_min_s, z_max_s, cur, pt, mutate=True
+            )
+        spd = rapid_mm_s if kind == C.SegmentKind.RAPID or feed is None else feed
+        segs.append(
+            C.Segment(
+                id=f"cf{sid:05d}",
+                kind=kind,
+                start_mm=cur,
+                end_mm=pt,
+                feed_mm_s=None if kind == C.SegmentKind.RAPID else round(float(spd), 4),
+                duration_s=dist / max(spd, 1e-6),
+            )
+        )
+        cur = pt
+        sid += 1
+
+    # 1. Detect genuine horizontal floors (ignoring angled chamfers/fillets)
+    gx_sl = np.zeros_like(z_target_safe)
+    gy_sl = np.zeros_like(z_target_safe)
+    if nx >= 3:
+        gx_sl[1:-1, :] = 0.5 * np.abs(z_target_safe[2:, :] - z_target_safe[:-2, :])
+    if ny >= 3:
+        gy_sl[:, 1:-1] = 0.5 * np.abs(z_target_safe[:, 2:] - z_target_safe[:, :-2])
+    flat_tol = max(0.035, 0.09 * pitch)
+    in_band = (z_target_safe >= z_lo - 0.05) & (z_target_safe <= z_hi - 0.08)
+    flat_cells = in_band & (gx_sl <= flat_tol) & (gy_sl <= flat_tol)
+
+    true_floors: List[float] = []
+    if np.any(flat_cells):
+        q_vals = np.round(z_target_safe[flat_cells] * 20.0) / 20.0
+        u_vals, u_cnts = np.unique(q_vals, return_counts=True)
+        min_floor_px = max(10, int(math.ceil(3.5 / max(pitch * pitch, 1e-4))))
+        floor_cands = [
+            (float(v), int(c))
+            for v, c in zip(u_vals, u_cnts)
+            if c >= min_floor_px and (z_lo - 0.02 <= float(v) <= z_hi - 0.08)
+        ]
+        floor_cands.sort(key=lambda vc: vc[0], reverse=True)
+        merged: List[Tuple[float, int]] = []
+        for fv, fc in floor_cands:
+            if merged and (merged[-1][0] - fv) < 0.25:
+                if fc > merged[-1][1]:
+                    merged[-1] = (fv, fc)
+            else:
+                merged.append((fv, fc))
+        true_floors = [round(fv, 4) for fv, _ in merged]
+
+    if np.any(z_target_safe <= z_lo + 0.08):
+        if not true_floors or abs(true_floors[-1] - z_lo) > 0.18:
+            if true_floors and (true_floors[-1] - z_lo) < 0.25:
+                true_floors[-1] = round(z_lo, 4)
+            else:
+                true_floors.append(round(z_lo, 4))
+    elif not true_floors:
+        true_floors.append(round(z_lo, 4))
+    true_floors = sorted(set(true_floors), reverse=True)
+
+    pad = max(3, int(math.ceil((2.15 * cutter_radius_mm + 1.5) / pitch)))
+    xs_pad = np.concatenate(
+        [
+            xs[0] - np.arange(pad, 0, -1, dtype=np.float64) * pitch,
+            xs,
+            xs[-1] + np.arange(1, pad + 1, dtype=np.float64) * pitch,
+        ]
+    )
+    ys_pad = np.concatenate(
+        [
+            ys[0] - np.arange(pad, 0, -1, dtype=np.float64) * pitch,
+            ys,
+            ys[-1] + np.arange(1, pad + 1, dtype=np.float64) * pitch,
+        ]
+    )
+    nx_p, ny_p = len(xs_pad), len(ys_pad)
+    x0_p, y0_p = float(xs_pad[0]), float(ys_pad[0])
+
+    r_fin = cutter_radius_mm + max(0.04, 0.20 * pitch)
+    simp_wall = min(0.020, 0.045 * pitch)
+    simp_floor = min(0.06, 0.14 * pitch)
+    closed_tol = max(0.35, 1.15 * pitch)
+    step_floor = min(max(0.35, float(woc_mm)), max(0.45, 0.55 * 2.0 * cutter_radius_mm))
+    v_fin = 0.85 * float(base_feed_mm_s)
+    v_glide = min(rapid_mm_s * 0.85, 2.25 * float(base_feed_mm_s))
+
+    dist_cache: Dict[float, Tuple[np.ndarray, np.ndarray]] = {}
+
+    def _get_dist_and_safe(z_val: float) -> Tuple[np.ndarray, np.ndarray]:
+        zk = round(float(z_val), 3)
+        cached = dist_cache.get(zk)
+        if cached is not None:
+            return cached
+        p_sol = np.zeros((nx_p, ny_p), dtype=bool)
+        p_sol[pad : pad + nx, pad : pad + ny] = z_target_safe > (zk + 0.035)
+        d_prt = (
+            distance_transform_edt(~p_sol) * pitch
+            if np.any(p_sol)
+            else np.full((nx_p, ny_p), 999.0, dtype=np.float64)
+        )
+        sm = d_prt >= r_fin
+        dist_cache[zk] = (d_prt, sm)
+        return d_prt, sm
+
+    def _holder_ok_at(px_c: float, py_c: float, z_tip: float) -> bool:
+        if holder_radius_mm <= cutter_radius_mm + 0.1:
+            return True
+        z_hld = z_tip + holder_bottom_mm
+        if z_hld > z_max_s:
+            return True
+        ix0 = max(0, int(math.floor((px_c - holder_radius_mm - x0_g) / pitch)))
+        ix1 = min(nx, int(math.ceil((px_c + holder_radius_mm - x0_g) / pitch)) + 1)
+        iy0 = max(0, int(math.floor((py_c - holder_radius_mm - y0_g) / pitch)))
+        iy1 = min(ny, int(math.ceil((py_c + holder_radius_mm - y0_g) / pitch)) + 1)
+        if ix0 < ix1 and iy0 < iy1 and float(np.max(z_sim[ix0:ix1, iy0:iy1])) > z_hld - 0.15:
+            return False
+        return True
+
+    def _chord_in_safe(pa_xy: Tuple[float, float], pb_xy: Tuple[float, float], sm: np.ndarray) -> bool:
+        d_xy = math.hypot(pb_xy[0] - pa_xy[0], pb_xy[1] - pa_xy[1])
+        n_chk = max(2, int(math.ceil(d_xy / max(0.35 * pitch, 0.18))))
+        for s_k in range(n_chk + 1):
+            u_f = s_k / n_chk
+            mx = pa_xy[0] + u_f * (pb_xy[0] - pa_xy[0])
+            my = pa_xy[1] + u_f * (pb_xy[1] - pa_xy[1])
+            ix_m = int(round((mx - x0_p) / pitch))
+            iy_m = int(round((my - y0_p) / pitch))
+            if not (0 <= ix_m < nx_p and 0 <= iy_m < ny_p and sm[ix_m, iy_m]):
+                return False
+        return True
+
+    def _safe_retract() -> None:
+        if cur[2] >= z_safe_mm - 1e-5:
+            return
+        p_up = (cur[0], cur[1], z_safe_mm)
+        vp = _sweep_removes_or_updates_dexels(
+            xs, ys, z_sim, x0_g, y0_g, pitch, cutter_radius_mm, z_min_s, z_max_s, cur, p_up, mutate=False
+        )
+        if vp <= 1e-7:
+            _push(p_up, C.SegmentKind.RAPID, None)
+        else:
+            _push(p_up, C.SegmentKind.FEED, v_glide)
+
+    def _loop_has_stock(lp: np.ndarray, z_cut: float, dist_ipw: np.ndarray) -> bool:
+        if len(lp) < 3:
+            return False
+        min_x_lim = float(xs[0]) - cutter_radius_mm - 1.2
+        max_x_lim = float(xs[-1]) + cutter_radius_mm + 1.2
+        min_y_lim = float(ys[0]) - cutter_radius_mm - 1.2
+        max_y_lim = float(ys[-1]) + cutter_radius_mm + 1.2
+        in_bounds = False
+        near_stock = False
+        step_chk = max(1, len(lp) // 36)
+        for k in range(0, len(lp), step_chk):
+            px, py = float(lp[k, 0]), float(lp[k, 1])
+            if min_x_lim <= px <= max_x_lim and min_y_lim <= py <= max_y_lim:
+                in_bounds = True
+            ix = min(max(int(round((px - x0_p) / pitch)), 0), nx_p - 1)
+            iy = min(max(int(round((py - y0_p) / pitch)), 0), ny_p - 1)
+            if dist_ipw[ix, iy] <= r_fin + 0.65:
+                near_stock = True
+                break
+        if not in_bounds or not near_stock:
+            return False
+        # Verify loop length is meaningful (> 0.6 mm)
+        tot_l = float(np.sum(np.hypot(np.diff(lp[:, 0]), np.diff(lp[:, 1]))))
+        return tot_l >= 0.60
+
+    def _compute_arc_lead(
+        loop: np.ndarray, is_cl: bool, d_prt: np.ndarray, z_cut: float
+    ) -> Optional[Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]]:
+        if not is_cl or len(loop) < 4:
+            return None
+        s0 = (float(loop[0, 0]), float(loop[0, 1]))
+        s1 = (float(loop[1, 0]), float(loop[1, 1]))
+        ds = math.hypot(s1[0] - s0[0], s1[1] - s0[1])
+        if ds <= 1e-4:
+            return None
+        tx, ty = (s1[0] - s0[0]) / ds, (s1[1] - s0[1]) / ds
+        # Inward normal into safe_mask (left side of CCW/climb iso-contour)
+        nx_in, ny_in = -ty, tx
+        r_arc = min(0.42 * cutter_radius_mm, 1.25)
+        if r_arc < 0.18:
+            return None
+        cx_a = s0[0] + r_arc * nx_in
+        cy_a = s0[1] + r_arc * ny_in
+
+        # Build 4-chord quarter-arc lead-in ending tangent to S0, and symmetric lead-out
+        n_q = 4
+        lead_in: List[Tuple[float, float]] = []
+        for q_i in range(n_q + 1):
+            th = (math.pi * 0.5) * (1.0 - q_i / n_q)
+            px = cx_a - r_arc * math.sin(th) * tx - r_arc * math.cos(th) * nx_in
+            py = cy_a - r_arc * math.sin(th) * ty - r_arc * math.cos(th) * ny_in
+            ix = min(max(int(round((px - x0_p) / pitch)), 0), nx_p - 1)
+            iy = min(max(int(round((py - y0_p) / pitch)), 0), ny_p - 1)
+            if d_prt[ix, iy] < r_fin - 0.12 * pitch or not _holder_ok_at(px, py, z_cut):
+                return None
+            lead_in.append((px, py))
+
+        lead_out: List[Tuple[float, float]] = []
+        for q_i in range(1, n_q + 1):
+            th = (math.pi * 0.5) * (q_i / n_q)
+            px = cx_a + r_arc * math.sin(th) * tx - r_arc * math.cos(th) * nx_in
+            py = cy_a + r_arc * math.sin(th) * ty - r_arc * math.cos(th) * ny_in
+            ix = min(max(int(round((px - x0_p) / pitch)), 0), nx_p - 1)
+            iy = min(max(int(round((py - y0_p) / pitch)), 0), ny_p - 1)
+            if d_prt[ix, iy] < r_fin - 0.12 * pitch or not _holder_ok_at(px, py, z_cut):
+                lead_out = []
+                break
+            lead_out.append((px, py))
+        return lead_in, lead_out
+
+    def _move_to_entry_and_cut(
+        entry_xy: Tuple[float, float],
+        pre_pts: List[Tuple[float, float]],
+        loop: np.ndarray,
+        post_pts: List[Tuple[float, float]],
+        z_cut: float,
+        sm: np.ndarray,
+    ) -> None:
+        sx, sy = entry_xy
+        moved_stay_down = False
+        if cur[2] < z_safe_mm - 0.2:
+            # Direct safe link at current/cut Z or low glide in cleared IPW
+            d_xy = math.hypot(sx - cur[0], sy - cur[1])
+            if (
+                abs(cur[2] - z_cut) <= 1e-4
+                and d_xy <= 3.0 * cutter_radius_mm + 2.0
+                and _chord_in_safe((cur[0], cur[1]), (sx, sy), sm)
+                and _holder_ok_at(sx, sy, z_cut)
+            ):
+                if (
+                    _sweep_removes_or_updates_dexels(
+                        xs, ys, z_sim, x0_g, y0_g, pitch, max(0.08, cutter_radius_mm - 0.02),
+                        z_min_s, z_max_s, (cur[0], cur[1], z_cut), (sx, sy, z_cut), mutate=False,
+                    )
+                    <= 1e-6
+                ):
+                    _push((sx, sy, z_cut), C.SegmentKind.FEED, v_glide)
+                    moved_stay_down = True
+            if not moved_stay_down and cur[2] >= z_cut - 1e-4:
+                z_gl = min(z_safe_mm - 0.35, max(cur[2], z_cut) + 0.30)
+                if _chord_in_safe((cur[0], cur[1]), (sx, sy), sm) and _holder_ok_at(sx, sy, z_gl):
+                    v_air_chk = _sweep_removes_or_updates_dexels(
+                        xs, ys, z_sim, x0_g, y0_g, pitch, max(0.08, cutter_radius_mm - 0.02),
+                        z_min_s, z_max_s, (cur[0], cur[1], z_gl), (sx, sy, z_gl), mutate=False,
+                    )
+                    if v_air_chk <= 1e-6:
+                        if abs(cur[2] - z_gl) > 1e-5:
+                            _push((cur[0], cur[1], z_gl), C.SegmentKind.FEED, v_glide)
+                        _push((sx, sy, z_gl), C.SegmentKind.FEED, v_glide)
+                        _push((sx, sy, z_cut), C.SegmentKind.FEED, 0.72 * v_fin)
+                        moved_stay_down = True
+
+        if not moved_stay_down:
+            _safe_retract()
+            _push((sx, sy, z_safe_mm), C.SegmentKind.RAPID, None)
+            z_appr = min(z_safe_mm, z_cut + 0.65)
+            v_appr = _sweep_removes_or_updates_dexels(
+                xs, ys, z_sim, x0_g, y0_g, pitch, cutter_radius_mm, z_min_s, z_max_s,
+                (sx, sy, z_safe_mm), (sx, sy, z_appr), mutate=False,
+            )
+            _push((sx, sy, z_appr), C.SegmentKind.RAPID if v_appr <= 1e-7 else C.SegmentKind.FEED, None if v_appr <= 1e-7 else 0.65 * v_fin)
+            _push((sx, sy, z_cut), C.SegmentKind.FEED, 0.70 * v_fin)
+
+        for px, py in pre_pts[1:]:
+            _push((px, py, z_cut), C.SegmentKind.FEED, v_fin)
+        for k in range(1, len(loop)):
+            _push((float(loop[k, 0]), float(loop[k, 1]), z_cut), C.SegmentKind.FEED, v_fin)
+        for px, py in post_pts:
+            _push((px, py, z_cut), C.SegmentKind.FEED, v_fin)
+
+    # 2. Finish each detected floor & its surrounding vertical/pocket walls top-down
+    z_prev_f = z_hi
+    for z_floor in true_floors:
+        d_prt, sm = _get_dist_and_safe(z_floor)
+        ipw_pad = np.full((nx_p, ny_p), -1e6, dtype=np.float64)
+        ipw_pad[pad : pad + nx, pad : pad + ny] = z_sim
+        ipw_rem = ipw_pad > (z_floor + 0.015)
+
+        # 2a. Horizontal floor finishing skim passes over remaining floor stock
+        if np.any(ipw_rem & sm):
+            dist_ipw = distance_transform_edt(~(ipw_rem & sm)) * pitch
+            floor_act = sm & (dist_ipw <= 0.75 * cutter_radius_mm)
+            if int(np.count_nonzero(floor_act)) >= 4:
+                d_in_f = distance_transform_edt(floor_act) * pitch
+                d_max_f = float(np.max(d_in_f))
+                if d_max_f > 0.25 * pitch:
+                    iso_f: List[float] = [max(0.45 * pitch, min(0.35 * step_floor, 0.55 * d_max_f))]
+                    lv_f = iso_f[0] + step_floor
+                    while lv_f < d_max_f - 0.20 * pitch and len(iso_f) < 28:
+                        iso_f.append(lv_f)
+                        lv_f += step_floor
+                    floor_loops: List[Tuple[np.ndarray, bool]] = []
+                    for iv_f in reversed(iso_f):
+                        for lp_f in trace_iso_contours_2d(xs_pad, ys_pad, d_in_f, iv_f, simplify_tol_mm=simp_floor):
+                            is_clf = len(lp_f) >= 4 and math.hypot(float(lp_f[0, 0] - lp_f[-1, 0]), float(lp_f[0, 1] - lp_f[-1, 1])) <= closed_tol
+                            if is_clf:
+                                lp_f = np.vstack([lp_f[:-1], lp_f[0:1]])
+                            if _loop_has_stock(lp_f, z_floor, dist_ipw):
+                                floor_loops.append((lp_f, is_clf))
+                    for lp_f, is_clf in floor_loops:
+                        lp_r = _rotate_closed_loop_nearest(lp_f, (cur[0], cur[1])) if is_clf else lp_f
+                        sx_f, sy_f = float(lp_r[0, 0]), float(lp_r[0, 1])
+                        if _holder_ok_at(sx_f, sy_f, z_floor):
+                            _move_to_entry_and_cut((sx_f, sy_f), [], lp_r, [], z_floor, sm)
+
+        # 2b. Climb-milled wall iso-contour passes (sliced by finish DOC down to z_floor)
+        dz_wall = z_prev_f - z_floor
+        fin_doc = max(doc_mm, 1.5)
+        n_w = max(1, min(4, int(math.ceil(max(0.0, dz_wall) / fin_doc))))
+        wall_zs = [z_floor if w_i == n_w - 1 else round(z_prev_f - ((w_i + 1) / n_w) * dz_wall, 4) for w_i in range(n_w)]
+
+        for z_w in wall_zs:
+            d_w, sm_w = _get_dist_and_safe(z_w)
+            ipw_w = np.full((nx_p, ny_p), -1e6, dtype=np.float64)
+            ipw_w[pad : pad + nx, pad : pad + ny] = z_sim
+            rem_w = ipw_w > (z_w + 0.015)
+            if not np.any(rem_w):
+                continue
+            dist_ipw_w = distance_transform_edt(~rem_w) * pitch
+            raw_walls = trace_iso_contours_2d(xs_pad, ys_pad, d_w, r_fin, simplify_tol_mm=simp_wall)
+            cand_walls: List[Tuple[np.ndarray, bool]] = []
+            for lp_w in raw_walls:
+                is_clw = len(lp_w) >= 4 and math.hypot(float(lp_w[0, 0] - lp_w[-1, 0]), float(lp_w[0, 1] - lp_w[-1, 1])) <= closed_tol
+                if is_clw:
+                    lp_w = np.vstack([lp_w[:-1], lp_w[0:1]])
+                if _loop_has_stock(lp_w, z_w, dist_ipw_w):
+                    cand_walls.append((lp_w, is_clw))
+
+            rem_w_loops = list(cand_walls)
+            while rem_w_loops:
+                cur_xy_now = (cur[0], cur[1])
+
+                def _w_dist(item: Tuple[np.ndarray, bool]) -> float:
+                    arr_w, cl_w = item
+                    if cl_w:
+                        d2 = (arr_w[:, 0] - cur_xy_now[0]) ** 2 + (arr_w[:, 1] - cur_xy_now[1]) ** 2
+                        return float(math.sqrt(float(np.min(d2))))
+                    return math.hypot(float(arr_w[0, 0]) - cur_xy_now[0], float(arr_w[0, 1]) - cur_xy_now[1])
+
+                best_idx = min(range(len(rem_w_loops)), key=lambda i: _w_dist(rem_w_loops[i]))
+                lp_raw, is_clw = rem_w_loops.pop(best_idx)
+                lp_rot = _rotate_closed_loop_nearest(lp_raw, cur_xy_now) if is_clw else lp_raw
+                arc = _compute_arc_lead(lp_rot, is_clw, d_w, z_w)
+                if arc is not None:
+                    lead_in, lead_out = arc
+                    entry_pt = lead_in[0]
+                    pre_pts = lead_in
+                else:
+                    entry_pt = (float(lp_rot[0, 0]), float(lp_rot[0, 1]))
+                    pre_pts = []
+                    lead_out = []
+                if _holder_ok_at(entry_pt[0], entry_pt[1], z_w):
+                    _move_to_entry_and_cut(entry_pt, pre_pts, lp_rot, lead_out, z_w, sm_w)
+
+        z_prev_f = z_floor
+
+    _safe_retract()
+    _push((0.0, 0.0, z_safe_mm), C.SegmentKind.RAPID, None)
+    return _make_motion_plan_from_segs(segs, z_safe_mm, rapid_mm_s, provenance="diffcam:contour_finish")
+
+
 def build_3d_ball_scallop_motion_plan(
     xs: np.ndarray,
     ys: np.ndarray,
@@ -1069,7 +1507,7 @@ def build_3d_ball_scallop_motion_plan(
     *,
     stepover_mm: float,
     base_feed_mm_s: float,
-    stock_leave_z_mm: float = 0.06,
+    stock_leave_z_mm: float = 0.0,
     rapid_mm_s: float = 100.0,
     z_safe_mm: float = 6.0,
     z_ipw: Optional[np.ndarray] = None,
@@ -1628,6 +2066,7 @@ def optimize_arbitrary_cwe_plan(
     z_safe_mm: float = 6.0,
     naive_nominal_override: Optional[C.MotionPlan] = None,
     rapid_check_radius_mm: Optional[float] = None,
+    is_finishing: bool = False,
 ) -> Tuple[C.MotionPlan, C.MotionPlan, C.MotionPlan, float]:
     """Subdivide, shortcut verified air moves, and Adam-optimize per-segment chipload on persistent IPW.
 
@@ -1897,8 +2336,12 @@ def optimize_arbitrary_cwe_plan(
     uu = 1.0 - 2.0 * u_ae[thin_mask]
     sin_eff[thin_mask] = np.maximum(0.32, np.sqrt(np.maximum(1.0 - uu * uu, 1e-6)))
 
-    v_lo = max(1.5, 0.45 * base_feed_mm_s)
-    v_hi = max(base_feed_mm_s * 1.40, min(max_feed_mm_s * 1.35, 2.65 * base_feed_mm_s))
+    v_lo = max(1.5, (0.72 if is_finishing else 0.45) * base_feed_mm_s)
+    v_hi = (
+        min(max_feed_mm_s, 1.15 * base_feed_mm_s)
+        if is_finishing
+        else max(base_feed_mm_s * 1.40, min(max_feed_mm_s * 1.35, 2.65 * base_feed_mm_s))
+    )
     v_air = min(rapid_mm_s * 0.72, max(v_hi, 2.8 * base_feed_mm_s))
 
     # Precompute exact segment tangent vectors u_vec & effective lengths for G187/G64 blended timing gradient
@@ -1922,10 +2365,10 @@ def optimize_arbitrary_cwe_plan(
 
     h_nom_ref = (base_feed_mm_s / tooth_freq) * 0.86
     h_star = max(0.005, float(target_hex_mm), h_nom_ref)
-    w_chip = 0.85
-    w_overload = 3.0
+    w_chip = 1.60 if is_finishing else 0.85
+    w_overload = 3.5 if is_finishing else 3.0
     w_mrr = 2.8
-    w_smooth = 0.04
+    w_smooth = 0.28 if is_finishing else 0.04
     lr = 0.12
 
     for it in range(1, max(1, int(opt_iters)) + 1):

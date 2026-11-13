@@ -12,10 +12,86 @@
   const KEYFRAME_STRIDE = 16;
 
   const INCH_MM = 25.4;
+  const INCH_MM3 = INCH_MM * INCH_MM * INCH_MM; // 16387.064
   const HP_TO_KW = 0.745699872;
   const LBF_IN_TO_NM = 0.112984829;
   const BLENDED_EPS_LEN_MM = 1e-4;
   const BLENDED_EPS_VEL_MM_S = 1e-4;
+
+  function normalizeDisplayUnits(u) {
+    const s = String(u || "").trim().toLowerCase();
+    if (s === "in" || s === "inch" || s === "inches" || s === "imperial" || s === "us" || s === "g20") {
+      return "inch";
+    }
+    return "mm";
+  }
+
+  function formatCoord(mm, units) {
+    const val = Number(mm || 0);
+    if (normalizeDisplayUnits(units) === "inch") {
+      return (val / INCH_MM).toFixed(4) + " in";
+    }
+    return val.toFixed(3) + " mm";
+  }
+
+  function formatLength(mm, units, decMm, decIn) {
+    const val = Number(mm || 0);
+    const dMm = decMm !== undefined ? decMm : 2;
+    const dIn = decIn !== undefined ? decIn : 4;
+    if (normalizeDisplayUnits(units) === "inch") {
+      return (val / INCH_MM).toFixed(dIn) + " in";
+    }
+    return val.toFixed(dMm) + " mm";
+  }
+
+  function formatFeedRate(mmS, units) {
+    const val = Number(mmS || 0);
+    if (normalizeDisplayUnits(units) === "inch") {
+      return ((val * 60.0) / INCH_MM).toFixed(1) + " IPM";
+    }
+    return val.toFixed(1) + " mm/s (" + Math.round(val * 60.0) + " mm/min)";
+  }
+
+  function formatFeedShort(mmS, units) {
+    const val = Number(mmS || 0);
+    if (normalizeDisplayUnits(units) === "inch") {
+      return ((val * 60.0) / INCH_MM).toFixed(1) + " IPM";
+    }
+    return val.toFixed(1) + " mm/s";
+  }
+
+  function formatChipLoad(mm, units) {
+    const val = Number(mm || 0);
+    if (normalizeDisplayUnits(units) === "inch") {
+      return (val / INCH_MM).toFixed(4) + " IPT";
+    }
+    return val.toFixed(4) + " mm/tooth";
+  }
+
+  function formatChipShort(mm, units) {
+    const val = Number(mm || 0);
+    if (normalizeDisplayUnits(units) === "inch") {
+      return (val / INCH_MM).toFixed(4) + " in";
+    }
+    return val.toFixed(4) + " mm";
+  }
+
+  function formatVolume(mm3, units, decMm) {
+    const val = Number(mm3 || 0);
+    const dMm = decMm !== undefined ? decMm : 1;
+    if (normalizeDisplayUnits(units) === "inch") {
+      return (val / INCH_MM3).toFixed(4) + " in³";
+    }
+    return val.toFixed(dMm) + " mm³";
+  }
+
+  function formatMrr(mm3S, units) {
+    const val = Number(mm3S || 0);
+    if (normalizeDisplayUnits(units) === "inch") {
+      return ((val * 60.0) / INCH_MM3).toFixed(2) + " in³/min";
+    }
+    return val.toFixed(1) + " mm³/s";
+  }
 
   const STOCK_PALETTES = {
     green: { skin: [0.22, 0.56, 0.26], alloy: [0.73, 0.79, 0.86], wall: [0.64, 0.71, 0.79] },
@@ -2033,9 +2109,13 @@
     const map = {
       facing: "Face",
       pocket_adaptive: "Rough",
+      pocket_rough: "Pocket Rough",
       pocket_rest: "Rest",
+      pocket_rest_finish: "Pocket Rest",
       levelset_rough: "Rough",
       levelset_rest_finish: "Rest Finish",
+      contour_finish: "Contour Finish",
+      "3d_ball_scallop": "3D Scallop",
       helical_bore: "Helix Bore",
       exterior_contour: "Contour",
       freeform_3d_surfacing: "3D Surf",
@@ -2047,6 +2127,9 @@
       thread_mill: "Thread",
       op2_hat_facing: "Op2 Hat Face",
       op2_adaptive_pocket: "Op2 Pocket",
+      op2_levelset_rough: "Op2 Rough",
+      op2_levelset_rest_finish: "Op2 Rest",
+      op2_contour_finish: "Op2 Finish",
       wips_probe: "WIPS Probe",
       ots_tool_set: "OTS Set",
     };
@@ -3189,6 +3272,38 @@
           "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm (+0.39 in) above top surface; set rough initial G54 XYZ.",
           "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
+        checklist_mm: [
+          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T99, Ø6.0 mm ruby ball) in ATC.",
+          "Seat " +
+            lx.toFixed(1) +
+            " × " +
+            ly.toFixed(1) +
+            " × " +
+            lz.toFixed(1) +
+            " mm billet on " +
+            Number(s1Wh.parallel_height_mm || 42.45).toFixed(2) +
+            " mm parallels in Kurt DX6 (" +
+            Number(s1Wh.grip_z_mm || 2.0).toFixed(1) +
+            " mm grip bite); tap down flush.",
+          "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm above top surface; set rough initial G54 XYZ.",
+          "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
+        ],
+        checklist_in: [
+          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T99, Ø0.2362 in ruby ball) in ATC.",
+          "Seat " +
+            (lx / INCH_MM).toFixed(3) +
+            " × " +
+            (ly / INCH_MM).toFixed(3) +
+            " × " +
+            (lz / INCH_MM).toFixed(3) +
+            " in billet on " +
+            (Number(s1Wh.parallel_height_mm || 42.45) / INCH_MM).toFixed(3) +
+            " in parallels in Kurt DX6 (" +
+            (Number(s1Wh.grip_z_mm || 2.0) / INCH_MM).toFixed(3) +
+            " in grip bite); tap down flush.",
+          "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±0.20 in XY and Z = +0.394 in above top surface; set rough initial G54 XYZ.",
+          "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
+        ],
       },
     ];
 
@@ -3237,6 +3352,26 @@
             " mm > jaw top " +
             jawTopS2.toFixed(2) +
             " mm).",
+          "Press Cycle Start: T99 OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
+        ],
+        checklist_mm: [
+          "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
+          "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat faces +Z) and torque into G55 soft-jaw pocket.",
+          "Verify G55 rough seed is within ±5 mm of flipped center (side touches clear soft jaws at Z = " +
+            zSideS2.toFixed(2) +
+            " mm > jaw top " +
+            jawTopS2.toFixed(2) +
+            " mm).",
+          "Press Cycle Start: T99 OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
+        ],
+        checklist_in: [
+          "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
+          "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat faces +Z) and torque into G55 soft-jaw pocket.",
+          "Verify G55 rough seed is within ±0.20 in of flipped center (side touches clear soft jaws at Z = " +
+            (zSideS2 / INCH_MM).toFixed(4) +
+            " in > jaw top " +
+            (jawTopS2 / INCH_MM).toFixed(4) +
+            " in).",
           "Press Cycle Start: T99 OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
       });
@@ -3307,7 +3442,7 @@
       const lbl = String(rec.nominal_label || rec.label || "Tool T" + tn);
       const hld = String(rec.holder_description || rec.holder_id || "BT30 / CAT40 Collet");
       const otsInfo = classifyOtsModeForTool(etype, dMm, true);
-      const macroStr =
+      const macroStrMm =
         otsInfo.mode === "spindle_probe_master"
           ? "T" + tn + " Master OMP40-2 (G65 P9832 / P9811 / P9812)"
           : "G65 P9995 A0. " +
@@ -3318,6 +3453,17 @@
             stickMm.toFixed(1) +
             " D" +
             dMm.toFixed(2);
+      const macroStrIn =
+        otsInfo.mode === "spindle_probe_master"
+          ? "T" + tn + " Master OMP40-2 (G65 P9832 / P9811 / P9812)"
+          : "G65 P9995 A0. " +
+            (otsInfo.mode === "ots_length_and_diameter" ? "B3." : "B1.") +
+            " C2. T" +
+            tn +
+            ". E" +
+            (stickMm / INCH_MM).toFixed(3) +
+            " D" +
+            (dMm / INCH_MM).toFixed(4);
       const usedOps =
         opsByTnum.get(tn) ||
         (tn === 99 ? (hasOp2 ? ["Pre-Op1 (G54)", "Post-Flip (G55)"] : ["Pre-Op1 (G54)"]) : ["Op1 (G54)"]);
@@ -3336,7 +3482,9 @@
         holder_label: hld,
         ots_mode: otsInfo.mode,
         ots_mode_label: otsInfo.label,
-        ots_macro_preview: macroStr,
+        ots_macro_preview: macroStrMm,
+        ots_macro_preview_mm: macroStrMm,
+        ots_macro_preview_in: macroStrIn,
         used_in_ops: usedOps,
       });
     }
@@ -3386,44 +3534,77 @@
     };
   }
 
-  function formatSetupSheetMarkdown(sheet) {
+  function formatSetupSheetMarkdown(sheet, units) {
     if (!sheet) return "";
+    const u = normalizeDisplayUnits(
+      units !== undefined
+        ? units
+        : (typeof state !== "undefined" && state.displayUnits) || sheet.output_units || "mm"
+    );
+    const isInch = u === "inch";
     const out = [];
     const progStr = "O" + String(Number(sheet.program_number || 2001)).padStart(5, "0");
     const dims = sheet.stock_dims_mm || [0, 0, 0];
     const pkg = (sheet.probe_package && sheet.probe_package.package_label) || "Haas WIPS-R (OMP40-2 + OTS)";
-    out.push("# CNC SETUP SHEET — " + progStr + " (" + sheet.part_title + ")");
+    const billetStr = isInch
+      ? (Number(dims[0] || 0) / INCH_MM).toFixed(3) +
+        " × " +
+        (Number(dims[1] || 0) / INCH_MM).toFixed(3) +
+        " × " +
+        (Number(dims[2] || 0) / INCH_MM).toFixed(3) +
+        " in"
+      : Number(dims[0] || 0).toFixed(1) +
+        " × " +
+        Number(dims[1] || 0).toFixed(1) +
+        " × " +
+        Number(dims[2] || 0).toFixed(1) +
+        " mm";
+    out.push("# CNC SETUP SHEET — " + progStr + " (" + sheet.part_title + ") [" + (isInch ? "G20 INCH" : "G21 MM") + "]");
     out.push("- Part ID: " + sheet.part_id + " | Material: " + String(sheet.stock_material_id || "").toUpperCase());
-    out.push("- Raw Billet: " + dims[0] + " × " + dims[1] + " × " + dims[2] + " mm");
+    out.push("- Raw Billet: " + billetStr);
     out.push("- Probing System: " + pkg);
     out.push("");
     for (const st of sheet.setups || []) {
       const pStart = st.probe_start_xyz_mm || [0, 0, 10];
+      const tolVal = isInch
+        ? (Number(st.xy_jog_tolerance_mm || 5.0) / INCH_MM).toFixed(2) + " in"
+        : Number(st.xy_jog_tolerance_mm || 5.0).toFixed(1) + " mm";
+      const zPreVal = isInch
+        ? "+" + (Number(pStart[2] || 10.0) / INCH_MM).toFixed(3) + " in"
+        : "+" + Number(pStart[2] || 10.0).toFixed(1) + " mm";
+      const checklist = isInch ? st.checklist_in || st.checklist || [] : st.checklist_mm || st.checklist || [];
       out.push("## " + st.title);
       out.push("- Work Offset: " + st.work_offset + " | Vise: " + st.vise_configuration);
       out.push("- Datum Origin: " + st.wcs_datum_description);
       out.push(
         "- Pre-Run OMP40-2 Position: X=" +
-          pStart[0] +
-          " mm, Y=" +
-          pStart[1] +
-          " mm (±" +
-          st.xy_jog_tolerance_mm +
-          " mm), Z=+" +
-          pStart[2] +
-          " mm | Side Web Touch Z=" +
-          st.side_touch_z_mm +
-          " mm (Jaw Top Z=" +
-          st.jaw_top_z_mm +
-          " mm)"
+          formatCoord(pStart[0], u) +
+          ", Y=" +
+          formatCoord(pStart[1], u) +
+          " (±" +
+          tolVal +
+          "), Z=" +
+          zPreVal +
+          " | Side Web Touch Z=" +
+          formatCoord(st.side_touch_z_mm, u) +
+          " (Jaw Top Z=" +
+          formatCoord(st.jaw_top_z_mm, u) +
+          ")"
       );
-      for (let i = 0; i < (st.checklist || []).length; i++) {
-        out.push("  " + (i + 1) + ". " + st.checklist[i]);
+      for (let i = 0; i < checklist.length; i++) {
+        out.push("  " + (i + 1) + ". " + checklist[i]);
       }
       out.push("");
     }
     out.push("## Tool Crib & Renishaw OTS Calibration Schedule");
     for (const t of sheet.tools_schedule || []) {
+      const dStr = isInch
+        ? "Ø" + Number(t.diameter_in).toFixed(4) + " in (" + Number(t.diameter_mm).toFixed(2) + " mm)"
+        : "Ø" + Number(t.diameter_mm).toFixed(2) + " mm (" + Number(t.diameter_in).toFixed(4) + " in)";
+      const stkStr = formatLength(t.stickout_mm, u, 1, 3);
+      const otsPreview = isInch
+        ? t.ots_macro_preview_in || t.ots_macro_preview
+        : t.ots_macro_preview_mm || t.ots_macro_preview;
       out.push(
         "- T" +
           t.tool_number +
@@ -3431,14 +3612,12 @@
           t.offset_registers +
           "): " +
           t.label +
-          " | Ø" +
-          t.diameter_mm +
-          " mm (" +
-          t.diameter_in +
-          " in) | Stickout " +
-          t.stickout_mm +
-          " mm | " +
-          t.ots_macro_preview +
+          " | " +
+          dStr +
+          " | Stickout " +
+          stkStr +
+          " | " +
+          otsPreview +
           " | Ops: " +
           (t.used_in_ops || []).join(", ")
       );
@@ -3664,6 +3843,9 @@
     toolLibraryById: new Map(),
     starterCribs: {},
     unitSystem: "inches",
+    displayUnits: "mm",
+    userSelectedUnits: false,
+    dlNcBlobUrl: "",
     selectedToolIds: new Set(),
     cribSearch: "",
     cribCategory: "all",
@@ -3834,7 +4016,85 @@
       return tTag + " · " + shortLbl;
     }
     const et = String(spec.entity_type || "flat end mill");
-    return tTag + " · Ø" + Number(spec.diameter_mm || 5.0).toFixed(2) + "mm " + et;
+    const dMm = Number(spec.diameter_mm || 5.0);
+    const dStr =
+      normalizeDisplayUnits(state.displayUnits) === "inch"
+        ? (dMm / INCH_MM).toFixed(4) + '"'
+        : "Ø" + dMm.toFixed(2) + "mm";
+    return tTag + " · " + dStr + " " + et;
+  }
+
+  function syncUnitButtonsUi() {
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const mmBtn = document.getElementById("unit-mm-btn");
+    const inBtn = document.getElementById("unit-in-btn");
+    if (mmBtn) mmBtn.classList.toggle("btn-active", u === "mm");
+    if (inBtn) inBtn.classList.toggle("btn-active", u === "inch");
+    const machOutSel = document.getElementById("mach-output-units");
+    if (machOutSel) machOutSel.value = u;
+  }
+
+  function syncDownloadLinksForUnits() {
+    const dlNc = document.getElementById("dl-nc");
+    if (!dlNc || !state.currentCase || !state.currentVariant) return;
+    if (state.dlNcBlobUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
+      try {
+        URL.revokeObjectURL(state.dlNcBlobUrl);
+      } catch (_err) {
+        // ignore
+      }
+      state.dlNcBlobUrl = "";
+    }
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const caseData = state.currentCase;
+    const variant = state.currentVariant;
+    const cid = String(caseData.case_id || "part");
+    dlNc.setAttribute("download", cid + (u === "inch" ? "_in.nc" : "_mm.nc"));
+
+    const isDefaultShopPolicy =
+      state.speedPolicy === "optimal_chipload" &&
+      Math.abs(state.aggressiveness - 1.0) < 1e-3 &&
+      (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId);
+
+    const staticUrl =
+      u === "inch"
+        ? variant.haas_nc_inch_url || (normalizeDisplayUnits(variant.output_units || caseData.output_units || "mm") === "inch" ? variant.haas_nc_url : "")
+        : variant.haas_nc_mm_url || (normalizeDisplayUnits(variant.output_units || caseData.output_units || "mm") === "mm" ? variant.haas_nc_url : "");
+
+    if (isDefaultShopPolicy && staticUrl) {
+      dlNc.setAttribute("href", staticUrl);
+      dlNc.textContent = u === "inch" ? "G-Code G20 (.nc)" : "G-Code G21 (.nc)";
+      return;
+    }
+
+    if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
+      const prog = buildGcodeProgramForActiveVariant("haas_ngc");
+      const blob = new Blob([(prog.text || "") + "\n"], { type: "text/plain;charset=utf-8" });
+      state.dlNcBlobUrl = URL.createObjectURL(blob);
+      dlNc.setAttribute("href", state.dlNcBlobUrl);
+      dlNc.textContent = u === "inch" ? "G-Code G20 (.nc)" : "G-Code G21 (.nc)";
+    } else if (variant.haas_nc_url) {
+      dlNc.setAttribute("href", variant.haas_nc_url);
+      dlNc.textContent = "G-Code (.nc)";
+    } else if (variant.camotics_nc_url) {
+      dlNc.setAttribute("href", variant.camotics_nc_url);
+      dlNc.textContent = "RS-274 (.nc)";
+    }
+  }
+
+  function setDisplayUnits(units, markUserSelected) {
+    state.displayUnits = normalizeDisplayUnits(units);
+    if (markUserSelected) state.userSelectedUnits = true;
+    state.gcodeProgramCache = null;
+    state.lastHighlightedLine = -1;
+    syncUnitButtonsUi();
+    if (!state.currentCase) return;
+    renderPhysicsReadoutStrip();
+    refreshHudLegend();
+    updateScrubberAndDro();
+    renderKpiStrip();
+    renderInspectorTab();
+    syncDownloadLinksForUnits();
   }
 
   function getOrUploadToolGpuMesh(spec) {
@@ -3895,10 +4155,11 @@
   }
 
   function formatRangeValue(val, mode) {
-    if (mode === "chipload") return val.toFixed(4) + " mm";
-    if (mode === "engagement") return val.toFixed(1) + "%D";
-    if (mode === "mrr") return val.toFixed(1) + " mm³/s";
-    return val.toFixed(1) + " mm/s";
+    const u = state.displayUnits;
+    if (mode === "chipload") return formatChipShort(val, u);
+    if (mode === "engagement") return Number(val || 0).toFixed(1) + "%D";
+    if (mode === "mrr") return formatMrr(val, u);
+    return formatFeedShort(val, u);
   }
 
   // --- Update HUD Color Scale Legend (Tight Trajectory Range) ---
@@ -3909,11 +4170,12 @@
     const midEl = document.getElementById("legend-mid");
     const maxEl = document.getElementById("legend-max");
     const subEl = document.getElementById("legend-sub");
+    const u = state.displayUnits;
 
     if (state.stockMode === "live_deviation") {
       titleEl.textContent = "Stock-to-Model Deviation";
       barEl.className = "legend-gradient mode-deviation";
-      minEl.textContent = "In-Tol (±0.15)";
+      minEl.textContent = normalizeDisplayUnits(u) === "inch" ? "In-Tol (±0.006 in)" : "In-Tol (±0.15 mm)";
       midEl.textContent = "Excess Stock";
       maxEl.textContent = "Gouge";
       subEl.textContent = "Live 2.5D heightfield deviation vs. CAD target";
@@ -3927,7 +4189,7 @@
       minEl.textContent = "Engaged G1";
       midEl.textContent = "Air-Cut G1";
       maxEl.textContent = "Rapid G0";
-      subEl.textContent = "Ribbon width: " + (state.pathWidthMm * 2.0).toFixed(2) + " mm · Drag: Orbit";
+      subEl.textContent = "Ribbon width: " + formatLength(state.pathWidthMm * 2.0, u, 2, 3) + " · Drag: Orbit";
       return;
     }
     if (mode === "tool_number") {
@@ -3960,13 +4222,14 @@
 
     if (mode === "chipload") {
       const hOpt = state.baselinePhysics ? state.baselinePhysics.chip_thickness_mm : 0.035;
-      titleEl.textContent = "Chip Load h_ex — Tight Fit (h_opt " + hOpt.toFixed(4) + " mm)";
+      titleEl.textContent = "Chip Load h_ex — Tight Fit (h_opt " + formatChipShort(hOpt, u) + ")";
       subEl.textContent = "Engaged G1 tightly mapped · Air G1: Slate · Rapid: Amber";
     } else if (mode === "engagement") {
       titleEl.textContent = "Radial Engagement a_e (%D) — Tight Fit";
       subEl.textContent = "Engaged G1 tightly mapped · Air G1: Slate · Rapid: Amber";
     } else if (mode === "mrr") {
-      titleEl.textContent = "Instantaneous MRR (mm³/s) — Tight Fit";
+      titleEl.textContent =
+        "Instantaneous MRR (" + (normalizeDisplayUnits(u) === "inch" ? "in³/min" : "mm³/s") + ") — Tight Fit";
       subEl.textContent = "Engaged G1 tightly mapped · Air G1: Slate · Rapid: Amber";
     } else {
       titleEl.textContent = "Programmed Cutting Feedrate — Tight Fit";
@@ -4353,12 +4616,21 @@
     if (!strip || !state.baselinePhysics) return;
     const r = state.baselinePhysics;
     const isClamped = r.constraint_feed_scale < 0.995;
-
-    strip.replaceChildren(
-      el("span", {
-        className: "phys-pill",
-        text:
-          "Ø" +
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const geomPillText =
+      u === "inch"
+        ? "Ø" +
+          (r.diameter_mm / INCH_MM).toFixed(4) +
+          '" ' +
+          r.flutes +
+          "FL · Stickout " +
+          (r.stickout_mm / INCH_MM).toFixed(2) +
+          " in · DOC " +
+          (r.doc_mm / INCH_MM).toFixed(3) +
+          " / WOC " +
+          (r.woc_mm / INCH_MM).toFixed(3) +
+          " in"
+        : "Ø" +
           r.diameter_mm.toFixed(1) +
           "mm " +
           r.flutes +
@@ -4368,7 +4640,12 @@
           r.doc_mm.toFixed(1) +
           " / WOC " +
           r.woc_mm.toFixed(2) +
-          "mm",
+          "mm";
+
+    strip.replaceChildren(
+      el("span", {
+        className: "phys-pill",
+        text: geomPillText,
       }),
       el("span", {
         className: "phys-pill phys-pill-cyan",
@@ -4377,14 +4654,11 @@
           " RPM (" +
           Math.round(r.surface_speed_sfm) +
           " SFM) · Base " +
-          r.feed_mm_s.toFixed(1) +
-          " mm/s (" +
-          Math.round(r.feed_mm_min) +
-          " mm/min)",
+          formatFeedRate(r.feed_mm_s, u),
       }),
       el("span", {
         className: "phys-pill phys-pill-cyan",
-        text: "Target h_opt " + r.chip_thickness_mm.toFixed(4) + " mm/tooth",
+        text: "Target h_opt " + formatChipLoad(r.chip_thickness_mm, u),
       }),
       el("span", {
         className: isClamped ? "phys-pill phys-pill-warn" : "phys-pill",
@@ -4561,72 +4835,35 @@
       .slice(0, 64);
   }
 
-  function buildGcodeProgramForActiveVariant(dialectId) {
+  function synthesizeClientGcode(caseData, variant, dialectId, units, opts) {
     const dial = DIALECT_LABELS[dialectId] ? dialectId : "haas_ngc";
-    const caseData = state.currentCase;
-    const variant = state.currentVariant;
-    if (!caseData || !variant || !variant.plan) {
-      return { dialect: dial, lines: ["(NO PROGRAM LOADED)"], segToLine: [], lineToSeg: new Map() };
-    }
-
-    const cacheKey = [
-      caseData.case_id,
-      variant.id,
-      dial,
-      state.speedPolicy,
-      state.aggressiveness.toFixed(2),
-      state.stockMaterialId,
-      state.toolMaterialId,
-    ].join("|");
-    if (state.gcodeProgramCache && state.gcodeProgramCache.key === cacheKey) {
-      return state.gcodeProgramCache;
-    }
-
-    const segs = variant.plan.segments || [];
-    // Prefer server-posted shop G-code when embedded and running default 100% Optimal Chipload on original alloy
-    const embedded =
-      variant.gcode_by_dialect &&
-      variant.gcode_by_dialect[dial] &&
-      state.speedPolicy === "optimal_chipload" &&
-      Math.abs(state.aggressiveness - 1.0) < 1e-3 &&
-      (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId)
-        ? variant.gcode_by_dialect[dial]
-        : null;
-
-    const embeddedLines =
-      embedded && Array.isArray(embedded.lines) && embedded.lines.length > 0
-        ? embedded.lines
-        : embedded && typeof embedded.text === "string" && embedded.text.length > 0
-          ? embedded.text.split("\n")
-          : null;
-
-    if (embedded && embeddedLines && embeddedLines.length > 0) {
-      const segToLine = Array.isArray(embedded.viewer_segment_to_line) && embedded.viewer_segment_to_line.length === segs.length
-        ? embedded.viewer_segment_to_line.slice()
-        : Array.isArray(embedded.segment_to_line)
-          ? embedded.segment_to_line.slice()
-          : [];
-      const lineToSeg = new Map();
-      for (let i = 0; i < segToLine.length; i++) {
-        const ln = Number(segToLine[i] || 0);
-        if (ln > 0 && !lineToSeg.has(ln)) {
-          lineToSeg.set(ln, i);
-        }
-      }
-      const progObj = {
-        key: cacheKey,
-        dialect: dial,
-        lines: embeddedLines,
-        text: embedded.text || embeddedLines.join("\n"),
-        segToLine,
-        lineToSeg,
-      };
-      state.gcodeProgramCache = progObj;
-      return progObj;
-    }
-
-    // Live client-side 6-dialect G-code formatter (reflects live Aggressiveness / Material / Speed Policy!)
     const info = DIALECT_LABELS[dial];
+    const u = normalizeDisplayUnits(units || "mm");
+    const isInch = u === "inch";
+    const cScale = isInch ? 1.0 / INCH_MM : 1.0;
+    const cDec = isInch ? 4 : 3;
+    const fmtC = (vMm) => (Number(vMm || 0) * cScale).toFixed(cDec);
+
+    const optCfg = opts || {};
+    const stockMatId = String(optCfg.stockMaterialId || (caseData && caseData.stock_material_id) || state.stockMaterialId || "al_6061_t6");
+    const speedPol = String(optCfg.speedPolicy || state.speedPolicy || "optimal_chipload");
+    const aggr = Number(optCfg.aggressiveness !== undefined ? optCfg.aggressiveness : state.aggressiveness || 1.0);
+    const defaultRpm = Number(
+      optCfg.defaultSpindleRpm || (state.baselinePhysics && state.baselinePhysics.spindle_rpm) || 8000
+    );
+
+    const smoothCmd =
+      dial === "haas_ngc"
+        ? isInch
+          ? "G187 P2 E0.002"
+          : "G187 P2 E0.05"
+        : dial === "rs274"
+          ? isInch
+            ? "G64 P0.002"
+            : "G64 P0.05"
+          : info.smooth;
+
+    const segs = (variant && variant.plan && variant.plan.segments) || [];
     const lines = [];
     const segToLine = new Array(segs.length).fill(1);
     const lineToSeg = new Map();
@@ -4635,7 +4872,7 @@
       lines.push("%");
     }
     const oWord = dial === "haas_ngc" ? "O01001" : "O1001";
-    const safeTitle = sanitizeGcodeComment(caseData.case_id + " - " + variant.label);
+    const safeTitle = sanitizeGcodeComment((caseData.case_id || "part") + " - " + (variant.label || "CAM"));
     if (dial !== "rs274") {
       lines.push(oWord + " (" + safeTitle + ")");
     } else {
@@ -4643,11 +4880,13 @@
     }
     lines.push(
       "(MAT: " +
-        sanitizeGcodeComment(state.stockMaterialId.toUpperCase()) +
+        sanitizeGcodeComment(stockMatId.toUpperCase()) +
+        " | UNITS: " +
+        (isInch ? "G20 INCH" : "G21 MM") +
         " | POLICY: " +
-        (state.speedPolicy === "matched" ? "SAME-SPEED" : "OPT-CHIPLOAD") +
+        (speedPol === "matched" ? "SAME-SPEED" : "OPT-CHIPLOAD") +
         " " +
-        Math.round(state.aggressiveness * 100) +
+        Math.round(aggr * 100) +
         "%)"
     );
 
@@ -4660,12 +4899,13 @@
         seenTools.add(tNum);
         const tSpec = resolveToolSpecForSegment(caseData, segs[i]);
         otsToolSpecs.push({ tNum, tSpec });
+        const dMmVal = Number(tSpec.diameter_mm || 5.0);
+        const dHdr = isInch ? (dMmVal / INCH_MM).toFixed(4) + "IN " : dMmVal.toFixed(3) + "MM ";
         lines.push(
           "(T" +
             tNum +
             " D=" +
-            Number(tSpec.diameter_mm || 5.0).toFixed(3) +
-            "MM " +
+            dHdr +
             sanitizeGcodeComment(tSpec.nominal_label || tSpec.entity_type) +
             ")"
         );
@@ -4673,9 +4913,9 @@
     }
 
     if (dial === "rs274") {
-      lines.push("G17 G21 G40 G49 G80 G90 G91.1 G94");
+      lines.push(isInch ? "G17 G20 G40 G49 G80 G90 G91.1 G94" : "G17 G21 G40 G49 G80 G90 G91.1 G94");
     } else {
-      lines.push("G00 G17 G21 G40 G49 G80 G90 G94");
+      lines.push(isInch ? "G00 G17 G20 G40 G49 G80 G90 G94" : "G00 G17 G21 G40 G49 G80 G90 G94");
     }
 
     // Cutting tools are pre-measured ahead of time by default; only emit in-program OTS preamble if explicitly opted in
@@ -4704,19 +4944,20 @@
               " C2. T" +
               item.tNum +
               ". E" +
-              stkMm.toFixed(2) +
+              (stkMm * cScale).toFixed(isInch ? 3 : 2) +
               " D" +
-              dMm.toFixed(3) +
+              fmtC(dMm) +
               " (OTS SET H" +
               item.tNum +
               ")"
           );
         } else if (dial === "rs274") {
-          lines.push("G38.2 Z-25.000 F120.0 (OTS TOUCH TOOL T" + item.tNum + ")");
-          lines.push("G10 L1 P" + item.tNum + " Z#5063 R" + (0.5 * dMm).toFixed(4));
+          const fOts = isInch ? (120.0 / INCH_MM).toFixed(2) : "120.0";
+          lines.push("G38.2 Z" + fmtC(-25.0) + " F" + fOts + " (OTS TOUCH TOOL T" + item.tNum + ")");
+          lines.push("G10 L1 P" + item.tNum + " Z#5063 R" + (0.5 * dMm * cScale).toFixed(4));
         } else {
           lines.push(
-            "G65 P9857 " + bArg + " T" + item.tNum + ". D" + dMm.toFixed(3) + " (OTS SET H" + item.tNum + ")"
+            "G65 P9857 " + bArg + " T" + item.tNum + ". D" + fmtC(dMm) + " (OTS SET H" + item.tNum + ")"
           );
         }
       }
@@ -4727,35 +4968,37 @@
     // If case does not already start with an explicit T99 probe segment, emit Step-1 OMP40-2 WCS probe!
     const sminFb = (caseData.stock_min_mm || [-25, -20, -10]).map(Number);
     const smaxFb = (caseData.stock_max_mm || [25, 20, 0]).map(Number);
-    const sxFb = Math.max(4.0, smaxFb[0] - sminFb[0]).toFixed(3);
-    const syFb = Math.max(4.0, smaxFb[1] - sminFb[1]).toFixed(3);
+    const sxFb = fmtC(Math.max(4.0, smaxFb[0] - sminFb[0]));
+    const syFb = fmtC(Math.max(4.0, smaxFb[1] - sminFb[1]));
     const firstIsProbe =
       segs.length > 0 &&
       (Number(segs[0].tool_number || 1) >= 90 || String(segs[0].entity_type || "").toLowerCase() === "probe");
     if (!firstIsProbe) {
+      const fPrbFast = isInch ? (1500.0 / INCH_MM).toFixed(1) : "1500.0";
+      const fPrbSlow = isInch ? (150.0 / INCH_MM).toFixed(1) : "150.0";
       lines.push("(--- STEP 1 : RENISHAW OMP40-2 WCS PROBE G54 ---)");
       lines.push("T99 M06");
       lines.push("G54");
-      lines.push("G90 G00 X0.000 Y0.000");
-      lines.push("G43 H99 Z25.000");
+      lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
+      lines.push("G43 H99 Z" + fmtC(25.0));
       if (dial === "haas_ngc") {
         lines.push("G65 P9832 (WIPS-R OMP40-2 OPTICAL PROBE ON)");
-        lines.push("G65 P9810 Z10.000 F1500.0");
-        lines.push("G65 P9811 Z0.000 Q5.000 S1. (SET G54 TOP Z0 DATUM)");
-        lines.push("G65 P9812 X" + sxFb + " Z-3.500 Q5.000 R8.000 S1. (SET G54 X WEB CENTER)");
-        lines.push("G65 P9812 Y" + syFb + " Z-3.500 Q5.000 R8.000 S1. (SET G54 Y WEB CENTER)");
-        lines.push("G65 P9995 W54. A20. X" + sxFb + " Y" + syFb + " Z-3.500");
+        lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
+        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S1. (SET G54 TOP Z0 DATUM)");
+        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1. (SET G54 X WEB CENTER)");
+        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1. (SET G54 Y WEB CENTER)");
+        lines.push("G65 P9995 W54. A20. X" + sxFb + " Y" + syFb + " Z" + fmtC(-3.5));
         lines.push("G65 P9833 (WIPS-R OMP40-2 OPTICAL PROBE OFF)");
       } else if (dial === "rs274") {
-        lines.push("G38.2 Z-5.000 F150.0 (PROBE G54 TOP Z0)");
-        lines.push("G10 L20 P1 Z0.000");
-        lines.push("G00 Z15.000");
+        lines.push("G38.2 Z" + fmtC(-5.0) + " F" + fPrbSlow + " (PROBE G54 TOP Z0)");
+        lines.push("G10 L20 P1 Z" + fmtC(0.0));
+        lines.push("G00 Z" + fmtC(15.0));
       } else {
         lines.push("G65 P9832 (OMP40-2 PROBE ON)");
-        lines.push("G65 P9810 Z10.000 F1500.0");
-        lines.push("G65 P9811 Z0.000 Q5.000 S1.");
-        lines.push("G65 P9812 X" + sxFb + " Z-3.500 Q5.000 R8.000 S1.");
-        lines.push("G65 P9812 Y" + syFb + " Z-3.500 Q5.000 R8.000 S1.");
+        lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
+        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S1.");
+        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1.");
+        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1.");
         lines.push("G65 P9833 (OMP40-2 PROBE OFF)");
       }
       lines.push(dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0");
@@ -4812,7 +5055,7 @@
           lines.push(nextWcs);
         }
         if (isProbe) {
-          lines.push("G43 H" + nextTool + " Z25.000");
+          lines.push("G43 H" + nextTool + " Z" + fmtC(25.0));
           if (dial === "haas_ngc") {
             lines.push("G65 P9832 (ACTIVATE SPINDLE PROBE)");
             lines.push("G65 P9995 W" + (nextSetup === 2 ? "55." : "54.") + " A20. (WIPS AUTO WCS PROBE)");
@@ -4824,7 +5067,7 @@
           const stkMm = Number(tSpec.holder_bottom_mm || 28.0);
           const otsMode = classifyOtsModeForTool(tSpec.entity_type, dMm, true);
           const bArg = otsMode.mode === "ots_length_and_diameter" ? "B3." : "B1.";
-          lines.push("G43 H" + nextTool + " Z" + Number(s.start[2] || 18.0).toFixed(3));
+          lines.push("G43 H" + nextTool + " Z" + fmtC(s.start && s.start[2] !== undefined ? s.start[2] : 18.0));
           if (dial === "haas_ngc") {
             lines.push(
               "G65 P9995 A0. " +
@@ -4832,24 +5075,34 @@
                 " C2. T" +
                 nextTool +
                 ". E" +
-                stkMm.toFixed(2) +
+                (stkMm * cScale).toFixed(isInch ? 3 : 2) +
                 " D" +
-                dMm.toFixed(3) +
+                fmtC(dMm) +
                 " (OTS SET H" +
                 nextTool +
                 ")"
             );
           } else if (dial === "rs274") {
-            lines.push("G10 L1 P" + nextTool + " Z0.000 R" + (0.5 * dMm).toFixed(4) + " (OTS SET T" + nextTool + ")");
+            lines.push(
+              "G10 L1 P" +
+                nextTool +
+                " Z" +
+                fmtC(0.0) +
+                " R" +
+                (0.5 * dMm * cScale).toFixed(4) +
+                " (OTS SET T" +
+                nextTool +
+                ")"
+            );
           } else {
-            lines.push("G65 P9857 " + bArg + " T" + nextTool + ". D" + dMm.toFixed(3) + " (OTS SET H" + nextTool + ")");
+            lines.push("G65 P9857 " + bArg + " T" + nextTool + ". D" + fmtC(dMm) + " (OTS SET H" + nextTool + ")");
           }
         } else {
-          const rpm = Math.max(400, Math.round(Number(s.spindle_rpm || (state.baselinePhysics && state.baselinePhysics.spindle_rpm) || 8000)));
+          const rpm = Math.max(400, Math.round(Number(s.spindle_rpm || defaultRpm)));
           lines.push("S" + rpm + " M03");
-          lines.push("G43 H" + nextTool + " Z" + Number(s.start[2] || 15.0).toFixed(3));
+          lines.push("G43 H" + nextTool + " Z" + fmtC(s.start && s.start[2] !== undefined ? s.start[2] : 15.0));
           lines.push("M08");
-          if (info.smooth) lines.push(info.smooth);
+          if (smoothCmd) lines.push(smoothCmd);
         }
         curTool = nextTool;
         curWorkOffset = nextWcs;
@@ -4874,12 +5127,12 @@
         parts.push(gCode);
         lastModal = gCode;
       }
-      parts.push("X" + Number(s.end[0]).toFixed(3));
-      parts.push("Y" + Number(s.end[1]).toFixed(3));
-      parts.push("Z" + Number(s.end[2]).toFixed(3));
+      parts.push("X" + fmtC(s.end[0]));
+      parts.push("Y" + fmtC(s.end[1]));
+      parts.push("Z" + fmtC(s.end[2]));
       if (!isRapid) {
-        const fMin = Math.max(5.0, Number(s.feed_mm_min || Number(s.feed_mm_s || 10.0) * 60.0));
-        const fStr = fMin.toFixed(1);
+        const fMinMm = Math.max(5.0, Number(s.feed_mm_min || Number(s.feed_mm_s || 10.0) * 60.0));
+        const fStr = isInch ? (fMinMm / INCH_MM).toFixed(2) : fMinMm.toFixed(1);
         if (fStr !== lastFeedStr) {
           parts.push("F" + fStr);
           lastFeedStr = fStr;
@@ -4903,14 +5156,99 @@
       lines.push("%");
     }
 
-    const progObj = {
-      key: cacheKey,
+    return {
       dialect: dial,
+      units: u,
       lines,
       text: lines.join("\n"),
       segToLine,
       lineToSeg,
     };
+  }
+
+  function buildGcodeProgramForActiveVariant(dialectId) {
+    const dial = DIALECT_LABELS[dialectId] ? dialectId : "haas_ngc";
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const caseData = state.currentCase;
+    const variant = state.currentVariant;
+    if (!caseData || !variant || !variant.plan) {
+      return { dialect: dial, units: u, lines: ["(NO PROGRAM LOADED)"], segToLine: [], lineToSeg: new Map() };
+    }
+
+    const cacheKey = [
+      caseData.case_id,
+      variant.id,
+      dial,
+      u,
+      state.speedPolicy,
+      state.aggressiveness.toFixed(2),
+      state.stockMaterialId,
+      state.toolMaterialId,
+    ].join("|");
+    if (state.gcodeProgramCache && state.gcodeProgramCache.key === cacheKey) {
+      return state.gcodeProgramCache;
+    }
+
+    const segs = variant.plan.segments || [];
+    const isDefaultShop =
+      state.speedPolicy === "optimal_chipload" &&
+      Math.abs(state.aggressiveness - 1.0) < 1e-3 &&
+      (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId);
+
+    // Prefer server-posted shop G-code when embedded, running default policy, AND matching requested output units
+    let embedded = null;
+    if (isDefaultShop) {
+      if (variant.gcode_by_units && variant.gcode_by_units[u] && variant.gcode_by_units[u][dial]) {
+        embedded = variant.gcode_by_units[u][dial];
+      } else if (
+        variant.gcode_by_dialect &&
+        variant.gcode_by_dialect[dial] &&
+        normalizeDisplayUnits(variant.output_units || caseData.output_units || "mm") === u
+      ) {
+        embedded = variant.gcode_by_dialect[dial];
+      }
+    }
+
+    const embeddedLines =
+      embedded && Array.isArray(embedded.lines) && embedded.lines.length > 0
+        ? embedded.lines
+        : embedded && typeof embedded.text === "string" && embedded.text.length > 0
+          ? embedded.text.split("\n")
+          : null;
+
+    if (embedded && embeddedLines && embeddedLines.length > 0) {
+      const segToLine = Array.isArray(embedded.viewer_segment_to_line) && embedded.viewer_segment_to_line.length === segs.length
+        ? embedded.viewer_segment_to_line.slice()
+        : Array.isArray(embedded.segment_to_line)
+          ? embedded.segment_to_line.slice()
+          : [];
+      const lineToSeg = new Map();
+      for (let i = 0; i < segToLine.length; i++) {
+        const ln = Number(segToLine[i] || 0);
+        if (ln > 0 && !lineToSeg.has(ln)) {
+          lineToSeg.set(ln, i);
+        }
+      }
+      const progObj = {
+        key: cacheKey,
+        dialect: dial,
+        units: u,
+        lines: embeddedLines,
+        text: embedded.text || embeddedLines.join("\n"),
+        segToLine,
+        lineToSeg,
+      };
+      state.gcodeProgramCache = progObj;
+      return progObj;
+    }
+
+    const progObj = synthesizeClientGcode(caseData, variant, dial, u, {
+      stockMaterialId: state.stockMaterialId,
+      speedPolicy: state.speedPolicy,
+      aggressiveness: state.aggressiveness,
+      defaultSpindleRpm: state.baselinePhysics ? state.baselinePhysics.spindle_rpm : 8000,
+    });
+    progObj.key = cacheKey;
     state.gcodeProgramCache = progObj;
     return progObj;
   }
@@ -5125,8 +5463,8 @@
                 { className: "sbs-kv-muted" },
                 ["Opt h_ex: " + Number(eng.optimal_hex_pct || 0).toFixed(0) + "%"]
               ),
-              el("span", { className: "sbs-kv-muted", text: "Feed: " + curFeed.toFixed(1) + " mm/s" }),
-              el("span", { className: "sbs-kv-muted", text: "h_ex: " + curHex.toFixed(4) + " mm" }),
+              el("span", { className: "sbs-kv-muted", text: "Feed: " + formatFeedShort(curFeed, state.displayUnits) }),
+              el("span", { className: "sbs-kv-muted", text: "h_ex: " + formatChipShort(curHex, state.displayUnits) }),
             ]),
           ]),
         ])
@@ -5170,7 +5508,7 @@
     ]);
     mount.replaceChildren(svg);
 
-    volEl.textContent = Number(eng.removed_volume_mm3 || 0).toFixed(1) + " mm³ total cut";
+    volEl.textContent = formatVolume(eng.removed_volume_mm3 || 0, state.displayUnits, 1) + " total cut";
     const pills = [
       el("span", { className: "dot-pill" }, [
         el("span", { className: "dot dot-engaged" }),
@@ -5283,9 +5621,10 @@
     const apMm = activeSeg ? Number(activeSeg.ap_mm || 0.0) : 0.0;
     const hexMm = activeSeg ? Number(activeSeg.hex_mm || 0.0) : 0.0;
 
-    document.getElementById("dro-x").textContent = pos[0].toFixed(3) + " mm";
-    document.getElementById("dro-y").textContent = pos[1].toFixed(3) + " mm";
-    document.getElementById("dro-z").textContent = pos[2].toFixed(3) + " mm";
+    const u = normalizeDisplayUnits(state.displayUnits);
+    document.getElementById("dro-x").textContent = formatCoord(pos[0], u);
+    document.getElementById("dro-y").textContent = formatCoord(pos[1], u);
+    document.getElementById("dro-z").textContent = formatCoord(pos[2], u);
     const droToolEl = document.getElementById("dro-tool");
     if (droToolEl) droToolEl.textContent = slot.activeToolLabel;
     const droOpEl = document.getElementById("dro-op");
@@ -5300,13 +5639,14 @@
         slot.activeGcodeLine;
     }
     document.getElementById("dro-class").textContent = activeSeg ? String(activeSeg.class || activeSeg.kind) : "Start (Uncut)";
-    document.getElementById("dro-feed").textContent =
-      feedS.toFixed(1) + " mm/s (" + Math.round(feedMin) + " mm/min)";
+    document.getElementById("dro-feed").textContent = formatFeedRate(feedS, u);
     document.getElementById("dro-ae").textContent =
-      "a_e " + aeMm.toFixed(2) + "mm (" + aePct.toFixed(0) + "%D) · a_p " + apMm.toFixed(1) + "mm";
-    document.getElementById("dro-hex").textContent = hexMm.toFixed(4) + " mm/tooth";
+      "a_e " + formatLength(aeMm, u, 2, 4) + " (" + aePct.toFixed(0) + "%D) · a_p " + formatLength(apMm, u, 1, 3);
+    document.getElementById("dro-hex").textContent = formatChipLoad(hexMm, u);
     document.getElementById("dro-vol").textContent =
-      liveVol.toFixed(0) + " / " + totalVol.toFixed(0) + " mm³";
+      u === "inch"
+        ? (liveVol / INCH_MM3).toFixed(3) + " / " + (totalVol / INCH_MM3).toFixed(3) + " in³"
+        : liveVol.toFixed(0) + " / " + totalVol.toFixed(0) + " mm³";
     document.getElementById("dro-seg").textContent =
       (activeSegIndex + 1) + " / " + segs.length;
   }
@@ -5328,16 +5668,9 @@
     if (variant.camotics_project_url) {
       document.getElementById("dl-camotics").setAttribute("href", variant.camotics_project_url);
     }
-    const dlNc = document.getElementById("dl-nc");
-    if (variant.haas_nc_url) {
-      dlNc.setAttribute("href", variant.haas_nc_url);
-      dlNc.textContent = "Haas NGC (.nc)";
-    } else if (variant.camotics_nc_url) {
-      dlNc.setAttribute("href", variant.camotics_nc_url);
-      dlNc.textContent = "RS-274 (.nc)";
-    }
 
     refreshActivePaneAssignments(preservePlayhead);
+    syncDownloadLinksForUnits();
   }
 
   // --- Load Benchmark or Uploaded CAD Case ---
@@ -5350,6 +5683,10 @@
       state.currentCase = caseData;
       state.currentCaseUrl = caseJsonUrl;
       state.gcodeProgramCache = null;
+      if (!state.userSelectedUnits && caseData.output_units) {
+        state.displayUnits = normalizeDisplayUnits(caseData.output_units);
+        syncUnitButtonsUi();
+      }
 
       for (let i = 0; i < 3; i++) {
         renderer.panes[i].dexelSim = new DexelStockSim(caseData, DEXEL_PITCH_MM);
@@ -5531,6 +5868,10 @@
         ? gainSign + (hasOtsKpi ? " · Probe/OTS " : " · Probe ") + probeTimeKpi.toFixed(1) + "s"
         : gainSign;
 
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const bandLo = u === "inch" ? (Number(band[0]) / INCH_MM).toFixed(4) : Number(band[0]).toFixed(3);
+    const bandHi = u === "inch" ? (Number(band[1]) / INCH_MM).toFixed(4) : Number(band[1]).toFixed(3);
+
     const cards = [
       {
         label: "Cycle Time",
@@ -5541,37 +5882,37 @@
       {
         label: "Engaged Cut (G1)",
         value: Number(eng.engaged_time_s || 0).toFixed(2) + " s",
-        sub: Number(eng.engaged_pct || 0).toFixed(1) + "% · " + Number(eng.engaged_dist_mm || 0).toFixed(0) + " mm",
+        sub: Number(eng.engaged_pct || 0).toFixed(1) + "% · " + formatLength(eng.engaged_dist_mm || 0, u, 0, 2),
         cls: "kpi-good",
       },
       {
         label: "Air-Cutting (G1)",
         value: Number(eng.air_cut_time_s || 0).toFixed(2) + " s",
-        sub: Number(eng.air_cut_pct || 0).toFixed(1) + "% · " + Number(eng.air_cut_dist_mm || 0).toFixed(0) + " mm",
+        sub: Number(eng.air_cut_pct || 0).toFixed(1) + "% · " + formatLength(eng.air_cut_dist_mm || 0, u, 0, 2),
         cls: "kpi-rose",
       },
       {
         label: "Mean Chip h_ex",
-        value: Number(eng.mean_hex_mm || 0).toFixed(4) + " mm",
+        value: formatChipShort(eng.mean_hex_mm || 0, u),
         sub:
           Number(eng.optimal_hex_pct || 0).toFixed(0) +
           "% in [" +
-          Number(band[0]).toFixed(3) +
+          bandLo +
           ", " +
-          Number(band[1]).toFixed(3) +
+          bandHi +
           "]",
         cls: Number(eng.optimal_hex_pct || 0) >= 65 ? "kpi-good" : "kpi-amber",
       },
       {
         label: "Mean Feed / Peak MRR",
-        value: Number(p.mean_cut_feed_mm_s || 0).toFixed(1) + " mm/s",
-        sub: "Peak " + m.peak_mrr_mm3_s.toFixed(0) + " mm³/s · a_e " + Number(eng.mean_ae_pct || 0).toFixed(0) + "%D",
+        value: formatFeedShort(p.mean_cut_feed_mm_s || 0, u),
+        sub: "Peak " + formatMrr(m.peak_mrr_mm3_s || 0, u) + " · a_e " + Number(eng.mean_ae_pct || 0).toFixed(0) + "%D",
         cls: "",
       },
       {
         label: "XY Reshape / Safety",
-        value: "ΔXY " + Number(p.max_xy_shift_mm || 0).toFixed(2) + " mm",
-        sub: safetyOk ? "0.125mm PASS (0 gouge)" : "CHECK",
+        value: "ΔXY " + formatLength(p.max_xy_shift_mm || 0, u, 2, 4),
+        sub: safetyOk ? (u === "inch" ? "0.005in PASS (0 gouge)" : "0.125mm PASS (0 gouge)") : "CHECK",
         cls: safetyOk ? "kpi-good" : "kpi-amber",
       },
     ];
@@ -5685,13 +6026,18 @@
       }
     });
 
+    const u = normalizeDisplayUnits(state.displayUnits);
     const dlBtn = el("button", { type: "button", className: "btn btn-tiny btn-accent", text: "Download " + dialMeta.ext });
     dlBtn.addEventListener("click", () => {
       const blob = new Blob([prog.text + "\n"], { type: "text/plain;charset=utf-8" });
       const objUrl = URL.createObjectURL(blob);
       const a = el("a", {
         href: objUrl,
-        download: (state.currentCase ? state.currentCase.case_id : "program") + "_" + state.gcodeDialect + dialMeta.ext,
+        download:
+          (state.currentCase ? state.currentCase.case_id : "program") +
+          (u === "inch" ? "_in_" : "_mm_") +
+          state.gcodeDialect +
+          dialMeta.ext,
       });
       document.body.appendChild(a);
       a.click();
@@ -5699,8 +6045,22 @@
       setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
     });
 
+    const unitMmTabBtn = el("button", {
+      type: "button",
+      className: u === "mm" ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      text: "mm (G21)",
+    });
+    unitMmTabBtn.addEventListener("click", () => setDisplayUnits("mm", true));
+    const unitInTabBtn = el("button", {
+      type: "button",
+      className: u === "inch" ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      text: "in (G20)",
+    });
+    unitInTabBtn.addEventListener("click", () => setDisplayUnits("inch", true));
+
     const toolbar = el("div", { className: "gcode-toolbar" }, [
       dialSelect,
+      el("div", { className: "segmented-group" }, [unitMmTabBtn, unitInTabBtn]),
       el("div", { className: "segmented-group" }, [
         el("label", { className: "toggle-pill" }, [followChk, el("span", { text: "Auto-Scroll" })]),
         copyBtn,
@@ -5915,9 +6275,13 @@
         chk.checked = isChecked;
 
         const isInch = t.unit_system === "inches";
-        const diamText = isInch
+        const dispIn = normalizeDisplayUnits(state.displayUnits) === "inch";
+        const diamText = dispIn
           ? t.diameter_in.toFixed(4) + '" (' + t.diameter_mm.toFixed(2) + "mm)"
-          : "Ø" + t.diameter_mm.toFixed(2) + " mm";
+          : "Ø" + t.diameter_mm.toFixed(2) + " mm (" + t.diameter_in.toFixed(4) + '")';
+        const locText = dispIn
+          ? (Number(t.flute_length_mm || 0) / INCH_MM).toFixed(2) + "in"
+          : Number(t.flute_length_mm || 0).toFixed(1) + "mm";
 
         const row = el(
           "label",
@@ -5934,8 +6298,8 @@
                     " · " +
                     t.flutes +
                     "FL · LOC " +
-                    t.flute_length_mm.toFixed(1) +
-                    "mm · " +
+                    locText +
+                    " · " +
                     (t.holder_taper || "BT30"),
                 }),
               ]),
@@ -6025,9 +6389,13 @@
     }
 
     if (state.activeTab === "chipload") {
+      const u = normalizeDisplayUnits(state.displayUnits);
+      const isInch = u === "inch";
       const policyLabel =
         state.speedPolicy === "matched"
-          ? "Fair Same-Speed (" + (state.baselinePhysics ? state.baselinePhysics.feed_mm_s.toFixed(1) : "—") + " mm/s)"
+          ? "Fair Same-Speed (" +
+            (state.baselinePhysics ? formatFeedShort(state.baselinePhysics.feed_mm_s, u) : "—") +
+            ")"
           : "Optimal Chipload (" + Math.round(state.aggressiveness * 100) + "% Aggr)";
       container.appendChild(
         el("div", {
@@ -6043,24 +6411,25 @@
         const es = v.plan.engagement_summary || {};
         const dur = Number(v.metrics.cycle_time_s || 0.0);
         const gain = idx === 0 ? 0.0 : ((naiveT - dur) / Math.max(naiveT, 1e-6)) * 100.0;
+        const meanHexMm = Number(es.mean_hex_mm || 0);
         return {
           raw: v,
           cells: [
             item.title.replace(/^\d+\.\s*/, ""),
             dur.toFixed(2) + "s" + (idx === 0 ? "" : " (" + (gain >= 0 ? "-" : "+") + Math.abs(gain).toFixed(1) + "%)"),
             Number(es.engaged_time_s || 0).toFixed(1) + " / " + Number(es.air_cut_time_s || 0).toFixed(1) + "s",
-            Number(es.mean_hex_mm || 0).toFixed(4),
+            (isInch ? meanHexMm / INCH_MM : meanHexMm).toFixed(4),
             el("span", {
               className: Number(es.optimal_hex_pct || 0) >= 65.0 ? "badge-pass" : "badge-warn",
               text: Number(es.optimal_hex_pct || 0).toFixed(0) + "%",
             }),
-            Number(v.plan.max_xy_shift_mm || 0).toFixed(2) + "mm",
+            formatLength(v.plan.max_xy_shift_mm || 0, u, 2, 4),
           ],
         };
       });
       container.appendChild(
         buildTable(
-          ["Approach", "Cycle (Δ)", "Eng / Air", "h_ex (mm)", "Opt%", "ΔXY"],
+          ["Approach", "Cycle (Δ)", "Eng / Air", isInch ? "h_ex (IPT)" : "h_ex (mm)", "Opt%", "ΔXY"],
           liveRows,
           (r) => state.currentVariant && r.raw.id === state.currentVariant.id
         )
@@ -6295,7 +6664,9 @@
     // Billet XY dimension label
     nodes.push(
       svgEl("text", { x: String(topCx), y: "199", "text-anchor": "middle", class: "setup-svg-note" }, [
-        lx.toFixed(1) + " × " + ly.toFixed(1) + " mm · Jog XY ±" + xyTol.toFixed(0) + " mm",
+        normalizeDisplayUnits(state.displayUnits) === "inch"
+          ? (lx / INCH_MM).toFixed(3) + " × " + (ly / INCH_MM).toFixed(3) + " in · Jog ±" + (xyTol / INCH_MM).toFixed(2) + " in"
+          : lx.toFixed(1) + " × " + ly.toFixed(1) + " mm · Jog XY ±" + xyTol.toFixed(0) + " mm",
       ])
     );
 
@@ -6406,7 +6777,9 @@
     );
     nodes.push(
       svgEl("text", { x: "522", y: String(sideTouchY - 3), "text-anchor": "end", class: "setup-svg-dim" }, [
-        "Web Z " + sideTouchZ.toFixed(2) + " > Jaw " + jawTopZ.toFixed(2),
+        normalizeDisplayUnits(state.displayUnits) === "inch"
+          ? "Web Z " + (sideTouchZ / INCH_MM).toFixed(3) + " > Jaw " + (jawTopZ / INCH_MM).toFixed(3) + " in"
+          : "Web Z " + sideTouchZ.toFixed(2) + " > Jaw " + jawTopZ.toFixed(2),
       ])
     );
 
@@ -6457,6 +6830,8 @@
     const pkg = sheet.probe_package || {};
     const progCode = "O" + String(Number(sheet.program_number || 2001)).padStart(5, "0");
     const sDims = sheet.stock_dims_mm || [0, 0, 0];
+    const uSheet = normalizeDisplayUnits(state.displayUnits);
+    const isInSheet = uSheet === "inch";
 
     const copySheetBtn = el("button", {
       type: "button",
@@ -6466,7 +6841,7 @@
     copySheetBtn.addEventListener("click", async () => {
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(formatSetupSheetMarkdown(sheet));
+          await navigator.clipboard.writeText(formatSetupSheetMarkdown(sheet, uSheet));
           copySheetBtn.textContent = "Copied ✓";
           setTimeout(() => {
             copySheetBtn.textContent = "Copy Setup Sheet";
@@ -6507,12 +6882,19 @@
               text:
                 String(pkg.package_label || "Haas WIPS-R (Renishaw OMP40-2 + OTS)") +
                 " · Billet " +
-                Number(sDims[0]).toFixed(1) +
-                " × " +
-                Number(sDims[1]).toFixed(1) +
-                " × " +
-                Number(sDims[2]).toFixed(1) +
-                " mm",
+                (isInSheet
+                  ? (Number(sDims[0]) / INCH_MM).toFixed(3) +
+                    " × " +
+                    (Number(sDims[1]) / INCH_MM).toFixed(3) +
+                    " × " +
+                    (Number(sDims[2]) / INCH_MM).toFixed(3) +
+                    " in"
+                  : Number(sDims[0]).toFixed(1) +
+                    " × " +
+                    Number(sDims[1]).toFixed(1) +
+                    " × " +
+                    Number(sDims[2]).toFixed(1) +
+                    " mm"),
             }),
           ]),
           el("div", { className: "op-row-actions" }, headerActions),
@@ -6564,12 +6946,17 @@
             el("span", { className: "setup-kv-label", text: "Pre-Run OMP40-2 Tip Pos" }),
             el("span", {
               className: "setup-kv-val setup-kv-cyan",
-              text:
-                "X0 Y0 (±" +
-                Number(activeSetup.xy_jog_tolerance_mm || 5) +
-                "mm), Z +" +
-                Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]).toFixed(0) +
-                "mm",
+              text: isInSheet
+                ? "X0 Y0 (±" +
+                  (Number(activeSetup.xy_jog_tolerance_mm || 5) / INCH_MM).toFixed(2) +
+                  " in), Z +" +
+                  (Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]) / INCH_MM).toFixed(2) +
+                  " in"
+                : "X0 Y0 (±" +
+                  Number(activeSetup.xy_jog_tolerance_mm || 5) +
+                  "mm), Z +" +
+                  Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]).toFixed(0) +
+                  "mm",
             }),
           ]),
           el("div", { className: "setup-kv-box" }, [
@@ -6578,9 +6965,9 @@
               className: "setup-kv-val setup-kv-good",
               text:
                 "Z " +
-                Number(activeSetup.side_touch_z_mm || -3.5).toFixed(2) +
-                " mm (> Jaw " +
-                Number(activeSetup.jaw_top_z_mm || -5.0).toFixed(2) +
+                formatCoord(activeSetup.side_touch_z_mm !== undefined ? activeSetup.side_touch_z_mm : -3.5, uSheet) +
+                " (> Jaw " +
+                formatCoord(activeSetup.jaw_top_z_mm !== undefined ? activeSetup.jaw_top_z_mm : -5.0, uSheet) +
                 ")",
             }),
           ]),
@@ -6593,7 +6980,10 @@
         el(
           "ol",
           { className: "setup-checklist" },
-          (activeSetup.checklist || []).map((line) => el("li", { text: String(line) }))
+          (isInSheet
+            ? activeSetup.checklist_in || activeSetup.checklist || []
+            : activeSetup.checklist_mm || activeSetup.checklist || []
+          ).map((line) => el("li", { text: String(line) }))
         ),
       ])
     );
@@ -6652,16 +7042,29 @@
                 text: t.holder_label + " · Used: " + (t.used_in_ops || []).join(", "),
               }),
             ]),
-            "Ø" +
-              Number(t.diameter_mm).toFixed(2) +
-              "mm (" +
-              Number(t.diameter_in).toFixed(3) +
-              '") · Out ' +
-              Number(t.stickout_mm).toFixed(1) +
-              "mm",
+            isInSheet
+              ? "Ø" +
+                Number(t.diameter_in).toFixed(4) +
+                '" (' +
+                Number(t.diameter_mm).toFixed(2) +
+                "mm) · Out " +
+                (Number(t.stickout_mm) / INCH_MM).toFixed(2) +
+                '"'
+              : "Ø" +
+                Number(t.diameter_mm).toFixed(2) +
+                "mm (" +
+                Number(t.diameter_in).toFixed(3) +
+                '") · Out ' +
+                Number(t.stickout_mm).toFixed(1) +
+                "mm",
             el("div", { className: "tool-sched-ots" }, [
               el("span", { className: badgeCls, text: badgeShort }),
-              el("div", { className: "tool-sched-macro", text: t.ots_macro_preview }),
+              el("div", {
+                className: "tool-sched-macro",
+                text: isInSheet
+                  ? t.ots_macro_preview_in || t.ots_macro_preview
+                  : t.ots_macro_preview_mm || t.ots_macro_preview,
+              }),
             ]),
           ],
         };
@@ -6682,6 +7085,7 @@
 
     if (state.activeTab === "case") {
       renderSetupSheetAndToolsSection(container);
+      const uCase = normalizeDisplayUnits(state.displayUnits);
 
       const wh = state.workholding || resolveCaseWorkholding(state.currentCase);
       if (wh && wh.setups) {
@@ -6703,18 +7107,17 @@
               String(wh.clamping_axis || "Y") +
                 "-Axis Clamp · " +
                 (wh.jaw_mounting === "reversed_exterior" ? "Reversed Exterior" : "Standard Interior"),
-              Number(wh.jaw_width_mm || 152.4).toFixed(1) + " × " + Number(wh.jaw_height_mm || 44.45).toFixed(2) + " mm",
+              formatLength(wh.jaw_width_mm || 152.4, uCase, 1, 3) + " × " + formatLength(wh.jaw_height_mm || 44.45, uCase, 2, 3),
             ],
           },
           {
             cells: [
               "Op1 (G54)",
-              "Hardened Steel Jaws + " + Number((s1 && s1.parallel_height_mm) || 42.45).toFixed(2) + " mm Parallels",
+              "Hardened Steel Jaws + " + formatLength((s1 && s1.parallel_height_mm) || 42.45, uCase, 2, 3) + " Parallels",
               "Open " +
-                Number((s1 && s1.jaw_opening_mm) || 0).toFixed(1) +
-                " mm · Bite " +
-                Number((s1 && s1.grip_z_mm) || 2.0).toFixed(1) +
-                " mm",
+                formatLength((s1 && s1.jaw_opening_mm) || 0, uCase, 1, 3) +
+                " · Bite " +
+                formatLength((s1 && s1.grip_z_mm) || 2.0, uCase, 1, 3),
             ],
           },
         ];
@@ -6724,10 +7127,9 @@
               "Op2 (G55 Flip)",
               "Machined 6061-T6 Contoured Soft Jaws",
               "Open " +
-                Number(s2.jaw_opening_mm || 0).toFixed(1) +
-                " mm · Step Z " +
-                Number(s2.seat_z_mm || 0).toFixed(1) +
-                " mm",
+                formatLength(s2.jaw_opening_mm || 0, uCase, 1, 3) +
+                " · Step Z " +
+                formatLength(s2.seat_z_mm || 0, uCase, 1, 3),
             ],
           });
         }
@@ -6850,7 +7252,7 @@
             r.method,
             r.cycle_time_mean_s.toFixed(2) + " ± " + r.cycle_time_std_s.toFixed(2),
             (r.gain_mean_pct >= 0 ? "-" : "+") + Math.abs(r.gain_mean_pct).toFixed(1) + "%",
-            r.peak_mrr_mean_mm3_s.toFixed(1),
+            formatMrr(r.peak_mrr_mean_mm3_s || 0, uCase),
             el("span", {
               className: r.feasible_rate_pct >= 99.9 ? "badge-pass" : "badge-warn",
               text: r.feasible_rate_pct.toFixed(0) + "%",
@@ -6874,8 +7276,8 @@
         cells: [
           v.label,
           v.plan.num_segments,
-          v.metrics.orig_gouge_mm3.toFixed(4) + " mm³",
-          v.metrics.residual_mm3.toFixed(4) + " mm³",
+          formatVolume(v.metrics.orig_gouge_mm3 || 0, uCase, 4),
+          formatVolume(v.metrics.residual_mm3 || 0, uCase, 4),
           el("span", {
             className: v.metrics.posted_geometry_pass && v.metrics.posted_safety_pass ? "badge-pass" : "badge-warn",
             text: v.metrics.posted_geometry_pass && v.metrics.posted_safety_pass ? "PASS" : "FAIL",
@@ -7529,6 +7931,8 @@
     updateModalCribBadge();
     const machUnit = document.getElementById("mach-unit-system");
     if (machUnit) machUnit.value = state.unitSystem;
+    const machOutUnits = document.getElementById("mach-output-units");
+    if (machOutUnits) machOutUnits.value = normalizeDisplayUnits(state.displayUnits);
     const machStock = document.getElementById("mach-stock-mat");
     if (machStock) machStock.value = state.stockMaterialId;
     const machTool = document.getElementById("mach-tool-mat");
@@ -7655,6 +8059,11 @@
       if (payload.controller_dialect) {
         state.gcodeDialect = payload.controller_dialect;
       }
+      if (payload.output_units) {
+        state.displayUnits = normalizeDisplayUnits(payload.output_units);
+        state.userSelectedUnits = true;
+        syncUnitButtonsUi();
+      }
 
       state.speedPolicy = "optimal_chipload";
       const spSel = document.getElementById("speed-policy-select");
@@ -7706,6 +8115,7 @@
       source_cad_id: state.currentCase.source_cad_id || cid,
       part_title: state.currentCase.part_title || cid,
       unit_system: state.unitSystem,
+      output_units: normalizeDisplayUnits(state.displayUnits),
       crib_mode: "selected_crib",
       allowed_tool_ids: cribList,
       setup_mode: "auto",
@@ -7768,6 +8178,17 @@
 
     document.getElementById("layout-single").addEventListener("click", () => setLayoutMode("single"));
     document.getElementById("layout-sbs").addEventListener("click", () => setLayoutMode("sbs"));
+
+    const unitMmBtn = document.getElementById("unit-mm-btn");
+    if (unitMmBtn) unitMmBtn.addEventListener("click", () => setDisplayUnits("mm", true));
+    const unitInBtn = document.getElementById("unit-in-btn");
+    if (unitInBtn) unitInBtn.addEventListener("click", () => setDisplayUnits("inch", true));
+    const machOutSel = document.getElementById("mach-output-units");
+    if (machOutSel) {
+      machOutSel.addEventListener("change", (e) => {
+        setDisplayUnits(String(e.target.value || "mm"), true);
+      });
+    }
 
     document.getElementById("speed-policy-select").addEventListener("change", (e) => {
       const val = String(e.target.value || "matched");
@@ -8019,6 +8440,10 @@
     if (machUnitSel) {
       machUnitSel.addEventListener("change", (e) => {
         state.unitSystem = String(e.target.value || "inches");
+        if (!state.userSelectedUnits) {
+          state.displayUnits = state.unitSystem === "inches" ? "inch" : "mm";
+          syncUnitButtonsUi();
+        }
         const allTools = state.toolLibrary.filter((t) => t.is_3axis_mill_compatible !== false);
         const hasChecked = allTools.some(
           (t) => state.selectedToolIds.has(t.tool_id) && (state.unitSystem === "both" || t.unit_system === state.unitSystem)
@@ -8065,6 +8490,9 @@
           example_id: state.uploadSourceMode === "example" && exSel ? exSel.value : "",
           part_title: document.getElementById("mach-part-title").value.trim(),
           unit_system: unitSys,
+          output_units: document.getElementById("mach-output-units")
+            ? document.getElementById("mach-output-units").value
+            : normalizeDisplayUnits(state.displayUnits),
           crib_mode: cribMode,
           allowed_tool_ids: allowedIds,
           setup_mode: document.getElementById("mach-setup-mode").value,
@@ -8169,6 +8597,17 @@
       deriveCaseOperations,
       cutSegmentColorRgb,
       mat4FlipX180,
+      normalizeDisplayUnits,
+      formatCoord,
+      formatLength,
+      formatFeedRate,
+      formatFeedShort,
+      formatChipLoad,
+      formatChipShort,
+      formatVolume,
+      formatMrr,
+      formatShortOpKind,
+      synthesizeClientGcode,
     };
   }
 
