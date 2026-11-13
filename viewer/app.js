@@ -410,9 +410,17 @@
       e === "spot drill" ||
       e === "center drill" ||
       e === "reamer" ||
-      e === "tap right hand" ||
-      e === "probe"
+      e === "tap right hand"
     );
+  }
+
+  function isMetrologySegment(seg) {
+    if (!seg) return false;
+    const ok = String(seg.op_kind || "").toLowerCase();
+    if (ok === "wips_probe" || ok === "ots_tool_set") return true;
+    const et = String(seg.entity_type || "").toLowerCase();
+    if (et === "probe") return true;
+    return Number(seg.tool_number || 0) >= 90;
   }
 
   // Re-evaluate a variant's segment speeds, durations, and chipload under current Fair / Optimal Chipload policy
@@ -480,6 +488,11 @@
         speeds[i] = rapidSpeed;
         continue;
       }
+      if (isMetrologySegment(s)) {
+        // Protected OMP40-2 spindle probe & Renishaw OTS calibration touches keep fixed metrology feedrates
+        speeds[i] = Math.max(1.0, Number(s.feed_mm_s || 15.0));
+        continue;
+      }
       const tb = getToolBaseline(s.tool_number || 1);
       if (tb.isHole) {
         // Axial drills / spot drills / taps scale cleanly around their recorded plunge feedrate
@@ -538,6 +551,7 @@
     let totalEngTime = 0.0;
     let totalAirTime = 0.0;
     let totalRapTime = 0.0;
+    let totalProbeTime = 0.0;
     let weightedHex = 0.0;
     let weightedHexSq = 0.0;
     let optHexTime = 0.0;
@@ -556,6 +570,7 @@
       const dur = isAtcDwell ? Number(src.duration_s) : Math.max(1e-7, Number(durs[i]));
       const spd = Number(speeds[i]);
       const isRapid = src.kind === "rapid";
+      const isMetro = !isAtcDwell && isMetrologySegment(src);
       const tb = getToolBaseline(src.tool_number || 1);
       const tCutter = tb.cutter;
       const tRpm = Math.max(100.0, Number(tb.res.spindle_rpm || spindleRpmPrimary));
@@ -570,7 +585,9 @@
       let hexMm = 0.0;
       let mrr = 0.0;
 
-      if (isRapid) {
+      if (isMetro) {
+        totalProbeTime += dur;
+      } else if (isRapid) {
         totalRapTime += dur;
       } else {
         minCutF = Math.min(minCutF, spd);
@@ -663,9 +680,11 @@
         engaged_time_s: Number(totalEngTime.toFixed(4)),
         air_cut_time_s: Number(totalAirTime.toFixed(4)),
         rapid_time_s: Number(totalRapTime.toFixed(4)),
+        probing_time_s: Number(totalProbeTime.toFixed(4)),
         engaged_pct: Number(((100.0 * totalEngTime) / totalT).toFixed(2)),
         air_cut_pct: Number(((100.0 * totalAirTime) / totalT).toFixed(2)),
         rapid_pct: Number(((100.0 * totalRapTime) / totalT).toFixed(2)),
+        probing_pct: Number(((100.0 * totalProbeTime) / totalT).toFixed(2)),
         mean_hex_mm: totalEngTime > 1e-6 ? Number((weightedHex / denomEng).toFixed(5)) : 0.0,
         hex_rmse_mm: totalEngTime > 1e-6 ? Number(Math.sqrt(weightedHexSq / denomEng).toFixed(5)) : 0.0,
         target_hex_mm: Number(hOptPrimary.toFixed(5)),
@@ -909,8 +928,11 @@
         : (tRec && tRec.tip_angle_deg) || 180.0
     );
 
-    if (etype === "probe") {
-      return { kind: -1, r, rc: 0.0, cotHalf: 0.0 }; // touch probe never removes metal
+    if (
+      etype === "probe" ||
+      (seg && (seg.op_kind === "wips_probe" || seg.op_kind === "ots_tool_set"))
+    ) {
+      return { kind: -1, r, rc: 0.0, cotHalf: 0.0 }; // touch probe & OTS calibration never remove metal
     }
     if (etype === "ball end mill" || etype === "lollipop mill" || rc >= 0.92 * r) {
       return { kind: 1, r, rc: r, cotHalf: 0.0 }; // hemisphere ball tip
@@ -1951,17 +1973,13 @@
   ];
 
   function cutSegmentColorRgb(seg, mode, rangeObj, opColorIndexMap) {
-    if (mode === "engaged_air") {
-      return seg.engaged ? [0.18, 0.85, 0.45] : [0.94, 0.39, 0.58];
-    }
-    if (mode === "tool_number") {
-      const tNum = Number(seg.tool_number || 1);
-      if (tNum >= 90 || String(seg.entity_type || "").toLowerCase() === "probe") {
-        return [0.95, 0.18, 0.24]; // Spindle Probe T99
-      }
-      const tIdx = Math.max(0, (tNum - 1) % TOOL_PALETTE_RGB.length);
-      return TOOL_PALETTE_RGB[tIdx];
-    }
+    const opKind = String((seg && seg.op_kind) || "").toLowerCase();
+    const isProbeSeg =
+      opKind === "wips_probe" ||
+      String((seg && seg.entity_type) || "").toLowerCase() === "probe" ||
+      Number((seg && seg.tool_number) || 0) >= 90;
+    const isOtsSeg = opKind === "ots_tool_set";
+
     if (mode === "operation") {
       const opKey = resolveSegmentOpKey(seg);
       let cIdx = 0;
@@ -1973,6 +1991,20 @@
         cIdx = Math.max(0, Number(seg.tool_number || 1) - 1);
       }
       return OP_PALETTE_RGB[cIdx % OP_PALETTE_RGB.length];
+    }
+    if (isProbeSeg) {
+      return [0.98, 0.22, 0.48]; // Vivid Renishaw OMP40-2 ruby probe touch path
+    }
+    if (mode === "tool_number") {
+      const tNum = Number(seg.tool_number || 1);
+      const tIdx = Math.max(0, (tNum - 1) % TOOL_PALETTE_RGB.length);
+      return TOOL_PALETTE_RGB[tIdx];
+    }
+    if (isOtsSeg) {
+      return [0.68, 0.36, 0.98]; // Vivid Renishaw OTS optical tool-setter calibration path
+    }
+    if (mode === "engaged_air") {
+      return seg.engaged ? [0.18, 0.85, 0.45] : [0.94, 0.39, 0.58];
     }
     const val = extractSegmentMetric(seg, mode);
     if (val === null) {
@@ -2016,6 +2048,7 @@
       op2_hat_facing: "Op2 Hat Face",
       op2_adaptive_pocket: "Op2 Pocket",
       wips_probe: "WIPS Probe",
+      ots_tool_set: "OTS Set",
     };
     if (map[k]) return map[k];
     const clean = k.replace(/^s[12]_op\d+_/, "").replace(/_/g, " ").trim();
@@ -2131,8 +2164,13 @@
         ((caseData && caseData.operations_table) || []).some((op) => Number(op.setup_index || 1) >= 2)
     );
 
+    const minViseClearMm = 1.60; // >= 0.050 in (1.27 mm) minimum tool-to-vise clearance
     const floorMargin = Number(pMin[2]) - sz0;
-    const gripZ = Math.max(1.5, Math.min(3.5, floorMargin > 1.8 ? Math.min(2.5, floorMargin * 0.55) : 2.0));
+    const maxSafeGripZ = Math.max(1.5, floorMargin - minViseClearMm);
+    const gripZ = Math.max(
+      1.5,
+      Math.min(3.5, maxSafeGripZ, floorMargin > 1.8 ? Math.min(2.5, floorMargin * 0.50) : 2.0)
+    );
     const clampAxis = ly > maxOpenStd && lx <= maxOpenStd ? "X" : "Y";
     const op1SpanMin = clampAxis === "Y" ? sy0 : sx0;
     const op1SpanMax = clampAxis === "Y" ? sy1 : sx1;
@@ -2148,8 +2186,14 @@
 
     const op2HalfSpan = 0.5 * Math.max(6.0, Number(clampAxis === "Y" ? partDims[1] : partDims[0]) || (op1SpanMax - op1SpanMin));
     const op2HalfCross = 0.5 * Math.max(6.0, Number(clampAxis === "Y" ? partDims[0] : partDims[1]) || (crossMax - crossMin));
-    const jawTopOp2 = Math.min(sz1 - gripZ - 1.2, sz1 - 1.5);
-    const seatZOp2 = Math.min(sz0 + Math.max(0.0, sz1 - Number(pMax[2] || 0.0)), jawTopOp2 - 2.5);
+    const carrierHatZ = Math.max(gripZ, floorMargin);
+    const hatCutFloorZ = sz1 - carrierHatZ;
+    const partTopFlippedZ = (sz0 + sz1) - Number(pMax[2] || 0.0);
+    const partSpanZ = Math.max(1.0, hatCutFloorZ - partTopFlippedZ);
+    const desiredSoftBite = Math.min(6.0, Math.max(2.5, 0.32 * partSpanZ));
+    const upperJawOp2 = Math.min(hatCutFloorZ - minViseClearMm, sz1 - 3.6 - minViseClearMm);
+    const jawTopOp2 = Math.max(partTopFlippedZ + 2.0, Math.min(partTopFlippedZ + desiredSoftBite, upperJawOp2));
+    const seatZOp2 = Math.min(partTopFlippedZ, jawTopOp2 - 2.0);
     const bedZOp2 = jawTopOp2 - jawHeight;
     const tableZOp2 = bedZOp2 - bedHeight;
 
@@ -2726,16 +2770,298 @@
     return Math.max(125.0, Math.min(620.0, diag * 1.72));
   }
 
-  // --- Resolve or Synthesize Haas WIPS-R (OMP40-2 + OTS) Setup Sheet & Per-Tool Schedule ---
+  // --- Resolve or Synthesize Haas WIPS-R (OMP40-2 + OTS) Setup Sheet, 3D OTS Mesh, & Ruby Touch Beacons ---
   function computeSafeSideTouchZMm(zTopMm, sideDepthMm, jawTopZMm, stockMinZMm) {
+    const planViseClearMm = 1.60; // >= 0.050 in (1.27 mm) + safety margin
+    const minHardClearMm = 1.35;
     let desired = Number(zTopMm) - Math.abs(Number(sideDepthMm || 3.5));
     const floors = [];
-    if (Number.isFinite(jawTopZMm)) floors.push(Number(jawTopZMm) + 0.55);
-    if (Number.isFinite(stockMinZMm)) floors.push(Number(stockMinZMm) + 0.50);
+    if (Number.isFinite(jawTopZMm)) floors.push(Number(jawTopZMm) + planViseClearMm);
+    if (Number.isFinite(stockMinZMm)) floors.push(Number(stockMinZMm) + planViseClearMm);
     if (floors.length > 0) {
-      desired = Math.max(desired, Math.max.apply(null, floors));
+      const safeFloor = Math.max.apply(null, floors);
+      desired = Math.max(desired, safeFloor);
+      const topCap = Number(zTopMm) - 0.50;
+      if (topCap >= safeFloor - 0.20) {
+        desired = Math.min(topCap, desired);
+      }
+      if (Number.isFinite(jawTopZMm)) {
+        desired = Math.max(desired, Number(jawTopZMm) + minHardClearMm);
+      }
+      return Number(desired.toFixed(3));
     }
     return Number(Math.min(Number(zTopMm) - 0.60, desired).toFixed(3));
+  }
+
+  function computeOtsTablePositionMm(caseData, workholding, setupIndex) {
+    const smin = ((caseData && caseData.stock_min_mm) || [-25.0, -20.0, -10.0]).map(Number);
+    const smax = ((caseData && caseData.stock_max_mm) || [25.0, 20.0, 0.0]).map(Number);
+    const wh = workholding || (caseData && caseData.workholding) || resolveCaseWorkholding(caseData);
+    const whSetups = (wh && wh.setups) || {};
+    const sKey = Number(setupIndex || 1) >= 2 && whSetups["2"] ? "2" : "1";
+    const st = whSetups[sKey] || whSetups["1"] || {};
+    const s1 = whSetups["1"] || st;
+    const clampAxis = String(st.clamping_axis || (wh && wh.clamping_axis) || "Y").toUpperCase();
+
+    const sx1 = smax[0];
+    const sz0 = smin[2];
+    let viseMaxX;
+    if (clampAxis === "X") {
+      const spanMax = Number(s1.clamped_span_max_mm !== undefined ? s1.clamped_span_max_mm : sx1);
+      viseMaxX = Math.max(spanMax + 115.0, sx1 + 40.0);
+    } else {
+      const halfJawW = 0.5 * Number((wh && wh.jaw_width_mm) || 152.4);
+      viseMaxX = Math.max(halfJawW + 18.0, sx1);
+    }
+
+    const otsX = Number(Math.max(viseMaxX + 52.0, sx1 + 56.0).toFixed(3));
+    const otsY = 0.0;
+    const defaultTableZ = (sz0 + 2.0) - 44.45 - 73.025;
+    const tableZ = Number(st.table_z_mm !== undefined ? st.table_z_mm : defaultTableZ);
+    const bodyHeightMm = 118.0;
+    const stylusTopZ = Number((tableZ + bodyHeightMm).toFixed(3));
+    const discDiameterMm = 12.7;
+
+    return {
+      center_xy_mm: [otsX, otsY],
+      stylus_top_z_mm: stylusTopZ,
+      table_z_mm: Number(tableZ.toFixed(3)),
+      body_height_mm: bodyHeightMm,
+      stylus_disc_diameter_mm: discDiameterMm,
+      clearance_from_vise_x_mm: Number((otsX - viseMaxX).toFixed(2)),
+    };
+  }
+
+  function buildRenishawOtsMesh(caseData, setupIndex) {
+    const wh = (caseData && caseData.workholding) || resolveCaseWorkholding(caseData);
+    const otsPos = computeOtsTablePositionMm(caseData, wh, setupIndex);
+    const cx = otsPos.center_xy_mm[0];
+    const cy = otsPos.center_xy_mm[1];
+    const tableZ = otsPos.table_z_mm;
+    const topZ = otsPos.stylus_top_z_mm;
+    const discR = 0.5 * otsPos.stylus_disc_diameter_mm; // 6.35 mm (0.500" dia carbide disc)
+
+    const posArr = [];
+    const nrmArr = [];
+    const colArr = [];
+
+    function pushTriW(p0, p1, p2, rgb) {
+      const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+      const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+      let nx = e1y * e2z - e1z * e2y;
+      let ny = e1z * e2x - e1x * e2z;
+      let nz = e1x * e2y - e1y * e2x;
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl < 1e-9) return;
+      nx /= nl; ny /= nl; nz /= nl;
+      posArr.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+      nrmArr.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+      colArr.push(rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]);
+    }
+
+    function pushQuadW(p0, p1, p2, p3, rgb) {
+      pushTriW(p0, p1, p2, rgb);
+      pushTriW(p0, p2, p3, rgb);
+    }
+
+    function addBoxW(x0, x1, y0, y1, z0, z1, rgb, topRgb) {
+      const cTop = topRgb || rgb;
+      pushQuadW([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], cTop);
+      pushQuadW([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], rgb);
+      pushQuadW([x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0], rgb);
+      pushQuadW([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], rgb);
+      pushQuadW([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], rgb);
+      pushQuadW([x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [x1, y0, z0], rgb);
+    }
+
+    function addFrustumZ(xC, yC, z0, z1, r0, r1, nSides, rgb, topRgb, botRgb) {
+      for (let i = 0; i < nSides; i++) {
+        const a0 = (2.0 * Math.PI * i) / nSides;
+        const a1 = (2.0 * Math.PI * (i + 1)) / nSides;
+        const c0 = Math.cos(a0), s0 = Math.sin(a0);
+        const c1 = Math.cos(a1), s1 = Math.sin(a1);
+        const b0 = [xC + r0 * c0, yC + r0 * s0, z0];
+        const b1 = [xC + r0 * c1, yC + r0 * s1, z0];
+        const t1 = [xC + r1 * c1, yC + r1 * s1, z1];
+        const t0 = [xC + r1 * c0, yC + r1 * s0, z1];
+        pushQuadW(b0, b1, t1, t0, rgb);
+        if (topRgb && r1 > 1e-4) {
+          pushTriW([xC, yC, z1], t0, t1, topRgb);
+        }
+        if (botRgb && r0 > 1e-4) {
+          pushTriW([xC, yC, z0], b1, b0, botRgb);
+        }
+      }
+    }
+
+    const baseSteel = [0.22, 0.25, 0.30];
+    const baseTop = [0.34, 0.38, 0.44];
+    const otsAnodized = [0.15, 0.17, 0.21];
+    const otsCapGrey = [0.28, 0.32, 0.38];
+    const irWindowRuby = [0.55, 0.08, 0.16];
+    const statusLedGreen = [0.16, 0.92, 0.48];
+    const stemSteel = [0.78, 0.82, 0.88];
+    const carbideDiscSide = [0.84, 0.88, 0.93];
+    const carbideDiscTop = [0.94, 0.96, 0.99];
+    const accentViolet = [0.64, 0.34, 0.96];
+
+    // 1. T-slot bolted mounting base plate on machine table (+X clear of vise)
+    addBoxW(cx - 32.0, cx + 32.0, cy - 32.0, cy + 32.0, tableZ, tableZ + 9.5, baseSteel, baseTop);
+    for (const [bx, by] of [
+      [cx - 24.0, cy - 24.0],
+      [cx + 24.0, cy - 24.0],
+      [cx - 24.0, cy + 24.0],
+      [cx + 24.0, cy + 24.0],
+    ]) {
+      addFrustumZ(bx, by, tableZ + 9.5, tableZ + 12.8, 3.8, 3.8, 8, [0.11, 0.13, 0.16], [0.18, 0.21, 0.25], null);
+    }
+
+    // 2. Leveling collar + Renishaw OTS anodized cylindrical optical transceiver housing
+    const bodyBotZ = tableZ + 9.5;
+    const bodyTopZ = topZ - 26.0;
+    addFrustumZ(cx, cy, bodyBotZ, bodyBotZ + 8.0, 25.0, 23.0, 16, baseTop, null, null);
+    addFrustumZ(cx, cy, bodyBotZ + 8.0, bodyTopZ - 5.0, 22.0, 22.0, 20, otsAnodized, null, null);
+    // Optical status LED ring & sloped chip-shedding top cap
+    addFrustumZ(cx, cy, bodyTopZ - 5.0, bodyTopZ - 2.5, 22.3, 22.3, 20, statusLedGreen, null, null);
+    addFrustumZ(cx, cy, bodyTopZ - 2.5, bodyTopZ, 22.0, 15.5, 20, otsCapGrey, otsCapGrey, null);
+
+    // Optical IR transceiver window facing -X toward spindle/vise
+    addBoxW(cx - 24.2, cx - 20.5, cy - 9.0, cy + 9.0, bodyTopZ - 28.0, bodyTopZ - 11.0, otsCapGrey, otsCapGrey);
+    addBoxW(cx - 24.6, cx - 23.8, cy - 6.5, cy + 6.5, bodyTopZ - 25.5, bodyTopZ - 13.5, irWindowRuby, irWindowRuby);
+
+    // 3. Break-stem protection holder + vertical stylus shaft + Ø12.7 mm (0.500") carbide touch disc
+    const discBotZ = topZ - 3.4;
+    addFrustumZ(cx, cy, bodyTopZ, bodyTopZ + 6.5, 8.2, 6.2, 14, stemSteel, stemSteel, null);
+    addFrustumZ(cx, cy, bodyTopZ + 6.5, bodyTopZ + 8.5, 4.6, 4.6, 12, accentViolet, null, null);
+    addFrustumZ(cx, cy, bodyTopZ + 8.5, discBotZ, 2.6, 2.6, 12, stemSteel, null, null);
+    addFrustumZ(cx, cy, discBotZ, topZ, discR, discR, 24, carbideDiscSide, carbideDiscTop, carbideDiscSide);
+
+    return {
+      positions: new Float32Array(posArr),
+      normals: new Float32Array(nrmArr),
+      colors: new Float32Array(colArr),
+      vertexCount: posArr.length / 3,
+      otsPosition: otsPos,
+    };
+  }
+
+  function buildProbeTouchMarkersMesh(caseData, setupIndex) {
+    const posArr = [];
+    const nrmArr = [];
+    const colArr = [];
+    if (!caseData) {
+      return {
+        positions: new Float32Array(0),
+        normals: new Float32Array(0),
+        colors: new Float32Array(0),
+        vertexCount: 0,
+        touchPoints: [],
+      };
+    }
+
+    const sIdx = Number(setupIndex || 1) >= 2 ? 2 : 1;
+    const opsTbl = Array.isArray(caseData.operations_table) ? caseData.operations_table : [];
+    const v0Segs =
+      (caseData.variants &&
+        caseData.variants[0] &&
+        caseData.variants[0].plan &&
+        caseData.variants[0].plan.segments) ||
+      [];
+    const hasProbeInSetup =
+      opsTbl.some((o) => Number(o.setup_index || 1) === sIdx && o.op_kind === "wips_probe") ||
+      v0Segs.some(
+        (s) =>
+          Number(s.setup_index || 1) === sIdx &&
+          (s.op_kind === "wips_probe" || String(s.entity_type || "").toLowerCase() === "probe")
+      );
+    if (!hasProbeInSetup) {
+      return {
+        positions: new Float32Array(0),
+        normals: new Float32Array(0),
+        colors: new Float32Array(0),
+        vertexCount: 0,
+        touchPoints: [],
+      };
+    }
+
+    const sheet = resolveCaseSetupSheet(caseData);
+    const setupEntry =
+      sheet &&
+      Array.isArray(sheet.setups) &&
+      sheet.setups.find((st) => Number(st.setup_index || 1) === sIdx);
+    const rawPts = (setupEntry && Array.isArray(setupEntry.touch_points_mm) && setupEntry.touch_points_mm) || [];
+
+    function addSphereMarker(cx, cy, cz, radius, rgb) {
+      const latSteps = 6;
+      const lonSteps = 10;
+      for (let i = 0; i < latSteps; i++) {
+        const p0 = (Math.PI * i) / latSteps;
+        const p1 = (Math.PI * (i + 1)) / latSteps;
+        const sp0 = Math.sin(p0), cp0 = Math.cos(p0);
+        const sp1 = Math.sin(p1), cp1 = Math.cos(p1);
+        for (let j = 0; j < lonSteps; j++) {
+          const t0 = (2.0 * Math.PI * j) / lonSteps;
+          const t1 = (2.0 * Math.PI * (j + 1)) / lonSteps;
+          const ct0 = Math.cos(t0), st0 = Math.sin(t0);
+          const ct1 = Math.cos(t1), st1 = Math.sin(t1);
+
+          const n00 = [sp0 * ct0, sp0 * st0, cp0];
+          const n10 = [sp1 * ct0, sp1 * st0, cp1];
+          const n11 = [sp1 * ct1, sp1 * st1, cp1];
+          const n01 = [sp0 * ct1, sp0 * st1, cp0];
+
+          const v00 = [cx + radius * n00[0], cy + radius * n00[1], cz + radius * n00[2]];
+          const v10 = [cx + radius * n10[0], cy + radius * n10[1], cz + radius * n10[2]];
+          const v11 = [cx + radius * n11[0], cy + radius * n11[1], cz + radius * n11[2]];
+          const v01 = [cx + radius * n01[0], cy + radius * n01[1], cz + radius * n01[2]];
+
+          posArr.push(
+            v00[0], v00[1], v00[2], v10[0], v10[1], v10[2], v11[0], v11[1], v11[2],
+            v00[0], v00[1], v00[2], v11[0], v11[1], v11[2], v01[0], v01[1], v01[2]
+          );
+          nrmArr.push(
+            n00[0], n00[1], n00[2], n10[0], n10[1], n10[2], n11[0], n11[1], n11[2],
+            n00[0], n00[1], n00[2], n11[0], n11[1], n11[2], n01[0], n01[1], n01[2]
+          );
+          for (let k = 0; k < 6; k++) {
+            colArr.push(rgb[0], rgb[1], rgb[2]);
+          }
+        }
+      }
+    }
+
+    const rubyBeacon = [1.0, 0.20, 0.46];
+    const goldRing = [1.0, 0.78, 0.24];
+    const rStylus = 3.0;
+    const touchPointsOut = [];
+
+    for (const tp of rawPts) {
+      if (!tp || !Array.isArray(tp.xyz_mm) || tp.xyz_mm.length < 3) continue;
+      const px = Number(tp.xyz_mm[0]);
+      const py = Number(tp.xyz_mm[1]);
+      const pz = Number(tp.xyz_mm[2]);
+      const id = String(tp.id || "");
+      // Mark exact probe trajectory turnaround tip vertex
+      addSphereMarker(px, py, pz, id === "Z_TOP" ? 1.18 : 0.88, rubyBeacon);
+      // For XY wall touches, also place a crisp gold-ruby contact point right on the billet wall face
+      let wx = px, wy = py, wz = Math.min(-0.35, pz + rStylus);
+      if (id === "X_NEG") wx = px + rStylus;
+      else if (id === "X_POS") wx = px - rStylus;
+      else if (id === "Y_NEG") wy = py + rStylus;
+      else if (id === "Y_POS") wy = py - rStylus;
+      if (id !== "Z_TOP") {
+        addSphereMarker(wx, wy, wz, 0.92, goldRing);
+      }
+      touchPointsOut.push({ id, tip_xyz_mm: [px, py, pz], surface_xyz_mm: [wx, wy, id === "Z_TOP" ? pz : wz] });
+    }
+
+    return {
+      positions: new Float32Array(posArr),
+      normals: new Float32Array(nrmArr),
+      colors: new Float32Array(colArr),
+      vertexCount: posArr.length / 3,
+      touchPoints: touchPointsOut,
+    };
   }
 
   function classifyOtsModeForTool(etype, diameterMm, otsEnabled) {
@@ -2763,12 +3089,12 @@
     if (pointTypes.indexOf(et) >= 0 || Number(diameterMm || 0) < 1.5) {
       return {
         mode: "ots_centerline_length",
-        label: "OTS Non-Rotating Centerline Length (B1)",
+        label: "Pre-Measured on OTS: Centerline Length (B1)",
       };
     }
     return {
       mode: "ots_length_and_diameter",
-      label: "OTS Length + Rotating Diameter (B3)",
+      label: "Pre-Measured on OTS: Length + Rotating Dia (B3)",
     };
   }
 
@@ -2848,7 +3174,7 @@
           { id: "Y_POS", label: "5. +Y Billet Wall", xyz_mm: [cx, Number((smax[1] + rStylus).toFixed(3)), zSideS1] },
         ],
         checklist: [
-          "Verify Renishaw OMP40-2 (T99, Ø6.0 mm ruby ball) in spindle/ATC and Renishaw OTS clear on right (+X) table.",
+          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T99, Ø6.0 mm ruby ball) in ATC.",
           "Seat " +
             lx.toFixed(1) +
             " × " +
@@ -2861,7 +3187,7 @@
             Number(s1Wh.grip_z_mm || 2.0).toFixed(1) +
             " mm grip bite); tap down flush.",
           "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm (+0.39 in) above top surface; set rough initial G54 XYZ.",
-          "Press Cycle Start: OTS sets length (H) & rotating diameter (D) for cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting.",
+          "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
       },
     ];
@@ -3025,6 +3351,7 @@
       probing_enabled: true,
       probe_after_flip: hasOp2,
       ots_enabled: true,
+      probe_tools_in_program: false,
       probe_package: {
         profile_id: "haas_wips_r",
         package_label: "Haas WIPS-R (Renishaw OMP40-2 Spindle Probe + OTS Tool Setter)",
@@ -3302,6 +3629,18 @@
         vise2Pos: gl.createBuffer(),
         vise2Nrm: gl.createBuffer(),
         vise2Col: gl.createBuffer(),
+        ots1Pos: gl.createBuffer(),
+        ots1Nrm: gl.createBuffer(),
+        ots1Col: gl.createBuffer(),
+        ots2Pos: gl.createBuffer(),
+        ots2Nrm: gl.createBuffer(),
+        ots2Col: gl.createBuffer(),
+        probePts1Pos: gl.createBuffer(),
+        probePts1Nrm: gl.createBuffer(),
+        probePts1Col: gl.createBuffer(),
+        probePts2Pos: gl.createBuffer(),
+        probePts2Nrm: gl.createBuffer(),
+        probePts2Col: gl.createBuffer(),
       },
       toolMeshCache: new Map(),
       panes: [createPaneSlot(gl), createPaneSlot(gl), createPaneSlot(gl)],
@@ -3355,7 +3694,7 @@
     // Appearance & Thick Ribbon Colorization State
     stockMode: "live_alloy",
     stockPalette: "green",
-    stockAlpha: 1.0,
+    stockAlpha: 0.45,
     pathColorMode: "chipload",
     pathWidthMm: 0.28,
     tightRange: { min: 0.0, max: 1.0, span: 1.0, constant: false },
@@ -3364,6 +3703,10 @@
     toolCount: 0,
     vise1Count: 0,
     vise2Count: 0,
+    ots1Count: 0,
+    ots2Count: 0,
+    probePts1Count: 0,
+    probePts2Count: 0,
     workholding: null,
     guideGridCount: 0,
     guideBilletOffset: 0,
@@ -4335,10 +4678,17 @@
       lines.push("G00 G17 G21 G40 G49 G80 G90 G94");
     }
 
-    // Emit Haas WIPS-R / Renishaw OTS Automatic Tool Setting Preamble for cutting tools
-    const cuttingForOts = otsToolSpecs.filter(
-      (item) => String(item.tSpec.entity_type || "").toLowerCase() !== "probe" && item.tNum < 90
+    // Cutting tools are pre-measured ahead of time by default; only emit in-program OTS preamble if explicitly opted in
+    const hasExplicitOtsOps = segs.some((s) => String(s.op_kind || "") === "ots_tool_set");
+    const probeToolsInProgram = Boolean(
+      caseData && caseData.setup_sheet && caseData.setup_sheet.probe_tools_in_program
     );
+    const cuttingForOts =
+      !probeToolsInProgram || hasExplicitOtsOps
+        ? []
+        : otsToolSpecs.filter(
+            (item) => String(item.tSpec.entity_type || "").toLowerCase() !== "probe" && item.tNum < 90
+          );
     if (cuttingForOts.length > 0) {
       lines.push("(--- HAAS WIPS-R : RENISHAW OTS AUTO TOOL SETTING ---)");
       for (const item of cuttingForOts) {
@@ -4415,6 +4765,7 @@
     let curTool = -1;
     let curSetup = 1;
     let curWorkOffset = "";
+    let curOpKind = "";
     let lastModal = "";
     let lastFeedStr = "";
 
@@ -4423,6 +4774,7 @@
       const nextSetup = Number(s.setup_index || 1);
       const nextWcs = String(s.work_offset || (nextSetup === 2 ? "G55" : "G54"));
       const nextTool = Number(s.tool_number || 1);
+      const nextOpKind = String(s.op_kind || "");
 
       if (nextSetup !== curSetup && curTool > 0) {
         if (info.cancelSmooth) lines.push(info.cancelSmooth);
@@ -4433,11 +4785,15 @@
         lines.push("M00 (OP2 FLIP PART 180 DEG IN " + sanitizeGcodeComment(nextWcs) + " SOFT JAWS)");
         curSetup = nextSetup;
         curTool = -1; // Force tool offset re-activation on Op2
+        curOpKind = "";
       } else {
         curSetup = nextSetup;
       }
 
-      if (nextTool !== curTool || nextWcs !== curWorkOffset) {
+      const otsTransitionToCut = curOpKind === "ots_tool_set" && nextOpKind !== "ots_tool_set" && nextTool === curTool;
+      const enterOts = nextOpKind === "ots_tool_set" && curOpKind !== "ots_tool_set";
+
+      if (nextTool !== curTool || nextWcs !== curWorkOffset || otsTransitionToCut || enterOts) {
         if (curTool > 0 && nextTool !== curTool) {
           if (info.cancelSmooth) lines.push(info.cancelSmooth);
           lines.push("M09");
@@ -4447,11 +4803,14 @@
         }
         const tSpec = resolveToolSpecForSegment(caseData, s);
         const isProbe = String(tSpec.entity_type || "").toLowerCase() === "probe" || nextTool >= 90;
+        const isOtsOp = nextOpKind === "ots_tool_set";
         if (nextTool !== curTool) {
           lines.push("(TOOL T" + nextTool + " - " + sanitizeGcodeComment(tSpec.nominal_label || tSpec.entity_type) + ")");
           lines.push("T" + nextTool + " M06");
         }
-        lines.push(nextWcs);
+        if (nextWcs !== curWorkOffset || nextTool !== curTool) {
+          lines.push(nextWcs);
+        }
         if (isProbe) {
           lines.push("G43 H" + nextTool + " Z25.000");
           if (dial === "haas_ngc") {
@@ -4459,6 +4818,31 @@
             lines.push("G65 P9995 W" + (nextSetup === 2 ? "55." : "54.") + " A20. (WIPS AUTO WCS PROBE)");
           } else {
             lines.push("(SPINDLE PROBE CALIBRATE " + nextWcs + ")");
+          }
+        } else if (isOtsOp) {
+          const dMm = Number(tSpec.diameter_mm || 5.0);
+          const stkMm = Number(tSpec.holder_bottom_mm || 28.0);
+          const otsMode = classifyOtsModeForTool(tSpec.entity_type, dMm, true);
+          const bArg = otsMode.mode === "ots_length_and_diameter" ? "B3." : "B1.";
+          lines.push("G43 H" + nextTool + " Z" + Number(s.start[2] || 18.0).toFixed(3));
+          if (dial === "haas_ngc") {
+            lines.push(
+              "G65 P9995 A0. " +
+                bArg +
+                " C2. T" +
+                nextTool +
+                ". E" +
+                stkMm.toFixed(2) +
+                " D" +
+                dMm.toFixed(3) +
+                " (OTS SET H" +
+                nextTool +
+                ")"
+            );
+          } else if (dial === "rs274") {
+            lines.push("G10 L1 P" + nextTool + " Z0.000 R" + (0.5 * dMm).toFixed(4) + " (OTS SET T" + nextTool + ")");
+          } else {
+            lines.push("G65 P9857 " + bArg + " T" + nextTool + ". D" + dMm.toFixed(3) + " (OTS SET H" + nextTool + ")");
           }
         } else {
           const rpm = Math.max(400, Math.round(Number(s.spindle_rpm || (state.baselinePhysics && state.baselinePhysics.spindle_rpm) || 8000)));
@@ -4469,8 +4853,11 @@
         }
         curTool = nextTool;
         curWorkOffset = nextWcs;
+        curOpKind = nextOpKind;
         lastModal = "";
         lastFeedStr = "";
+      } else {
+        curOpKind = nextOpKind;
       }
 
       if (String(s.class || "") === "tool_change") {
@@ -4685,7 +5072,13 @@
         badgeText = "DONE ✓";
         badgeCls = "state-badge state-done";
       } else if (slot.activeSeg) {
-        if (slot.activeSeg.kind === "rapid") {
+        if (slot.activeSeg.op_kind === "wips_probe" || String(slot.activeSeg.entity_type || "").toLowerCase() === "probe") {
+          badgeText = "PROBE " + slot.activeWorkOffset;
+          badgeCls = "state-badge state-probe";
+        } else if (slot.activeSeg.op_kind === "ots_tool_set") {
+          badgeText = "OTS SET";
+          badgeCls = "state-badge state-probe";
+        } else if (slot.activeSeg.kind === "rapid") {
           badgeText = "RAPID G0";
           badgeCls = "state-badge state-rapid";
         } else if (slot.activeSeg.engaged) {
@@ -4758,23 +5151,27 @@
     const eng = state.currentVariant.plan.engagement_summary || {};
     const ePct = Number(eng.engaged_pct || 0.0);
     const aPct = Number(eng.air_cut_pct || 0.0);
-    const rPct = Math.max(0.0, 100.0 - ePct - aPct);
+    const pTime = Number(eng.probing_time_s || 0.0);
+    const pPct = Number(eng.probing_pct || 0.0);
+    const rPct = Math.max(0.0, 100.0 - ePct - aPct - pPct);
 
     const wEng = Math.round(ePct * 10);
     const wAir = Math.round(aPct * 10);
-    const wRap = Math.max(0, 1000 - wEng - wAir);
+    const wPrb = Math.round(pPct * 10);
+    const wRap = Math.max(0, 1000 - wEng - wAir - wPrb);
     const playX = Math.max(0, Math.min(996, Math.round(playFrac * 1000) - 2));
 
     const svg = svgEl("svg", { viewBox: "0 0 1000 14", preserveAspectRatio: "none", class: "eng-bar-svg" }, [
       svgEl("rect", { x: "0", y: "0", width: String(wEng), height: "14", class: "svg-seg-engaged" }),
       svgEl("rect", { x: String(wEng), y: "0", width: String(wAir), height: "14", class: "svg-seg-air" }),
-      svgEl("rect", { x: String(wEng + wAir), y: "0", width: String(wRap), height: "14", class: "svg-seg-rapid" }),
+      svgEl("rect", { x: String(wEng + wAir), y: "0", width: String(wPrb), height: "14", class: "svg-seg-probe" }),
+      svgEl("rect", { x: String(wEng + wAir + wPrb), y: "0", width: String(wRap), height: "14", class: "svg-seg-rapid" }),
       svgEl("rect", { x: String(playX), y: "0", width: "4", height: "14", class: "svg-playhead" }),
     ]);
     mount.replaceChildren(svg);
 
     volEl.textContent = Number(eng.removed_volume_mm3 || 0).toFixed(1) + " mm³ total cut";
-    legendRow.replaceChildren(
+    const pills = [
       el("span", { className: "dot-pill" }, [
         el("span", { className: "dot dot-engaged" }),
         "Engaged: " + Number(eng.engaged_time_s || 0).toFixed(2) + "s (" + ePct.toFixed(1) + "%)",
@@ -4783,11 +5180,25 @@
         el("span", { className: "dot dot-air" }),
         "Air G1: " + Number(eng.air_cut_time_s || 0).toFixed(2) + "s (" + aPct.toFixed(1) + "%)",
       ]),
+    ];
+    if (pTime > 0.005) {
+      const hasOtsInProg = Boolean(
+        state.operations && state.operations.some((o) => String(o.kind || "") === "ots_tool_set")
+      );
+      pills.push(
+        el("span", { className: "dot-pill" }, [
+          el("span", { className: "dot dot-probe" }),
+          (hasOtsInProg ? "Probe/OTS: " : "Probe: ") + pTime.toFixed(2) + "s (" + pPct.toFixed(1) + "%)",
+        ])
+      );
+    }
+    pills.push(
       el("span", { className: "dot-pill" }, [
         el("span", { className: "dot dot-rapid" }),
         "Rapid G0: " + Number(eng.rapid_time_s || 0).toFixed(2) + "s (" + rPct.toFixed(1) + "%)",
       ])
     );
+    legendRow.replaceChildren(...pills);
   }
 
   // --- Update Timeline Scrubber, Step Active Pane(s), & Refresh DRO / G-Code Line ---
@@ -4845,6 +5256,15 @@
     } else if (slot.finished) {
       badge.textContent = "FINISHED ✓";
       badge.className = "state-badge state-done";
+    } else if (
+      activeSeg.op_kind === "wips_probe" ||
+      String(activeSeg.entity_type || "").toLowerCase() === "probe"
+    ) {
+      badge.textContent = "PROBING " + slot.activeWorkOffset;
+      badge.className = "state-badge state-probe";
+    } else if (activeSeg.op_kind === "ots_tool_set") {
+      badge.textContent = "OTS TOOL SET";
+      badge.className = "state-badge state-probe";
     } else if (activeSeg.kind === "rapid") {
       badge.textContent = "RAPID G0";
       badge.className = "state-badge state-rapid";
@@ -4951,6 +5371,46 @@
       uploadBuffer(gl, renderer.shared.vise2Nrm, viseMesh2.normals, false);
       uploadBuffer(gl, renderer.shared.vise2Col, viseMesh2.colors, false);
       state.vise2Count = viseMesh2.vertexCount;
+
+      const hasInProgramOts = Boolean(
+        (caseData.operations_table &&
+          caseData.operations_table.some((o) => String(o.op_kind || "") === "ots_tool_set")) ||
+          (caseData.variants &&
+            caseData.variants.some(
+              (v) =>
+                v.plan &&
+                Array.isArray(v.plan.segments) &&
+                v.plan.segments.some((s) => String(s.op_kind || "") === "ots_tool_set")
+            ))
+      );
+      if (hasInProgramOts) {
+        const otsMesh1 = buildRenishawOtsMesh(caseData, 1);
+        uploadBuffer(gl, renderer.shared.ots1Pos, otsMesh1.positions, false);
+        uploadBuffer(gl, renderer.shared.ots1Nrm, otsMesh1.normals, false);
+        uploadBuffer(gl, renderer.shared.ots1Col, otsMesh1.colors, false);
+        state.ots1Count = otsMesh1.vertexCount;
+
+        const otsMesh2 = buildRenishawOtsMesh(caseData, 2);
+        uploadBuffer(gl, renderer.shared.ots2Pos, otsMesh2.positions, false);
+        uploadBuffer(gl, renderer.shared.ots2Nrm, otsMesh2.normals, false);
+        uploadBuffer(gl, renderer.shared.ots2Col, otsMesh2.colors, false);
+        state.ots2Count = otsMesh2.vertexCount;
+      } else {
+        state.ots1Count = 0;
+        state.ots2Count = 0;
+      }
+
+      const probePts1 = buildProbeTouchMarkersMesh(caseData, 1);
+      uploadBuffer(gl, renderer.shared.probePts1Pos, probePts1.positions, false);
+      uploadBuffer(gl, renderer.shared.probePts1Nrm, probePts1.normals, false);
+      uploadBuffer(gl, renderer.shared.probePts1Col, probePts1.colors, false);
+      state.probePts1Count = probePts1.vertexCount;
+
+      const probePts2 = buildProbeTouchMarkersMesh(caseData, 2);
+      uploadBuffer(gl, renderer.shared.probePts2Pos, probePts2.positions, false);
+      uploadBuffer(gl, renderer.shared.probePts2Nrm, probePts2.normals, false);
+      uploadBuffer(gl, renderer.shared.probePts2Col, probePts2.colors, false);
+      state.probePts2Count = probePts2.vertexCount;
 
       const guides = buildSceneGuideLines(caseData.stock_min_mm, caseData.stock_max_mm, state.workholding);
       uploadBuffer(gl, renderer.shared.guidePos, guides.positions, false);
@@ -5062,11 +5522,20 @@
     const safetyOk = Boolean(m.posted_geometry_pass && m.posted_safety_pass);
     const band = eng.optimal_hex_band_mm || [0.02, 0.045];
 
+    const probeTimeKpi = Number(eng.probing_time_s || 0.0);
+    const hasOtsKpi = Boolean(
+      state.operations && state.operations.some((o) => String(o.kind || "") === "ots_tool_set")
+    );
+    const cycleSub =
+      probeTimeKpi > 0.01
+        ? gainSign + (hasOtsKpi ? " · Probe/OTS " : " · Probe ") + probeTimeKpi.toFixed(1) + "s"
+        : gainSign;
+
     const cards = [
       {
         label: "Cycle Time",
         value: m.cycle_time_s.toFixed(2) + " s",
-        sub: gainSign,
+        sub: cycleSub,
         cls: "kpi-cyan",
       },
       {
@@ -5670,7 +6139,7 @@
     // Panel Titles
     nodes.push(
       svgEl("text", { x: "14", y: "16", class: "setup-svg-heading" }, [
-        "TOP VIEW (XY) · " + wcs + (isOp2 ? " SOFT-JAW FLIP" : " HARD JAWS + OTS"),
+        "TOP VIEW (XY) · " + wcs + (isOp2 ? " SOFT-JAW FLIP" : " KURT DX6 HARD JAWS"),
       ])
     );
     nodes.push(
@@ -6135,7 +6604,12 @@
       container.appendChild(
         el("div", {
           className: "section-heading",
-          text: "Program Tool List & Renishaw OTS Offsets (" + toolsSched.length + " Tools)",
+          text:
+            (sheet.probe_tools_in_program
+              ? "Program Tool List & In-Program OTS Schedule ("
+              : "Program Tool List & Pre-Measured Tool Offsets (") +
+            toolsSched.length +
+            " Tools)",
         })
       );
       const toolRows = toolsSched.map((t) => {
@@ -6565,8 +7039,7 @@
         ? mat4FlipX180(getCaseZFlipSum(state.currentCase))
         : ident;
 
-    const effectiveStockAlpha =
-      state.stockMode === "live_glass" ? Math.min(state.stockAlpha, 0.52) : state.stockAlpha;
+    const effectiveStockAlpha = state.stockAlpha;
     const stockOpaque = effectiveStockAlpha >= 0.995;
     const useStaticStl = state.stockMode === "static_stl";
     const sPos = useStaticStl ? slot.staticStockPos : slot.liveStockPos;
@@ -6577,7 +7050,7 @@
     gl.disable(gl.BLEND);
     gl.depthMask(true);
 
-    // 0. Stationary TAMP-Selected Kurt DX6 CrossOver 6" Machine Vise (G54 Hard Jaws + Parallels vs G55 Soft Jaws)
+    // 0. Stationary TAMP-Selected Kurt DX6 CrossOver 6" Machine Vise + Table-Mounted Renishaw OTS Tool Setter
     if (flags.showVise) {
       const useSetup2Vise = slot.activeSetupIndex >= 2 && state.vise2Count > 0;
       const vPos = useSetup2Vise ? renderer.shared.vise2Pos : renderer.shared.vise1Pos;
@@ -6587,10 +7060,18 @@
       if (vCnt > 0) {
         drawMeshBuffer(vPos, vNrm, vCol, vCnt, vp, ident, eye, [0.12, 0.36, 0.66], true, 1.0, 0.0);
       }
+      const useSetup2Ots = slot.activeSetupIndex >= 2 && state.ots2Count > 0;
+      const oPos = useSetup2Ots ? renderer.shared.ots2Pos : renderer.shared.ots1Pos;
+      const oNrm = useSetup2Ots ? renderer.shared.ots2Nrm : renderer.shared.ots1Nrm;
+      const oCol = useSetup2Ots ? renderer.shared.ots2Col : renderer.shared.ots1Col;
+      const oCnt = useSetup2Ots ? state.ots2Count : state.ots1Count;
+      if (oCnt > 0) {
+        drawMeshBuffer(oPos, oNrm, oCol, oCnt, vp, ident, eye, [0.80, 0.85, 0.92], true, 1.0, 0.16);
+      }
     }
 
-    // 1. Solid Target CAD underneath in Glass mode
-    if (state.stockMode === "live_glass" && state.targetCount > 0) {
+    // 1. Opaque Target CAD (drawn solid so the translucent stock reads as a shell around it)
+    if (flags.showTarget && state.targetCount > 0) {
       drawMeshBuffer(
         renderer.shared.targetPos,
         renderer.shared.targetNrm,
@@ -6664,6 +7145,25 @@
         0.92
       );
     }
+    // 3b. Renishaw OMP40-2 5-Point Ruby WCS Touch Beacons (G54 raw billet & G55 post-flip datum touches)
+    if (flags.showCuts) {
+      const isSetup2Probe = slot.activeSetupIndex >= 2;
+      const probeVisible =
+        state.opFilterMode === "all" ||
+        state.operations.some(
+          (op) =>
+            Number(op.setupIndex || 1) === (isSetup2Probe ? 2 : 1) &&
+            op.opKind === "wips_probe" &&
+            state.selectedOpKeys.has(op.key)
+        );
+      const pPos = isSetup2Probe ? renderer.shared.probePts2Pos : renderer.shared.probePts1Pos;
+      const pNrm = isSetup2Probe ? renderer.shared.probePts2Nrm : renderer.shared.probePts1Nrm;
+      const pCol = isSetup2Probe ? renderer.shared.probePts2Col : renderer.shared.probePts1Col;
+      const pCnt = isSetup2Probe ? state.probePts2Count : state.probePts1Count;
+      if (probeVisible && pCnt > 0) {
+        drawMeshBuffer(pPos, pNrm, pCol, pCnt, vp, ident, eye, [1.0, 0.22, 0.48], true, 1.0, 0.68);
+      }
+    }
 
     // 4. Dynamic Tool-Library-Linked 3D Cutter + Shank + Holder (Upright +Z Spindle)
     const tGpu = slot.activeToolGpu;
@@ -6704,9 +7204,13 @@
       );
     }
 
-    // 6. Translucent Stock / Target CAD Overlay
+    // 6. Translucent Stock Overlay (alpha from the stock-opacity slider)
     gl.depthMask(false);
     if (flags.showStock && !stockOpaque && sCnt > 0) {
+      // Pull the shell slightly toward the eye so faces coincident with the
+      // opaque target CAD (finished walls/floors) tint uniformly instead of z-fighting.
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(-1.0, -2.0);
       drawMeshBuffer(
         sPos,
         sNrm,
@@ -6720,21 +7224,7 @@
         effectiveStockAlpha,
         0.0
       );
-    }
-    if (flags.showTarget && state.stockMode !== "live_glass" && state.targetCount > 0) {
-      drawMeshBuffer(
-        renderer.shared.targetPos,
-        renderer.shared.targetNrm,
-        null,
-        state.targetCount,
-        vp,
-        workpieceModel,
-        eye,
-        [0.18, 0.85, 0.64],
-        false,
-        0.34,
-        0.0
-      );
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     }
     gl.depthMask(true);
   }
@@ -7338,14 +7828,6 @@
 
     document.getElementById("stock-mode-select").addEventListener("change", (e) => {
       state.stockMode = String(e.target.value || "live_alloy");
-      const alphaSlider = document.getElementById("stock-opacity");
-      if (state.stockMode === "live_glass" && state.stockAlpha > 0.85) {
-        state.stockAlpha = 0.48;
-        alphaSlider.value = "50";
-      } else if (state.stockMode !== "live_glass" && state.stockAlpha < 0.85) {
-        state.stockAlpha = 1.0;
-        alphaSlider.value = "100";
-      }
       for (const slot of renderer.panes) {
         if (slot.dexelSim) slot.dexelSim.lastCarveKey = "";
       }
@@ -7671,11 +8153,17 @@
       radialChipThinningMultiplier,
       axialChipThinningMultiplier,
       blendedSegmentDurations,
+      isMetrologySegment,
+      evaluateVariantUnderPolicy,
       computeTightColorRange,
       buildThickPathTubeGeometry,
       buildToolAssemblyMesh,
       resolveCaseWorkholding,
       resolveCaseSetupSheet,
+      computeSafeSideTouchZMm,
+      computeOtsTablePositionMm,
+      buildRenishawOtsMesh,
+      buildProbeTouchMarkersMesh,
       formatSetupSheetMarkdown,
       buildKurtDx6ViseMesh,
       deriveCaseOperations,

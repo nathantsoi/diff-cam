@@ -125,7 +125,18 @@ def reconstruct_motion_plan(
     theta_arr = np.asarray(best_theta, dtype=np.float64).reshape(-1)
     if method_name in ("DiffCAM-Chipload", "Chipload-STE", "SHAC-Chipload", "PPO-Chipload"):
         slug = method_name.lower().replace("-", "_")
-        raw_plan = SubsegmentedCWEModel(bundle).to_motion_plan(
+        mdl = SubsegmentedCWEModel(bundle)
+        expected_cwe = int(mdl.num_xy_params + mdl.u_f0.size)
+        if theta_arr.size != expected_cwe:
+            if theta_arr.size > 1:
+                theta_arr = np.interp(
+                    np.linspace(0.0, 1.0, expected_cwe),
+                    np.linspace(0.0, 1.0, theta_arr.size),
+                    theta_arr,
+                )
+            else:
+                theta_arr = np.zeros(expected_cwe, dtype=np.float64)
+        raw_plan = mdl.to_motion_plan(
             theta_arr, provenance=f"diffcam:{slug}"
         )
         if shortcut_mode and shortcut_mode != "none":
@@ -138,6 +149,18 @@ def reconstruct_motion_plan(
         param_map: Any = DirectSegmentActionMap(task, nom)
     else:
         param_map = make_joint_parameterization(task, nom)
+
+    if theta_arr.size != param_map.num_params:
+        if theta_arr.size > 1:
+            theta_arr = np.interp(
+                np.linspace(0.0, 1.0, param_map.num_params),
+                np.linspace(0.0, 1.0, theta_arr.size),
+                theta_arr,
+            )
+        else:
+            theta_arr = np.zeros(param_map.num_params, dtype=np.float64)
+        if hasattr(param_map, "clip"):
+            theta_arr = param_map.clip(theta_arr)
 
     positions = param_map.positions(theta_arr)
     feed_mult = param_map.forward_feed_multipliers(theta_arr)

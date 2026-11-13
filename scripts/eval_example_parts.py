@@ -107,7 +107,7 @@ def main() -> int:
             controller_dialect="haas_ngc",
             opt_iters_per_op=28,
             filename_hint=spec["filename"],
-            enable_probing=False,
+            enable_probing=True,
             enable_chamfer=True,
             enable_threading=True,
         )

@@ -468,6 +468,12 @@ body {
   border-color: rgba(57, 197, 207, 0.6);
 }
 
+.state-probe {
+  background: rgba(168, 85, 247, 0.24);
+  color: #e9d5ff;
+  border-color: rgba(192, 132, 252, 0.65);
+}
+
 .dro-grid {
   display: grid;
   grid-template-columns: 18px 1fr;
@@ -676,6 +682,7 @@ body {
 
 .svg-seg-engaged { fill: #2fb344; }
 .svg-seg-air { fill: #f06595; }
+.svg-seg-probe { fill: #a855f7; }
 .svg-seg-rapid { fill: #f59f00; }
 .svg-playhead { fill: #ffffff; }
 
@@ -704,6 +711,7 @@ body {
 
 .dot-engaged { background: #2fb344; }
 .dot-air { background: #f06595; }
+.dot-probe { background: #a855f7; }
 .dot-rapid { background: #f59f00; }
 
 .tab-nav {

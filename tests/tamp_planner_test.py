@@ -139,6 +139,10 @@ def test_end_to_end_tamp_multitool_pipeline_and_haas_gcode() -> None:
     assert res.safety_pass is True
     assert res.gouge_volume_mm3 <= 0.5
     assert res.vise_collision is False
+    assert res.min_vise_clearance_mm >= 1.27  # >= 0.050 in minimum clearance to Kurt DX6 jaws + parallels
+    assert any(op.op_kind == "wips_probe" for op in res.operations)
+    assert not any(op.op_kind == "ots_tool_set" for op in res.operations)
+    assert res.viewer_variants["chipload_ste"]["engagement"]["probing_time_s"] > 2.5
     assert res.holder_collision is False
     assert res.rapid_collision is False
     assert res.same_speed_total_time_s <= res.naive_total_time_s + 0.05

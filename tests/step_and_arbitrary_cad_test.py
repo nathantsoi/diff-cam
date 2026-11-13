@@ -145,8 +145,11 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     )
     assert res_op2.safety_pass is True
     assert res_op2.vise_collision is False
-    # Step 1 is OMP40-2 probing on G54
+    assert res_op2.min_vise_clearance_mm >= 1.27  # >= 0.050 in clearance across G54 & G55!
+    # Step 1 is OMP40-2 workpiece probing on G54; cutting tools are pre-measured ahead of time (no per-tool probing ops)
     assert res_op2.operations[0].op_kind == "wips_probe"
+    assert not any(op.op_kind == "ots_tool_set" for op in res_op2.operations)
+    assert res_op2.viewer_variants["chipload_ste"]["engagement"]["probing_time_s"] > 5.0
     assert res_op2.operations[0].setup_index == 1
     assert res_op2.operations[0].work_offset == "G54"
     assert res_op2.operations[0].tool_number == 99
@@ -160,18 +163,21 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     assert res_op2.tools_table["99"]["entity_type"] == "probe"
     assert "omp40_2" in res_op2.tools_table["99"]["tool_id"]
 
-    # Verify Setup Sheet metadata for webapp (both G54 initial & G55 post-flip + per-tool OTS schedule)
+    # Verify Setup Sheet metadata for webapp (both G54 initial & G55 post-flip + pre-measured OTS tool schedule)
     sheet = res_op2.setup_sheet
     assert sheet["schema"] == "diffcam-setup-sheet/1"
     assert sheet["probing_enabled"] is True
     assert sheet["probe_after_flip"] is True
     assert sheet["ots_enabled"] is True
+    assert sheet["probe_tools_in_program"] is False
     assert sheet["probe_package"]["profile_id"] == "haas_wips_r"
     assert len(sheet["setups"]) == 2
     assert sheet["setups"][0]["work_offset"] == "G54"
     assert sheet["setups"][1]["work_offset"] == "G55"
-    assert sheet["setups"][0]["side_touch_z_mm"] > sheet["setups"][0]["jaw_top_z_mm"]
-    assert sheet["setups"][1]["side_touch_z_mm"] > sheet["setups"][1]["jaw_top_z_mm"]
+    assert sheet["setups"][0]["side_touch_z_mm"] - sheet["setups"][0]["jaw_top_z_mm"] >= 1.27
+    assert sheet["setups"][1]["side_touch_z_mm"] - sheet["setups"][1]["jaw_top_z_mm"] >= 1.27
+    assert "ots_position" in sheet
+    assert sheet["ots_position"]["clearance_from_vise_x_mm"] >= 50.0
     assert sheet["tools_schedule"][0]["tool_number"] == 99
     assert any(t["ots_mode"] == "ots_length_and_diameter" for t in sheet["tools_schedule"])
 
@@ -188,14 +194,15 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
         assert len(seg_map) == len(opt_segs)
         assert all(1 <= ln <= line_count for ln in seg_map)
 
-    # Haas WIPS-R emits Renishaw OTS tool setting (P9995 A0. B3./B1. C2.) + OMP40-2 WCS probing (G54 & G55)
+    # Haas WIPS-R probes ONLY the workpiece (G54 & G55 OMP40-2); pre-measured tools are NOT probed in-program
     haas_txt = res_op2.gcode_by_dialect["haas_ngc"]["text"]
-    assert "G65 P9995 A0. B3. C2." in haas_txt
+    assert "G65 P9995 A0." not in haas_txt
     assert haas_txt.count("G65 P9832") == 2  # once for G54 Step 1, once for G55 post-flip!
     assert "G65 P9995 W54. A20." in haas_txt
     assert "G65 P9995 W55. A20." in haas_txt
-    # RS274 uses G38.2 touch probe + G10 L1/L20
+    # RS274 uses G38.2 touch probe + G10 L20 on workpiece (no G10 L1 per-tool probing)
     assert "G38.2" in res_op2.gcode_by_dialect["rs274"]["text"]
+    assert "G10 L1" not in res_op2.gcode_by_dialect["rs274"]["text"]
 
     # 3D sculptured B-spline ball-endmill scallop surfacing on Titan-M9
     res_3d = execute_tamp_pipeline(
@@ -206,9 +213,31 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
         opt_iters_per_op=8,
     )
     assert res_3d.safety_pass is True
+    assert res_3d.min_vise_clearance_mm >= 1.27
     assert res_3d.operations[0].op_kind == "wips_probe"
+    assert not any(op.op_kind == "ots_tool_set" for op in res_3d.operations)
     assert any(op.op_kind == "3d_ball_scallop" for op in res_3d.operations)
     assert any(t["entity_type"] == "ball end mill" for t in res_3d.tools_table.values())
+
+    # Verify workpiece probing + T99 ATC swap are strictly accounted for in total cycle time
+    res_no_probe = execute_tamp_pipeline(
+        EXAMPLE_PARTS_DIR / "Titan-M1.step",
+        part_id="test-m1-no-probe",
+        title="TITAN-1M No Probe",
+        enable_probing=False,
+        opt_iters_per_op=0,
+    )
+    res_with_probe = execute_tamp_pipeline(
+        EXAMPLE_PARTS_DIR / "Titan-M1.step",
+        part_id="test-m1-with-probe",
+        title="TITAN-1M With Probe",
+        enable_probing=True,
+        opt_iters_per_op=0,
+    )
+    assert res_with_probe.min_vise_clearance_mm >= 1.27
+    probe_dur = res_with_probe.viewer_variants["chipload_ste"]["engagement"]["probing_time_s"]
+    assert probe_dur > 2.5
+    assert res_with_probe.opt_chipload_total_time_s >= res_no_probe.opt_chipload_total_time_s + probe_dur - 0.1
 
 
 def test_flexible_custom_probing_driver_registration() -> None:

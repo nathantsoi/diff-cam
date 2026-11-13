@@ -285,9 +285,11 @@ const dualCase = {
   pocket_max_mm: [48.0, 23.0, -1.5],
   cad_metadata: { has_op2_flip: true, part_dims_mm: [99.0, 49.0, 19.0] },
   operations_table: [
-    { op_index: 1, op_id: "s1_op1_face", op_kind: "facing", setup_index: 1, work_offset: "G54", tool_number: 1, tool_label: "Face Mill" },
-    { op_index: 2, op_id: "s1_op2_rough", op_kind: "pocket_adaptive", setup_index: 1, work_offset: "G54", tool_number: 2, tool_label: "Rough Endmill" },
-    { op_index: 3, op_id: "s2_op3_hat", op_kind: "op2_hat_facing", setup_index: 2, work_offset: "G55", tool_number: 1, tool_label: "Face Mill" },
+    { op_index: 1, op_id: "s1_op1_probe_g54", op_kind: "wips_probe", setup_index: 1, work_offset: "G54", tool_number: 99, tool_label: "OMP40-2 Spindle Probe" },
+    { op_index: 2, op_id: "s1_op2_face", op_kind: "facing", setup_index: 1, work_offset: "G54", tool_number: 1, tool_label: "Face Mill" },
+    { op_index: 3, op_id: "s1_op3_rough", op_kind: "pocket_adaptive", setup_index: 1, work_offset: "G54", tool_number: 2, tool_label: "Rough Endmill" },
+    { op_index: 4, op_id: "s2_op4_probe_g55", op_kind: "wips_probe", setup_index: 2, work_offset: "G55", tool_number: 99, tool_label: "OMP40-2 Spindle Probe" },
+    { op_index: 5, op_id: "s2_op5_hat", op_kind: "op2_hat_facing", setup_index: 2, work_offset: "G55", tool_number: 1, tool_label: "Face Mill" },
   ],
 };
 
@@ -296,6 +298,7 @@ const wh = app.resolveCaseWorkholding(dualCase);
 assert.strictEqual(wh.vise_model, "kurt_dx6_6in");
 assert.strictEqual(wh.jaw_width_mm, 152.4);
 assert.strictEqual(wh.clamping_axis, "Y");
+assert(dualCase.pocket_min_mm[2] - wh.setups["1"].jaw_top_z_mm >= 1.27, "G54 jaw must clear lowest cut by >= 0.050 in");
 
 const mesh1 = app.buildKurtDx6ViseMesh(dualCase, 1);
 const mesh2 = app.buildKurtDx6ViseMesh(dualCase, 2);
@@ -312,31 +315,52 @@ for (let i = 0; i < mesh2.positions.length; i++) {
   assert(Number.isFinite(mesh2.positions[i]), "non-finite position in mesh2");
 }
 
-// 2. Multi-operation extraction & selective multi-op ribbon filtering
+// 1b. Table-mounted Renishaw OTS 3D mesh + 5-point OMP40-2 ruby touch beacons (Setup 1 & Setup 2)
+const otsPos1 = app.computeOtsTablePositionMm(dualCase, wh, 1);
+assert(otsPos1.clearance_from_vise_x_mm >= 50.0, "OTS must sit safely clear on +X table");
+const otsMesh1 = app.buildRenishawOtsMesh(dualCase, 1);
+const otsMesh2 = app.buildRenishawOtsMesh(dualCase, 2);
+assert(otsMesh1.vertexCount >= 200 && otsMesh2.vertexCount >= 200, "3D OTS mesh must render body + carbide disc");
+for (let i = 0; i < otsMesh1.positions.length; i++) {
+  assert(Number.isFinite(otsMesh1.positions[i]), "non-finite position in OTS mesh");
+}
+const probePts1 = app.buildProbeTouchMarkersMesh(dualCase, 1);
+const probePts2 = app.buildProbeTouchMarkersMesh(dualCase, 2);
+assert.strictEqual(probePts1.touchPoints.length, 5, "G54 must build 5 ruby touch beacons");
+assert.strictEqual(probePts2.touchPoints.length, 5, "G55 post-flip must build 5 ruby touch beacons");
+assert(probePts1.vertexCount >= 300 && probePts2.vertexCount >= 300);
+
+// 2. Multi-operation extraction & selective multi-op ribbon filtering (workpiece probing only, tools pre-measured)
 const variant = {
+  id: "chipload_ste",
+  metrics: { cycle_time_s: 0, peak_mrr_mm3_s: 0 },
   plan: {
+    mean_cut_feed_mm_s: 15.0,
     segments: [
-      { id: 0, kind: "cut", start: [-45, -20, -1.5], end: [45, -20, -1.5], t0_s: 0.0, t1_s: 2.0, setup_index: 1, work_offset: "G54", tool_number: 1, op_id: "s1_op1_face", engaged: true },
-      { id: 1, kind: "rapid", start: [45, -20, 5.0], end: [-30, 0, 5.0], t0_s: 2.0, t1_s: 2.5, setup_index: 1, work_offset: "G54", tool_number: 2, op_id: "s1_op2_rough", engaged: false },
-      { id: 2, kind: "cut", start: [-30, 0, -8.0], end: [30, 0, -8.0], t0_s: 2.5, t1_s: 6.0, setup_index: 1, work_offset: "G54", tool_number: 2, op_id: "s1_op2_rough", engaged: true },
-      { id: 3, kind: "cut", start: [-45, 0, -2.0], end: [45, 0, -2.0], t0_s: 6.0, t1_s: 9.0, setup_index: 2, work_offset: "G55", tool_number: 1, op_id: "s2_op3_hat", engaged: true },
+      { id: 0, kind: "feed", start: [0, 0, 4.0], end: [0, 0, 0.02], length_mm: 3.98, feed_mm_s: 15.0, duration_s: 0.30, t0_s: 0.0, t1_s: 0.30, setup_index: 1, work_offset: "G54", tool_number: 99, entity_type: "probe", op_id: "s1_op1_probe_g54", op_kind: "wips_probe", engaged: false },
+      { id: 1, kind: "cut", start: [-45, -20, -1.5], end: [45, -20, -1.5], length_mm: 90.0, feed_mm_s: 20.0, duration_s: 4.5, t0_s: 0.30, t1_s: 4.80, setup_index: 1, work_offset: "G54", tool_number: 1, op_id: "s1_op2_face", op_kind: "facing", engaged: true, engaged_fraction: 1.0, removed_mm3: 270.0, ap_mm: 1.5, ae_mm: 2.0 },
+      { id: 2, kind: "rapid", start: [45, -20, 5.0], end: [-30, 0, 5.0], length_mm: 77.6, feed_mm_s: 100.0, duration_s: 0.80, t0_s: 4.80, t1_s: 5.60, setup_index: 1, work_offset: "G54", tool_number: 2, op_id: "s1_op3_rough", op_kind: "pocket_adaptive", engaged: false },
+      { id: 3, kind: "cut", start: [-30, 0, -8.0], end: [30, 0, -8.0], length_mm: 60.0, feed_mm_s: 18.0, duration_s: 3.33, t0_s: 5.60, t1_s: 8.93, setup_index: 1, work_offset: "G54", tool_number: 2, op_id: "s1_op3_rough", op_kind: "pocket_adaptive", engaged: true, engaged_fraction: 1.0, removed_mm3: 360.0, ap_mm: 3.0, ae_mm: 2.0 },
+      { id: 4, kind: "feed", start: [0, 0, 4.0], end: [0, 0, 0.02], length_mm: 3.98, feed_mm_s: 15.0, duration_s: 0.30, t0_s: 8.93, t1_s: 9.23, setup_index: 2, work_offset: "G55", tool_number: 99, entity_type: "probe", op_id: "s2_op4_probe_g55", op_kind: "wips_probe", engaged: false },
+      { id: 5, kind: "cut", start: [-45, 0, -2.0], end: [45, 0, -2.0], length_mm: 90.0, feed_mm_s: 20.0, duration_s: 4.5, t0_s: 9.23, t1_s: 13.73, setup_index: 2, work_offset: "G55", tool_number: 1, op_id: "s2_op5_hat", op_kind: "op2_hat_facing", engaged: true, engaged_fraction: 1.0, removed_mm3: 360.0, ap_mm: 2.0, ae_mm: 2.0 },
     ],
   },
 };
 const ops = app.deriveCaseOperations(dualCase, variant);
-assert.strictEqual(ops.length, 3);
-assert.strictEqual(ops[0].opId, "s1_op1_face");
-assert.strictEqual(ops[2].setupIndex, 2);
-assert.strictEqual(ops[2].workOffset, "G55");
+assert.strictEqual(ops.length, 5);
+assert.strictEqual(ops[0].opId, "s1_op1_probe_g54");
+assert.strictEqual(ops[3].setupIndex, 2);
+assert.strictEqual(ops[3].workOffset, "G55");
+assert(!ops.some((o) => o.kind === "ots_tool_set"), "Pre-measured tools must not emit per-tool probing ops");
 
-// Op1 and Op3 share T1, but color-by-operation assigns distinct RGB colors!
+// Op2 and Op5 share T1, but color-by-operation assigns distinct RGB colors!
 const opColorMap = new Map(ops.map((o) => [o.key, o.colorIdx]));
-const cOp1 = app.cutSegmentColorRgb(variant.plan.segments[0], "operation", null, opColorMap);
-const cOp3 = app.cutSegmentColorRgb(variant.plan.segments[3], "operation", null, opColorMap);
-assert.notDeepStrictEqual(cOp1, cOp3);
+const cOp2 = app.cutSegmentColorRgb(variant.plan.segments[1], "operation", null, opColorMap);
+const cOp5 = app.cutSegmentColorRgb(variant.plan.segments[5], "operation", null, opColorMap);
+assert.notDeepStrictEqual(cOp2, cOp5);
 
-// Multi-select filter: select Op 1 + Op 3 simultaneously (skipping Op 2)
-const selected = new Set(["s1_op1_face", "s2_op3_hat"]);
+// Multi-select filter: select s1_op2_face + s2_op5_hat simultaneously
+const selected = new Set(["s1_op2_face", "s2_op5_hat"]);
 const allCuts = app.buildThickPathTubeGeometry(variant.plan.segments, false, 0.28, () => [1, 1, 1], -23.0);
 const filteredCuts = app.buildThickPathTubeGeometry(
   variant.plan.segments,
@@ -346,18 +370,63 @@ const filteredCuts = app.buildThickPathTubeGeometry(
   -23.0,
   (s) => selected.has(s.op_id)
 );
-assert.deepStrictEqual(allCuts.segIndices, [0, 2, 3]);
-assert.deepStrictEqual(filteredCuts.segIndices, [0, 3]);
+assert.deepStrictEqual(allCuts.segIndices, [0, 1, 3, 4, 5]);
+assert.deepStrictEqual(filteredCuts.segIndices, [1, 5]);
 
-// 3. Haas WIPS-R (OMP40-2 + OTS) Setup Sheet & Combined Per-Tool Schedule synthesis
+// 2b. Verify workpiece probing is included in cycle time and keeps fixed metrology feedrates across aggressiveness
+const baseFs = app.computeFeedsAndSpeeds(
+  {
+    stock_material_id: "al_6061_t6",
+    tool_material_id: "carbide_coated",
+    cutter: { diameter_mm: 6.0, flutes: 3, flute_length_mm: 18.0, stickout_mm: 24.0, entity_type: "flat end mill" },
+    doc_mm: 2.0,
+    woc_mm: 2.0,
+    aggressiveness: 1.0,
+  },
+  app.DEFAULT_FS_CATALOG
+);
+app.evaluateVariantUnderPolicy(
+  variant,
+  dualCase,
+  { stockMaterialId: "al_6061_t6", toolMaterialId: "carbide_coated", aggressiveness: 0.7, speedPolicy: "optimal_chipload" },
+  baseFs,
+  app.DEFAULT_FS_CATALOG
+);
+const probeTLow = variant.plan.engagement_summary.probing_time_s;
+const cycLow = variant.metrics.cycle_time_s;
+assert(probeTLow > 0.4, "Workpiece probing time must be tracked positively");
+assert.strictEqual(variant.plan.engagement_summary.air_cut_time_s, 0.0, "Workpiece probe moves must not pollute air-cut time");
+assert(
+  Math.abs(
+    variant.plan.engagement_summary.engaged_pct +
+      variant.plan.engagement_summary.air_cut_pct +
+      variant.plan.engagement_summary.rapid_pct +
+      variant.plan.engagement_summary.probing_pct -
+      100.0
+  ) <= 0.15
+);
+app.evaluateVariantUnderPolicy(
+  variant,
+  dualCase,
+  { stockMaterialId: "al_6061_t6", toolMaterialId: "carbide_coated", aggressiveness: 1.5, speedPolicy: "optimal_chipload" },
+  baseFs,
+  app.DEFAULT_FS_CATALOG
+);
+assert.strictEqual(variant.plan.segments[0].feed_mm_s, 15.0, "G54 OMP40-2 touch feed must stay invariant under aggressiveness");
+assert.strictEqual(variant.plan.segments[4].feed_mm_s, 15.0, "G55 OMP40-2 touch feed must stay invariant under aggressiveness");
+assert(Math.abs(variant.plan.engagement_summary.probing_time_s - probeTLow) < 0.01, "Probing duration stays constant within corner blend");
+assert(variant.metrics.cycle_time_s < cycLow, "Higher aggressiveness shortens cutting time while retaining full probing time");
+
+// 3. Haas WIPS-R Setup Sheet (pre-measured tools + workpiece-only probing) & >= 0.050 in (1.27 mm) Vise Clearance
 const sheet = app.resolveCaseSetupSheet(dualCase, variant);
 assert.strictEqual(sheet.schema, "diffcam-setup-sheet/1");
+assert.strictEqual(sheet.probe_tools_in_program, false);
 assert.strictEqual(sheet.probe_package.profile_id, "haas_wips_r");
 assert.strictEqual(sheet.setups.length, 2, "Dual-op case must generate G54 and G55 setup sheets");
 assert.strictEqual(sheet.setups[0].work_offset, "G54");
 assert.strictEqual(sheet.setups[1].work_offset, "G55");
-assert(sheet.setups[0].side_touch_z_mm > sheet.setups[0].jaw_top_z_mm);
-assert(sheet.setups[1].side_touch_z_mm > sheet.setups[1].jaw_top_z_mm);
+assert(sheet.setups[0].side_touch_z_mm - sheet.setups[0].jaw_top_z_mm >= 1.27);
+assert(sheet.setups[1].side_touch_z_mm - sheet.setups[1].jaw_top_z_mm >= 1.27);
 assert.strictEqual(sheet.tools_schedule[0].tool_number, 99);
 const md = app.formatSetupSheetMarkdown(sheet);
 assert(md.includes("OMP40-2") && md.includes("G54") && md.includes("G55") && md.includes("OTS"));

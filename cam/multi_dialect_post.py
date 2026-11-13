@@ -409,8 +409,15 @@ def format_multitool_program(
     lines.append(cfg.units_code)
     lines.extend(_home_z_retract_blocks(dialect_id))
 
-    # Automatic OTS Tool-Setter Calibration Preamble (measures length H & rotating diameter D prior to cutting)
-    if eff_probing.enabled and eff_probing.enable_tool_setter and tool_setting_inputs:
+    # Automatic OTS Tool-Setter Calibration Preamble (only when explicitly enabled in-program and not modeled as ops)
+    has_explicit_ots_ops = any(op.op_kind == "ots_tool_set" for op in ops)
+    if (
+        eff_probing.enabled
+        and eff_probing.enable_tool_setter
+        and eff_probing.probe_tools_in_program
+        and tool_setting_inputs
+        and not has_explicit_ots_ops
+    ):
         lines.extend(
             probe_driver.emit_tool_setting_preamble(
                 tool_setting_inputs,
@@ -550,6 +557,8 @@ def format_multitool_program(
         z_init_str = fmt_real(float(init_out[2]), xyz_p, force_decimal=True)
 
         is_probe_op = op.op_kind == "wips_probe" or t_num == prb_tnum
+        is_ots_op = op.op_kind == "ots_tool_set"
+        is_metrology_op = is_probe_op or is_ots_op
         atc_action_line = op_header_line
         if current_tool != t_num or current_wcs != wcs:
             if current_tool is not None or spindle_active or coolant_active or smoothing_active:
@@ -570,6 +579,10 @@ def format_multitool_program(
                         setup_index=int(op.setup_index),
                     )
                 )
+            elif is_ots_op:
+                lines.append(
+                    f"({sanitize_comment(f'{eff_probing.tool_setter.vendor_package.upper()} OTS CALIBRATE T{t_num}')})"
+                )
             else:
                 lines.append("M8")
                 coolant_active = True
@@ -577,13 +590,16 @@ def format_multitool_program(
                 smoothing_active = True
             current_tool = t_num
             current_wcs = wcs
-            current_rpm_int = rpm_int
+            current_rpm_int = rpm_int if (rpm_int > 0 and not is_probe_op) else None
         else:
             if rpm_int > 0 and rpm_int != current_rpm_int and not is_probe_op:
                 lines.append(f"S{fmt_int(rpm_int, name='S')} M3")
                 spindle_active = True
                 current_rpm_int = rpm_int
-            if not smoothing_active and not is_probe_op:
+            if not coolant_active and not is_metrology_op:
+                lines.append("M8")
+                coolant_active = True
+            if not smoothing_active and not is_metrology_op:
                 lines.append(smooth_on)
                 smoothing_active = True
 
@@ -673,7 +689,7 @@ def format_multitool_program(
                 if is_home:
                     lines.append(f"G53 G1 {coords}{f_suffix}")
                     last_linear_kind = None
-                elif is_probe_op:
+                elif is_metrology_op:
                     lines.append(
                         probe_driver.format_probe_Protected_move(
                             coords,
@@ -710,6 +726,23 @@ def format_multitool_program(
                     setup_index=int(op.setup_index),
                     stock_dims_mm=stock_dims_mm,
                     side_touch_z_mm=op_side_z,
+                    machine_cfg=cfg,
+                    xyz_p=xyz_p,
+                )
+            )
+        elif is_ots_op:
+            ts_single = ToolSettingInput(
+                tool_number=t_num,
+                tool_label=op.tool_label,
+                entity_type=op.entity_type or "flat end mill",
+                diameter_mm=float(op.diameter_mm),
+                stickout_mm=float(op.stickout_mm),
+            )
+            lines.extend(
+                probe_driver.emit_single_tool_ots_cycle_lines(
+                    ts_single,
+                    config=eff_probing,
+                    dialect_id=dialect_id,
                     machine_cfg=cfg,
                     xyz_p=xyz_p,
                 )

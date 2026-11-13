@@ -33,6 +33,9 @@ from cam.dialects.base import (
 )
 
 INCH_MM: float = 25.4
+MIN_VISE_TOOL_CLEARANCE_IN: float = 0.050
+MIN_VISE_TOOL_CLEARANCE_MM: float = MIN_VISE_TOOL_CLEARANCE_IN * INCH_MM  # 1.27 mm
+PLAN_VISE_CLEARANCE_MM: float = 1.60  # >= 0.063 in target buffer (> 0.050 in minimum)
 
 ROTATING_MILL_ENTITY_TYPES: frozenset[str] = frozenset(
     {
@@ -97,6 +100,7 @@ class ProbingConfig:
     profile_id: str = "haas_wips_r"
     enable_spindle_wcs_probe: bool = True
     enable_tool_setter: bool = True
+    probe_tools_in_program: bool = False
     probe_after_flip: bool = True
     spindle_probe: SpindleProbeSpec = field(default_factory=SpindleProbeSpec)
     tool_setter: ToolSetterSpec = field(default_factory=ToolSetterSpec)
@@ -131,6 +135,7 @@ def classify_ots_tool_mode(
 
     ts = config.tool_setter
     d_mm = float(tool.diameter_mm)
+    prefix = "OTS Auto" if config.probe_tools_in_program else "Pre-Measured on OTS:"
     if (
         ts.measure_rotating_diameter
         and etype in ROTATING_MILL_ENTITY_TYPES
@@ -138,16 +143,16 @@ def classify_ots_tool_mode(
     ):
         return (
             "ots_length_and_diameter",
-            "OTS Auto Length (H) + Rotating Diameter (D)",
+            f"{prefix} Length (H) + Rotating Diameter (D)",
         )
     if d_mm > ts.stylus_disc_diameter_mm and etype in ROTATING_MILL_ENTITY_TYPES:
         return (
             "ots_rotating_length",
-            "OTS Off-Center Rotating Length (H)",
+            f"{prefix} Off-Center Rotating Length (H)",
         )
     return (
         "ots_centerline_length",
-        "OTS On-Center Tool Length (H)",
+        f"{prefix} On-Center Tool Length (H)",
     )
 
 
@@ -157,17 +162,162 @@ def compute_safe_side_touch_z_mm(
     jaw_top_z_mm: Optional[float] = None,
     stock_min_z_mm: Optional[float] = None,
 ) -> float:
-    """Compute a side-web touch Z coordinate that stays clear of vise hard/soft jaws."""
+    """Compute a side-web touch Z coordinate with >= 0.050 in (1.27 mm) vise jaw clearance."""
     desired = float(z_top_datum_mm) - abs(float(side_touch_depth_mm))
     floor_limits: List[float] = []
     if jaw_top_z_mm is not None and math.isfinite(jaw_top_z_mm):
-        floor_limits.append(float(jaw_top_z_mm) + 0.55)
+        floor_limits.append(float(jaw_top_z_mm) + PLAN_VISE_CLEARANCE_MM)
     if stock_min_z_mm is not None and math.isfinite(stock_min_z_mm):
-        floor_limits.append(float(stock_min_z_mm) + 0.50)
+        floor_limits.append(float(stock_min_z_mm) + PLAN_VISE_CLEARANCE_MM)
     if floor_limits:
         safe_floor = max(floor_limits)
         desired = max(desired, safe_floor)
+        top_cap = float(z_top_datum_mm) - 0.50
+        if top_cap >= safe_floor - 0.20:
+            desired = min(top_cap, desired)
+        if jaw_top_z_mm is not None and math.isfinite(jaw_top_z_mm):
+            desired = max(desired, float(jaw_top_z_mm) + MIN_VISE_TOOL_CLEARANCE_MM + 0.08)
+        return round(desired, 4)
     return round(min(float(z_top_datum_mm) - 0.60, desired), 4)
+
+
+def compute_ots_table_position_mm(
+    stock_min_mm: Tuple[float, float, float],
+    stock_max_mm: Tuple[float, float, float],
+    workholding: Optional[Dict[str, Any]] = None,
+    *,
+    setup_index: int = 1,
+    stylus_disc_diameter_mm: float = 12.7,
+) -> Dict[str, Any]:
+    """Compute deterministic 3D coordinates for the table-mounted Renishaw OTS tool setter.
+
+    Mounts the OTS clear on the right (``+X``) side of the machine table beyond the
+    Kurt DX6 vise body and raw stock, standing ``118.0 mm`` (``~4.65 in``) above the
+    machine table T-slot plane so its Ø12.7 mm stylus disc sits near vise-jaw elevation.
+    """
+    wh = workholding or {}
+    wh_setups = wh.get("setups") or {}
+    s_key = "2" if int(setup_index) >= 2 and "2" in wh_setups else "1"
+    st = wh_setups.get(s_key) or wh_setups.get("1") or {}
+    s1 = wh_setups.get("1") or st
+    clamp_axis = str(st.get("clamping_axis") or wh.get("clamping_axis") or "Y").upper()
+
+    sx1 = float(stock_max_mm[0])
+    sz0 = float(stock_min_mm[2])
+    if clamp_axis == "X":
+        span_max = float(s1.get("clamped_span_max_mm", sx1))
+        vise_max_x = max(span_max + 115.0, sx1 + 40.0)
+    else:
+        half_jaw_w = 0.5 * float(wh.get("jaw_width_mm", 152.4))
+        vise_max_x = max(half_jaw_w + 18.0, sx1)
+
+    ots_x = round(max(vise_max_x + 52.0, sx1 + 56.0), 3)
+    ots_y = 0.0
+
+    default_table_z = (sz0 + 2.0) - 44.45 - 73.025
+    table_z = float(st.get("table_z_mm", default_table_z))
+    ots_height_mm = 118.0
+    stylus_top_z = round(table_z + ots_height_mm, 3)
+
+    return {
+        "center_xy_mm": [ots_x, ots_y],
+        "stylus_top_z_mm": stylus_top_z,
+        "table_z_mm": round(table_z, 3),
+        "body_height_mm": ots_height_mm,
+        "stylus_disc_diameter_mm": round(float(stylus_disc_diameter_mm), 3),
+        "clearance_from_vise_x_mm": round(ots_x - vise_max_x, 2),
+        "setup_index": int(setup_index),
+    }
+
+
+def build_ots_tool_setting_motion_plan(
+    ots_position: Dict[str, Any],
+    *,
+    tool: ToolSettingInput,
+    config: Optional[ProbingConfig] = None,
+    z_safe_mm: float = 10.0,
+    rapid_mm_s: float = 100.0,
+    touch_feed_mm_s: float = 15.0,
+    provenance: str = "diffcam:wips_r_ots",
+) -> C.MotionPlan:
+    """Synthesize a 3D MotionPlan for Renishaw OTS tool length (H) & rotating diameter (D) calibration."""
+    cfg = config or ProbingConfig()
+    mode_id, _ = classify_ots_tool_mode(tool, cfg)
+    cxy = ots_position.get("center_xy_mm") or [146.0, 0.0]
+    ots_x = float(cxy[0])
+    ots_y = float(cxy[1])
+    ots_z = float(ots_position.get("stylus_top_z_mm", -15.0))
+    disc_r = 0.5 * float(ots_position.get("stylus_disc_diameter_mm", cfg.tool_setter.stylus_disc_diameter_mm))
+    r_tool = max(0.2, 0.5 * float(tool.diameter_mm))
+    z_safe = max(float(z_safe_mm), ots_z + 14.0, 8.0)
+    feed_s = max(2.0, float(touch_feed_mm_s))
+    fine_feed_s = max(1.5, 0.45 * feed_s)
+
+    segs: List[C.Segment] = []
+    cur = (0.0, 0.0, z_safe)
+    sid = 0
+
+    def _push(pt: Tuple[float, float, float], kind: C.SegmentKind, feed: Optional[float]) -> None:
+        nonlocal cur, sid
+        dist = math.dist(cur, pt)
+        if dist <= 1e-6:
+            return
+        spd = rapid_mm_s if kind == C.SegmentKind.RAPID or feed is None else feed
+        segs.append(
+            C.Segment(
+                id=f"ots{sid:04d}",
+                kind=kind,
+                start_mm=cur,
+                end_mm=pt,
+                feed_mm_s=None if kind == C.SegmentKind.RAPID else round(float(spd), 4),
+                duration_s=dist / max(spd, 1e-6),
+            )
+        )
+        cur = pt
+        sid += 1
+
+    if mode_id in ("ots_length_and_diameter", "ots_rotating_length"):
+        # Shift spindle slightly off-center so outer flute tip contacts the Ø12.7 mm stylus disc
+        x_len = round(ots_x - min(r_tool * 0.65, disc_r * 0.55), 4)
+        _push((x_len, ots_y, z_safe), C.SegmentKind.RAPID, None)
+        _push((x_len, ots_y, ots_z + 6.0), C.SegmentKind.RAPID, None)
+        _push((x_len, ots_y, ots_z + 0.02), C.SegmentKind.FEED, feed_s)
+        _push((x_len, ots_y, ots_z + 2.0), C.SegmentKind.FEED, feed_s)
+        _push((x_len, ots_y, ots_z + 0.01), C.SegmentKind.FEED, fine_feed_s)
+        _push((x_len, ots_y, ots_z + 3.5), C.SegmentKind.FEED, feed_s)
+
+        if mode_id == "ots_length_and_diameter":
+            z_rad = round(ots_z - 1.6, 4)
+            for sign in (-1.0, 1.0):
+                x_app = round(ots_x + sign * (disc_r + r_tool + 3.5), 4)
+                x_tch = round(ots_x + sign * (disc_r + r_tool + 0.02), 4)
+                _push((x_app, ots_y, ots_z + 3.5), C.SegmentKind.RAPID, None)
+                _push((x_app, ots_y, z_rad), C.SegmentKind.RAPID, None)
+                _push((x_tch, ots_y, z_rad), C.SegmentKind.FEED, feed_s)
+                _push((x_app, ots_y, z_rad), C.SegmentKind.FEED, feed_s)
+                _push((x_app, ots_y, ots_z + 3.5), C.SegmentKind.RAPID, None)
+            _push((ots_x, ots_y, z_safe), C.SegmentKind.RAPID, None)
+        else:
+            _push((x_len, ots_y, z_safe), C.SegmentKind.RAPID, None)
+    else:
+        # On-center axial tool length calibration (drills, spot drills, chamfer mills, taps)
+        _push((ots_x, ots_y, z_safe), C.SegmentKind.RAPID, None)
+        _push((ots_x, ots_y, ots_z + 6.0), C.SegmentKind.RAPID, None)
+        _push((ots_x, ots_y, ots_z + 0.02), C.SegmentKind.FEED, feed_s)
+        _push((ots_x, ots_y, ots_z + 2.0), C.SegmentKind.FEED, feed_s)
+        _push((ots_x, ots_y, ots_z + 0.01), C.SegmentKind.FEED, fine_feed_s)
+        _push((ots_x, ots_y, z_safe), C.SegmentKind.RAPID, None)
+
+    _push((0.0, 0.0, z_safe), C.SegmentKind.RAPID, None)
+    durs = C.blended_segment_durations(segs, rapid_mm_s, 150.0)
+    segs = [dataclasses.replace(s, duration_s=float(d)) for s, d in zip(segs, durs)]
+    return C.MotionPlan(
+        frame=C.Frame.MACHINE,
+        timing_rule=C.TimingRule.BLENDED_ACCEL_BOUNDED,
+        initial_state=C.MachineState(position_mm=(0.0, 0.0, z_safe), frame=C.Frame.MACHINE),
+        segments=tuple(segs),
+        provenance=provenance,
+    )
 
 
 def build_wcs_probe_motion_plan(
@@ -410,6 +560,39 @@ class ProbingDriver(ABC):
         b_code = "B3." if mode_id == "ots_length_and_diameter" else "B1."
         return f"G65 P9857 {b_code} T{t_num}. D{tool.diameter_mm:.2f}"
 
+    def emit_single_tool_ots_cycle_lines(
+        self,
+        tool: ToolSettingInput,
+        *,
+        config: ProbingConfig,
+        dialect_id: str,
+        machine_cfg: MachineConfig,
+        xyz_p: int,
+    ) -> List[str]:
+        """Emit controller-native OTS offset-update macro lines at the end of an ``ots_tool_set`` op."""
+        if not config.enabled or not config.enable_tool_setter:
+            return []
+        t_num = fmt_int(tool.tool_number, name="T")
+        mode_id, mode_lbl = classify_ots_tool_mode(tool, config)
+        d_str = fmt_real(float(len_out(max(0.2, tool.diameter_mm), machine_cfg)), xyz_p, force_decimal=True)
+        e_str = fmt_real(float(len_out(max(5.0, tool.stickout_mm), machine_cfg)), xyz_p, force_decimal=True)
+        if dialect_id == "haas_ngc":
+            b_code = (
+                "B3."
+                if mode_id == "ots_length_and_diameter"
+                else ("B2." if mode_id == "ots_rotating_length" else "B1.")
+            )
+            return [
+                f"G65 P9995 A0. {b_code} C2. T{t_num}. E{e_str} D{d_str} "
+                f"({sanitize_comment(mode_lbl.upper())})"
+            ]
+        if dialect_id == "rs274":
+            r_str = fmt_real(float(len_out(0.5 * max(0.2, tool.diameter_mm), machine_cfg)), xyz_p, force_decimal=True)
+            return [f"G10 L1 P{t_num} Z0.0 R{r_str} ({sanitize_comment(mode_lbl.upper())})"]
+        if mode_id == "ots_length_and_diameter":
+            return [f"G65 P9857 B3. T{t_num}. D{d_str} ({sanitize_comment(mode_lbl.upper())})"]
+        return [f"G65 P9857 B1. T{t_num}. ({sanitize_comment(mode_lbl.upper())})"]
+
 
 class HaasWipsRDriver(ProbingDriver):
     """Haas WIPS-R package driver (Renishaw OMP40-2 Spindle Probe + OTS Tool Setter)."""
@@ -632,6 +815,7 @@ def make_probing_config(
     profile_id: str = "haas_wips_r",
     enable_spindle_wcs_probe: bool = True,
     enable_tool_setter: bool = True,
+    probe_tools_in_program: bool = False,
     probe_after_flip: bool = True,
 ) -> ProbingConfig:
     """Construct a validated :class:`ProbingConfig` for ``profile_id``."""
@@ -642,6 +826,7 @@ def make_probing_config(
         enabled=bool(enabled),
         enable_spindle_wcs_probe=bool(enable_spindle_wcs_probe),
         enable_tool_setter=bool(enable_tool_setter),
+        probe_tools_in_program=bool(probe_tools_in_program),
         probe_after_flip=bool(probe_after_flip),
     )
 
@@ -732,10 +917,18 @@ def build_setup_sheet(
                 {"id": "Y_POS", "label": "5. +Y Billet Wall", "xyz_mm": [cx, round(float(stock_max_mm[1]) + r_styl, 3), round(z_side_s1, 3)]},
             ],
             "checklist": [
-                f"Verify Renishaw OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in spindle/ATC and Renishaw OTS clear on right (+X) table.",
+                (
+                    f"Verify Renishaw OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in spindle/ATC and Renishaw OTS clear on right (+X) table."
+                    if cfg.probe_tools_in_program
+                    else f"Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in ATC."
+                ),
                 f"Seat {lx:.1f} × {ly:.1f} × {lz:.1f} mm billet on {float(s1_wh.get('parallel_height_mm', 42.45)):.2f} mm parallels in Kurt DX6 ({float(s1_wh.get('grip_z_mm', 2.0)):.1f} mm grip bite); tap down flush.",
                 f"Handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm:g} mm XY and Z = +{sp.pre_position_z_mm:g} mm (+{sp.pre_position_z_mm / INCH_MM:.2f} in) above top surface; set rough initial G54 XYZ.",
-                "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting.",
+                (
+                    "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting."
+                    if cfg.probe_tools_in_program
+                    else f"Press Cycle Start: T{sp.tool_number} OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets."
+                ),
             ],
         }
     ]
@@ -856,6 +1049,7 @@ def build_setup_sheet(
         "probing_enabled": bool(cfg.enabled),
         "probe_after_flip": bool(cfg.enabled and cfg.probe_after_flip and has_op2),
         "ots_enabled": bool(cfg.enabled and cfg.enable_tool_setter),
+        "probe_tools_in_program": bool(cfg.enabled and cfg.enable_tool_setter and cfg.probe_tools_in_program),
         "probe_package": {
             "profile_id": drv.profile_id,
             "package_label": drv.package_label,
@@ -863,6 +1057,13 @@ def build_setup_sheet(
             "spindle_probe": asdict(sp),
             "tool_setter": asdict(ts),
         },
+        "ots_position": compute_ots_table_position_mm(
+            stock_min_mm,
+            stock_max_mm,
+            workholding,
+            setup_index=1,
+            stylus_disc_diameter_mm=ts.stylus_disc_diameter_mm,
+        ),
         "stock_dims_mm": [lx, ly, lz],
         "stock_min_mm": [round(float(v), 3) for v in stock_min_mm],
         "stock_max_mm": [round(float(v), 3) for v in stock_max_mm],
@@ -878,6 +1079,9 @@ def build_setup_sheet(
 __all__ = [
     "ALLOWED_PROBING_PROFILES",
     "HaasWipsRDriver",
+    "MIN_VISE_TOOL_CLEARANCE_IN",
+    "MIN_VISE_TOOL_CLEARANCE_MM",
+    "PLAN_VISE_CLEARANCE_MM",
     "PROBING_DRIVERS",
     "ProbingConfig",
     "ProbingDriver",
@@ -886,9 +1090,11 @@ __all__ = [
     "SpindleProbeSpec",
     "ToolSetterSpec",
     "ToolSettingInput",
+    "build_ots_tool_setting_motion_plan",
     "build_setup_sheet",
     "build_wcs_probe_motion_plan",
     "classify_ots_tool_mode",
+    "compute_ots_table_position_mm",
     "compute_safe_side_touch_z_mm",
     "get_probing_driver",
     "make_probing_config",

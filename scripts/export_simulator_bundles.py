@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -30,7 +31,12 @@ from benchmarks.milling_suite import CORNER_RADIUS_KEY, MillingTaskBundle, build
 from cam.config import MachineConfig
 from cam.feeds_and_speeds import export_feeds_speeds_catalog_json, infer_case_nominal_doc_woc_mm
 from cam.posts import post_motion_plan
-from cam.probing import build_setup_sheet
+from cam.probing import (
+    PLAN_VISE_CLEARANCE_MM,
+    build_setup_sheet,
+    build_wcs_probe_motion_plan,
+    make_probing_config,
+)
 from cam.tamp_planner import select_kurt_dx6_workholding
 from scripts.summarize_campaign_tables import METHODS, summarize
 from verification.simulator_export import (
@@ -57,6 +63,196 @@ def _select_best_seed_record(records: Sequence[Mapping[str, Any]]) -> Mapping[st
     if feasible:
         return min(feasible, key=lambda r: float(r.get("cycle_time_s", 1e12)))
     return min(records, key=lambda r: float(r.get("objective", 1e12)))
+
+
+def _prepend_wcs_probe_to_single_tool_variants(
+    viewer_variants: List[Dict[str, Any]],
+    *,
+    stock_min_mm: Tuple[float, float, float],
+    stock_max_mm: Tuple[float, float, float],
+    workholding_spec: Dict[str, Any],
+    tool: C.ToolAssembly,
+    family: str,
+    atc_swap_time_s: float = 6.0,
+) -> None:
+    """Prepend WIPS-R T99 OMP40-2 workpiece WCS probing + ATC swap to T1 (tools pre-measured ahead of time)."""
+    cfg = make_probing_config(enabled=True, probe_tools_in_program=False)
+    s1_wh = (workholding_spec.get("setups") or {}).get("1") or {}
+    jaw_top_s1 = float(s1_wh.get("jaw_top_z_mm", stock_min_mm[2] + 2.0))
+    pr_plan = build_wcs_probe_motion_plan(
+        stock_min_mm,
+        stock_max_mm,
+        spec=cfg.spindle_probe,
+        z_top_datum_mm=0.0,
+        jaw_top_z_mm=jaw_top_s1,
+    )
+    t_num = int(tool.tool_number)
+    r_cut = float(tool.cutter_radius_mm)
+
+    prefix_segs: List[Dict[str, Any]] = []
+    cum_t = 0.0
+    probe_dur = 0.0
+    sid = 0
+
+    for seg in pr_plan.segments:
+        pa, pb = seg.start_mm, seg.end_mm
+        dur = float(seg.duration_s)
+        spd = 100.0 if seg.kind == C.SegmentKind.RAPID or seg.feed_mm_s is None else float(seg.feed_mm_s)
+        ln = math.dist(pa, pb)
+        t0_v = round(cum_t, 5)
+        t1_v = round(cum_t + dur, 5)
+        prefix_segs.append(
+            {
+                "id": sid,
+                "kind": "rapid" if seg.kind == C.SegmentKind.RAPID else "feed",
+                "start": [round(pa[0], 4), round(pa[1], 4), round(pa[2], 4)],
+                "end": [round(pb[0], 4), round(pb[1], 4), round(pb[2], 4)],
+                "feed_mm_s": round(spd, 4),
+                "feed_mm_min": round(spd * 60.0, 2),
+                "spindle_rpm": 0.0,
+                "duration_s": round(dur, 5),
+                "t0": t0_v,
+                "t1": t1_v,
+                "t0_s": t0_v,
+                "t1_s": t1_v,
+                "length_mm": round(ln, 4),
+                "engaged": False,
+                "engaged_fraction": 0.0,
+                "removed_mm3": 0.0,
+                "mrr_mm3_s": 0.0,
+                "ap_mm": 0.0,
+                "ae_mm": 0.0,
+                "ae_pct": 0.0,
+                "phi_eng_deg": 0.0,
+                "fz_mm": 0.0,
+                "hex_mm": 0.0,
+                "tool_number": 99,
+                "tool_id": "probe_omp40_2_mm_6mm",
+                "tool_radius_mm": 3.0,
+                "entity_type": "probe",
+                "corner_radius_mm": 3.0,
+                "tip_angle_deg": 180.0,
+                "flute_length_mm": 6.0,
+                "setup_index": 1,
+                "work_offset": "G54",
+                "op_index": 1,
+                "op_id": "s1_op1_wips_probe",
+                "op_kind": "wips_probe",
+            }
+        )
+        cum_t += dur
+        probe_dur += dur
+        sid += 1
+
+    # ATC swap T99 -> pre-measured cutting tool T1
+    p_atc = pr_plan.segments[-1].end_mm if pr_plan.segments else (0.0, 0.0, 10.0)
+    t0_atc = round(cum_t, 5)
+    t1_atc = round(cum_t + atc_swap_time_s, 5)
+    prefix_segs.append(
+        {
+            "id": sid,
+            "kind": "rapid",
+            "start": [round(p_atc[0], 4), round(p_atc[1], 4), round(p_atc[2], 4)],
+            "end": [round(p_atc[0], 4), round(p_atc[1], 4), round(p_atc[2], 4)],
+            "feed_mm_s": 100.0,
+            "feed_mm_min": 6000.0,
+            "spindle_rpm": 0.0,
+            "duration_s": round(atc_swap_time_s, 5),
+            "t0": t0_atc,
+            "t1": t1_atc,
+            "t0_s": t0_atc,
+            "t1_s": t1_atc,
+            "length_mm": 0.0,
+            "engaged": False,
+            "engaged_fraction": 0.0,
+            "removed_mm3": 0.0,
+            "mrr_mm3_s": 0.0,
+            "ap_mm": 0.0,
+            "ae_mm": 0.0,
+            "ae_pct": 0.0,
+            "phi_eng_deg": 0.0,
+            "fz_mm": 0.0,
+            "hex_mm": 0.0,
+            "tool_number": t_num,
+            "tool_id": f"t{t_num}",
+            "tool_radius_mm": round(r_cut, 4),
+            "entity_type": "flat end mill",
+            "corner_radius_mm": 0.0,
+            "tip_angle_deg": 180.0,
+            "flute_length_mm": round(float(tool.flute_length_mm), 3),
+            "setup_index": 1,
+            "work_offset": "G54",
+            "op_index": 2,
+            "op_id": "s1_op2_milling",
+            "op_kind": family,
+        }
+    )
+    cum_t += atc_swap_time_s
+    sid += 1
+
+    t_prefix = cum_t
+    n_prefix = len(prefix_segs)
+
+    # First find updated nominal total cycle time if nominal_cam is present
+    nom_var = next((v for v in viewer_variants if v.get("id") == "nominal_cam"), None)
+    nom_base_s = float(nom_var["metrics"]["nominal_cycle_time_s"]) if nom_var else 0.0
+    nom_with_probe_s = nom_base_s + t_prefix
+
+    for v in viewer_variants:
+        plan_obj = v.get("plan") or {}
+        old_segs = plan_obj.get("segments") or []
+        shifted_segs: List[Dict[str, Any]] = [dict(ps) for ps in prefix_segs]
+        for k_s, cs in enumerate(old_segs):
+            cs_copy = dict(cs)
+            old_t0 = float(cs_copy.get("t0_s", cs_copy.get("t0", 0.0)))
+            old_t1 = float(cs_copy.get("t1_s", cs_copy.get("t1", old_t0)))
+            new_t0 = round(old_t0 + t_prefix, 5)
+            new_t1 = round(old_t1 + t_prefix, 5)
+            cs_copy["id"] = n_prefix + k_s
+            cs_copy["t0"] = new_t0
+            cs_copy["t1"] = new_t1
+            cs_copy["t0_s"] = new_t0
+            cs_copy["t1_s"] = new_t1
+            cs_copy.setdefault("tool_number", t_num)
+            cs_copy.setdefault("tool_radius_mm", round(r_cut, 4))
+            cs_copy.setdefault("entity_type", "flat end mill")
+            cs_copy.setdefault("setup_index", 1)
+            cs_copy.setdefault("work_offset", "G54")
+            cs_copy.setdefault("op_index", 2)
+            cs_copy.setdefault("op_id", "s1_op2_milling")
+            cs_copy.setdefault("op_kind", family)
+            shifted_segs.append(cs_copy)
+
+        old_dur = float(plan_obj.get("total_duration_s", 0.0))
+        new_dur = round(old_dur + t_prefix, 4)
+        plan_obj["segments"] = shifted_segs
+        plan_obj["segment_count"] = len(shifted_segs)
+        plan_obj["total_duration_s"] = new_dur
+
+        eng = plan_obj.get("engagement_summary")
+        if isinstance(eng, dict):
+            eng_t = float(eng.get("engaged_time_s", 0.0))
+            air_t = float(eng.get("air_cut_time_s", 0.0))
+            rap_t = float(eng.get("rapid_time_s", 0.0)) + atc_swap_time_s
+            tot_t = max(new_dur, 1e-9)
+            eng["total_time_s"] = new_dur
+            eng["rapid_time_s"] = round(rap_t, 4)
+            eng["probing_time_s"] = round(probe_dur, 4)
+            eng["engaged_pct"] = round(100.0 * eng_t / tot_t, 2)
+            eng["air_cut_pct"] = round(100.0 * air_t / tot_t, 2)
+            eng["rapid_pct"] = round(100.0 * rap_t / tot_t, 2)
+            eng["probing_pct"] = round(100.0 * probe_dur / tot_t, 2)
+
+        m_obj = v.get("metrics") or {}
+        old_cyc = float(m_obj.get("cycle_time_s", old_dur))
+        new_cyc = round(old_cyc + t_prefix, 3)
+        eff_nom = nom_with_probe_s if nom_with_probe_s > 0.0 else (float(m_obj.get("nominal_cycle_time_s", old_cyc)) + t_prefix)
+        m_obj["cycle_time_s"] = new_cyc
+        m_obj["nominal_cycle_time_s"] = round(eff_nom, 3)
+        m_obj["probing_time_s"] = round(probe_dur + atc_swap_time_s, 3)
+        m_obj["cycle_time_reduction_pct"] = round(
+            100.0 * (eff_nom - new_cyc) / max(eff_nom, 1e-6), 2
+        )
 
 
 def _summarize_case_benchmark_table(task_entry: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -675,21 +871,26 @@ def export_all_simulator_bundles(
             2.0 * float(tool.cutter_radius_mm),
             bundle.case.family,
         )
+        lowest_bench_z = min(float(geom_params["pocket_min_mm"][2]), -3.6)
+        raw_sz0 = float(bundle.case.stock_min_mm[2])
+        eff_sz0 = min(raw_sz0, math.floor((lowest_bench_z - 1.5 - PLAN_VISE_CLEARANCE_MM) * 2.0) / 2.0)
         stock_min_t = (
             float(bundle.case.stock_min_mm[0]),
             float(bundle.case.stock_min_mm[1]),
-            float(bundle.case.stock_min_mm[2]),
+            eff_sz0,
         )
         stock_max_t = (
             float(bundle.case.stock_max_mm[0]),
             float(bundle.case.stock_max_mm[1]),
             float(bundle.case.stock_max_mm[2]),
         )
+        max_safe_grip = max(1.5, lowest_bench_z - eff_sz0 - PLAN_VISE_CLEARANCE_MM)
         bench_grip_z = max(
             1.5,
             min(
                 4.0,
-                round((float(geom_params["pocket_min_mm"][2]) - stock_min_t[2]) * 0.5, 2),
+                max_safe_grip,
+                round((float(geom_params["pocket_min_mm"][2]) - eff_sz0) * 0.5, 2),
             ),
         )
         workholding_spec, _ = select_kurt_dx6_workholding(
@@ -699,6 +900,15 @@ def export_all_simulator_bundles(
             top_face_depth_mm=max(0.0, stock_max_t[2] - float(geom_params["pocket_max_mm"][2])),
             has_op2=False,
         )
+        _prepend_wcs_probe_to_single_tool_variants(
+            viewer_variants,
+            stock_min_mm=stock_min_t,
+            stock_max_mm=stock_max_t,
+            workholding_spec=workholding_spec,
+            tool=tool,
+            family=bundle.case.family,
+        )
+        eff_stickout = max(float(tool.holder_bottom_mm), float(stock_max_t[2] - stock_min_t[2]) + 6.0)
         tool_dict_single = {
             "tool_number": int(tool.tool_number),
             "cutter_radius_mm": float(tool.cutter_radius_mm),
@@ -706,12 +916,51 @@ def export_all_simulator_bundles(
             "flute_length_mm": float(tool.flute_length_mm),
             "shank_radius_mm": float(tool.shank_radius_mm),
             "holder_radius_mm": float(tool.holder_radius_mm),
-            "holder_bottom_mm": float(tool.holder_bottom_mm),
+            "holder_bottom_mm": eff_stickout,
             "holder_height_mm": float(tool.holder_height_mm),
-            "stickout_mm": float(tool.holder_bottom_mm),
+            "stickout_mm": eff_stickout,
             "entity_type": "flat end mill",
             "nominal_label": f"Ø{2.0 * float(tool.cutter_radius_mm):.1f} mm Solid Carbide End Mill",
         }
+        tools_table_single = {
+            "99": {
+                "tool_number": 99,
+                "tool_id": "probe_omp40_2_mm_6mm",
+                "entity_type": "probe",
+                "diameter_mm": 6.0,
+                "cutter_radius_mm": 3.0,
+                "corner_radius_mm": 3.0,
+                "flute_length_mm": 6.0,
+                "flutes": 1,
+                "stickout_mm": 50.0,
+                "holder_bottom_mm": 50.0,
+                "holder_radius_mm": 20.0,
+                "holder_height_mm": 50.0,
+                "nominal_label": "Renishaw OMP40-2 Optical Spindle Probe (Ø6.0 mm Ruby Stylus, 50 mm Stem)",
+                "holder_description": "BT30 / CAT40 Optical Probe Shank",
+            },
+            str(int(tool.tool_number)): tool_dict_single,
+        }
+        ops_table_single = [
+            {
+                "op_index": 1,
+                "op_id": "s1_op1_wips_probe",
+                "op_kind": "wips_probe",
+                "setup_index": 1,
+                "work_offset": "G54",
+                "tool_number": 99,
+                "tool_label": "Renishaw OMP40-2 Optical Spindle Probe",
+            },
+            {
+                "op_index": 2,
+                "op_id": "s1_op2_milling",
+                "op_kind": bundle.case.family,
+                "setup_index": 1,
+                "work_offset": "G54",
+                "tool_number": int(tool.tool_number),
+                "tool_label": tool_dict_single["nominal_label"],
+            },
+        ]
         setup_sheet_single = build_setup_sheet(
             part_id=cid,
             part_title=cid,
@@ -731,40 +980,8 @@ def export_all_simulator_bundles(
                 float(geom_params["pocket_max_mm"][2]),
             ),
             workholding=workholding_spec,
-            tools_table={
-                "99": {
-                    "tool_number": 99,
-                    "tool_id": "probe_omp40_2_mm_6mm",
-                    "entity_type": "probe",
-                    "diameter_mm": 6.0,
-                    "cutter_radius_mm": 3.0,
-                    "flute_length_mm": 6.0,
-                    "flutes": 1,
-                    "stickout_mm": 50.0,
-                    "holder_bottom_mm": 50.0,
-                    "nominal_label": "Renishaw OMP40-2 Optical Spindle Probe (Ø6.0 mm Ruby Stylus, 50 mm Stem)",
-                    "holder_description": "BT30 / CAT40 Optical Probe Shank",
-                },
-                str(int(tool.tool_number)): tool_dict_single,
-            },
-            operations_table=[
-                {
-                    "op_index": 1,
-                    "op_id": "s1_op1_wips_probe",
-                    "op_kind": "wips_probe",
-                    "setup_index": 1,
-                    "work_offset": "G54",
-                    "tool_number": 99,
-                },
-                {
-                    "op_index": 2,
-                    "op_id": "op2_milling",
-                    "op_kind": bundle.case.family,
-                    "setup_index": 1,
-                    "work_offset": "G54",
-                    "tool_number": int(tool.tool_number),
-                },
-            ],
+            tools_table=tools_table_single,
+            operations_table=ops_table_single,
         )
         case_payload = {
             "schema": "diffcam-viewer-case/3",
@@ -775,8 +992,8 @@ def export_all_simulator_bundles(
             "nominal_woc_mm": round(woc_mm, 4),
             "max_accel_mm_s2": float(bundle.task.limits.max_accel_mm_s2),
             "rapid_mm_s": float(bundle.task.limits.rapid_mm_s),
-            "stock_min_mm": list(bundle.case.stock_min_mm),
-            "stock_max_mm": list(bundle.case.stock_max_mm),
+            "stock_min_mm": list(stock_min_t),
+            "stock_max_mm": list(stock_max_t),
             "pocket_min_mm": [float(v) for v in geom_params["pocket_min_mm"]],
             "pocket_max_mm": [float(v) for v in geom_params["pocket_max_mm"]],
             "corner_radius_mm": float(geom_params.get(CORNER_RADIUS_KEY, 0.0)),
@@ -791,9 +1008,11 @@ def export_all_simulator_bundles(
                 "flute_length_mm": float(tool.flute_length_mm),
                 "shank_radius_mm": float(tool.shank_radius_mm),
                 "holder_radius_mm": float(tool.holder_radius_mm),
-                "holder_bottom_mm": float(tool.holder_bottom_mm),
+                "holder_bottom_mm": eff_stickout,
                 "holder_height_mm": float(tool.holder_height_mm),
             },
+            "tools_table": tools_table_single,
+            "operations_table": ops_table_single,
             "workholding": workholding_spec,
             "setup_sheet": setup_sheet_single,
             "target_stl_url": f"/data/meshes/{target_stl_name}",

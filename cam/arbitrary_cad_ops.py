@@ -1392,6 +1392,7 @@ def build_chamfer_contour_motion_plan(
     base_feed_mm_s: float,
     rapid_mm_s: float = 100.0,
     z_safe_mm: float = 6.0,
+    z_min_clamp_mm: Optional[float] = None,
 ) -> C.MotionPlan:
     """Collision-checked 45° perimeter/boss chamfer trace with flute-offset tip engagement."""
     pitch = float(xs[1] - xs[0]) if len(xs) > 1 else 0.5
@@ -1447,6 +1448,8 @@ def build_chamfer_contour_motion_plan(
         zb = _sample_z(mid + (r_engage + 0.8) * n_cand_b)
         out_n = n_cand_a if za <= zb else n_cand_b
         z_tip = cf.z_bottom_mm - tip_past
+        if z_min_clamp_mm is not None and z_tip < float(z_min_clamp_mm):
+            continue
 
         # Verify cutter center along shifted segment stays clear of z_target_safe above z_tip
         q0 = p0 + r_engage * out_n

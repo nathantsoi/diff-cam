@@ -79,9 +79,15 @@ from cam.multi_dialect_post import (
     normalize_multi_dialect,
 )
 from cam.probing import (
+    MIN_VISE_TOOL_CLEARANCE_MM,
+    PLAN_VISE_CLEARANCE_MM,
     ProbingConfig,
+    ToolSettingInput,
+    build_ots_tool_setting_motion_plan,
     build_setup_sheet,
     build_wcs_probe_motion_plan,
+    classify_ots_tool_mode,
+    compute_ots_table_position_mm,
     compute_safe_side_touch_z_mm,
     make_probing_config,
 )
@@ -454,14 +460,21 @@ def select_kurt_dx6_workholding(
 
     # Op2 (G55) machined 6061-T6 contoured soft jaws:
     # Under G55 flip z_g55 = (sz0 + sz1) - z_g54:
-    # - Op1 carrier hat occupies z in [sz1 - grip_z, sz1] (e.g. [-2.0, 0.0]), machined away by hat facing!
-    # - Machined Op1 part body occupies z in [sz0 + top_face_depth, sz1 - grip_z].
-    # Soft jaws clamp the machined Op1 perimeter with jaw top safely below the hat facing cut plane!
+    # - Op1 carrier hat occupies z in [sz1 - carrier_hat_z, sz1], machined away by hat facing!
+    # - Machined Op1 part body occupies z in [part_top_flipped_z, sz1 - carrier_hat_z].
+    # Soft jaws clamp the machined Op1 perimeter with >= 0.050 in (1.27 mm) clearance below Op2 cuts & probes!
     z_flip_sum = sz0 + sz1
     part_top_flipped_z = round(z_flip_sum - float(pmax[2]), 4)
-    hat_cut_floor_z = round(sz1 - grip_z, 4)
-    jaw_top_op2 = round(min(hat_cut_floor_z - 1.2, sz1 - 1.5), 4)
-    step_seat_z_op2 = round(min(part_top_flipped_z, jaw_top_op2 - 2.5), 4)
+    carrier_hat_z = max(float(grip_z), round(float(pmin[2]) - sz0, 4))
+    hat_cut_floor_z = round(sz1 - carrier_hat_z, 4)
+    part_span_z = max(1.0, hat_cut_floor_z - part_top_flipped_z)
+    desired_soft_bite = min(6.0, max(2.5, 0.32 * part_span_z))
+    if part_span_z >= 5.5:
+        upper_jaw_op2 = min(hat_cut_floor_z - 3.4, sz1 - 3.5 - PLAN_VISE_CLEARANCE_MM)
+    else:
+        upper_jaw_op2 = min(hat_cut_floor_z - PLAN_VISE_CLEARANCE_MM, sz1 - 2.2)
+    jaw_top_op2 = round(min(part_top_flipped_z + desired_soft_bite, upper_jaw_op2), 4)
+    step_seat_z_op2 = round(min(part_top_flipped_z, jaw_top_op2 - 2.0), 4)
     soft_jaw_height = KURT_DX6_JAW_HEIGHT_MM
     bed_z_op2 = round(jaw_top_op2 - soft_jaw_height, 4)
     table_z_op2 = round(bed_z_op2 - KURT_DX6_BED_HEIGHT_MM, 4)
@@ -727,9 +740,7 @@ def load_cad_part(
     part_h = bmax[2] - bmin[2]
     top_margin = round(round(stock_top_margin_mm / 0.5) * 0.5, 4)
     grip_z = round(round(vise_grip_z_mm / 0.5) * 0.5, 4)
-    lz = math.ceil((part_h + top_margin + grip_z) * 2.0 - 1e-9) / 2.0
 
-    stock_min = (-0.5 * lx, -0.5 * ly, -lz)
     stock_max = (0.5 * lx, 0.5 * ly, 0.0)
     shift = (
         -0.5 * (bmin[0] + bmax[0]),
@@ -738,16 +749,6 @@ def load_cad_part(
     )
     part_min = (bmin[0] + shift[0], bmin[1] + shift[1], bmin[2] + shift[2])
     part_max = (bmax[0] + shift[0], bmax[1] + shift[1], bmax[2] + shift[2])
-
-    _, vise_jaws = select_kurt_dx6_workholding(
-        stock_min,
-        stock_max,
-        part_min_mm=part_min,
-        part_max_mm=part_max,
-        vise_grip_z_mm=grip_z,
-        top_face_depth_mm=top_margin,
-        has_op2=False,
-    )
 
     shifted_tris = step_res.oriented_triangles_mm + np.asarray(shift, dtype=np.float64)[None, None, :]
     target_stl_bytes = triangles_to_binary_stl_bytes(shifted_tris)
@@ -758,13 +759,68 @@ def load_cad_part(
         signed_volume_mm3=1.0,
     )
 
-    # Op1 (+Z G54) top target heightfield
+    # Op1 (+Z G54) top target heightfield (provisional deep floor before finalizing stock height lz)
+    prov_stock_min = (-0.5 * lx, -0.5 * ly, min(part_min[2] - 25.0, -40.0))
     xs, ys, z_part_raw = rasterize_stl_top_heightfield(
-        mesh_g54, stock_min, stock_max, (0.0, 0.0, 0.0), pitch_mm=eff_pitch
+        mesh_g54, prov_stock_min, stock_max, (0.0, 0.0, 0.0), pitch_mm=eff_pitch
     )
     z_target = np.maximum(z_part_raw, part_min[2])
-    through_cells = z_part_raw <= (stock_min[2] + 1e-3)
-    z_target[through_cells] = max(stock_min[2], part_min[2] - 0.5)
+    through_cells = z_part_raw <= (prov_stock_min[2] + 1e-3)
+    z_target[through_cells] = part_min[2] - 0.5
+
+    # Shift semantic B-Rep features into G54 (Op1) and partition occluded blind holes into Op2 (G55)
+    dx, dy, dz = shift
+    nx_g, ny_g = z_target.shape
+    op1_holes_list: List[BRepHoleFeature] = []
+    extra_op2_shifted: List[BRepHoleFeature] = []
+    for h in step_res.op1_holes:
+        hs = h.shifted(dx, dy, dz)
+        rad_occ = max(0.6 * eff_pitch, 0.35 * hs.diameter_mm)
+        ix0_h = max(0, int(math.floor((hs.center_xy_mm[0] - rad_occ - prov_stock_min[0]) / eff_pitch)))
+        ix1_h = min(nx_g, int(math.ceil((hs.center_xy_mm[0] + rad_occ - prov_stock_min[0]) / eff_pitch)) + 1)
+        iy0_h = max(0, int(math.floor((hs.center_xy_mm[1] - rad_occ - prov_stock_min[1]) / eff_pitch)))
+        iy1_h = min(ny_g, int(math.ceil((hs.center_xy_mm[1] + rad_occ - prov_stock_min[1]) / eff_pitch)) + 1)
+        z_roof_min = (
+            float(np.min(z_target[ix0_h:ix1_h, iy0_h:iy1_h]))
+            if (ix0_h < ix1_h and iy0_h < iy1_h)
+            else hs.z_bottom_mm
+        )
+        if z_roof_min > hs.z_bottom_mm + max(1.5, 0.55 * hs.diameter_mm):
+            extra_op2_shifted.append(hs)
+        else:
+            op1_holes_list.append(hs)
+    op1_holes_g54 = tuple(op1_holes_list)
+    op1_chamf_g54 = tuple(c.shifted(dx, dy, dz) for c in step_res.op1_chamfers)
+    op1_ff_g54 = tuple(f.shifted(dx, dy, dz) for f in step_res.op1_freeform)
+    requires_op2_eff = bool(step_res.requires_op2_flip or len(extra_op2_shifted) > 0)
+
+    # Ensure stock height lz leaves >= 0.050 in (1.27 mm; planned >= 1.60 mm) clearance between ALL tools/probes and vise!
+    op1_low_candidates: List[float] = [float(part_min[2]), -3.6]
+    for hs in op1_holes_g54:
+        op1_low_candidates.append(float(hs.z_bottom_mm) - 0.34 * min(float(hs.diameter_mm), 13.5))
+        op1_low_candidates.append(float(hs.z_top_mm) - min(1.5, 0.52 * float(hs.diameter_mm)))
+    for cs in op1_chamf_g54:
+        op1_low_candidates.append(float(cs.z_bottom_mm) - max(0.85, 0.55 * float(cs.width_mm)))
+    lowest_op1_tool_z = min(op1_low_candidates)
+    min_carrier_hat = max(grip_z + PLAN_VISE_CLEARANCE_MM, 3.8 if requires_op2_eff else 0.0)
+    req_lz = max(
+        part_h + top_margin + min_carrier_hat,
+        grip_z - lowest_op1_tool_z + PLAN_VISE_CLEARANCE_MM,
+    )
+    lz = math.ceil(req_lz * 2.0 - 1e-9) / 2.0
+
+    stock_min = (-0.5 * lx, -0.5 * ly, -lz)
+    z_target = np.maximum(z_target, stock_min[2])
+
+    _, vise_jaws = select_kurt_dx6_workholding(
+        stock_min,
+        stock_max,
+        part_min_mm=part_min,
+        part_max_mm=part_max,
+        vise_grip_z_mm=grip_z,
+        top_face_depth_mm=top_margin,
+        has_op2=requires_op2_eff,
+    )
 
     # Op2 (-Z flipped G55) target heightfield under SO(3) 180-deg X-axis flip:
     # F(x, y, z) = (x, -y, -lz - z) -> flip triangle winding (swap v1, v2) to preserve outward det=+1
@@ -785,32 +841,6 @@ def load_cad_part(
     op2_through = z_op2_raw <= (stock_min[2] + 1e-3)
     z_op2_target[op2_through] = max(stock_min[2], op2_part_bot - 0.5)
 
-    # Shift semantic B-Rep features into G54 (Op1) and G55 (Op2) work frames,
-    # reclassifying any blind hole occluded from +Z by a solid top roof into Op2 (G55).
-    dx, dy, dz = shift
-    nx_g, ny_g = z_target.shape
-    op1_holes_list: List[BRepHoleFeature] = []
-    extra_op2_shifted: List[BRepHoleFeature] = []
-    for h in step_res.op1_holes:
-        hs = h.shifted(dx, dy, dz)
-        rad_occ = max(0.6 * eff_pitch, 0.35 * hs.diameter_mm)
-        ix0_h = max(0, int(math.floor((hs.center_xy_mm[0] - rad_occ - stock_min[0]) / eff_pitch)))
-        ix1_h = min(nx_g, int(math.ceil((hs.center_xy_mm[0] + rad_occ - stock_min[0]) / eff_pitch)) + 1)
-        iy0_h = max(0, int(math.floor((hs.center_xy_mm[1] - rad_occ - stock_min[1]) / eff_pitch)))
-        iy1_h = min(ny_g, int(math.ceil((hs.center_xy_mm[1] + rad_occ - stock_min[1]) / eff_pitch)) + 1)
-        z_roof_min = (
-            float(np.min(z_target[ix0_h:ix1_h, iy0_h:iy1_h]))
-            if (ix0_h < ix1_h and iy0_h < iy1_h)
-            else hs.z_bottom_mm
-        )
-        if z_roof_min > hs.z_bottom_mm + max(1.5, 0.55 * hs.diameter_mm):
-            extra_op2_shifted.append(hs)
-        else:
-            op1_holes_list.append(hs)
-    op1_holes_g54 = tuple(op1_holes_list)
-    op1_chamf_g54 = tuple(c.shifted(dx, dy, dz) for c in step_res.op1_chamfers)
-    op1_ff_g54 = tuple(f.shifted(dx, dy, dz) for f in step_res.op1_freeform)
-
     op2_holes_g55: List[BRepHoleFeature] = []
     for hs in [*(h.shifted(dx, dy, dz) for h in step_res.op2_holes), *extra_op2_shifted]:
         op2_holes_g55.append(
@@ -830,7 +860,6 @@ def load_cad_part(
                 thread_pitch_mm=hs.thread_pitch_mm,
             )
         )
-    requires_op2_eff = bool(step_res.requires_op2_flip or len(extra_op2_shifted) > 0)
 
     op2_chamf_g55: List[BRepChamferFeature] = []
     for c in step_res.op2_chamfers:
@@ -954,9 +983,7 @@ def recognize_part_from_stl(
     part_h = bmax[2] - bmin[2]
     top_margin = round(round(stock_top_margin_mm / 0.5) * 0.5, 4)
     grip_z = round(round(vise_grip_z_mm / 0.5) * 0.5, 4)
-    lz = math.ceil((part_h + top_margin + grip_z) * 2.0 - 1e-9) / 2.0
 
-    stock_min = (-0.5 * lx, -0.5 * ly, -lz)
     stock_max = (0.5 * lx, 0.5 * ly, 0.0)
     # Shift STL so XY is centered at (0, 0) and part top sits at Z = -top_margin
     shift = (
@@ -967,25 +994,15 @@ def recognize_part_from_stl(
     part_min = (bmin[0] + shift[0], bmin[1] + shift[1], bmin[2] + shift[2])
     part_max = (bmax[0] + shift[0], bmax[1] + shift[1], bmax[2] + shift[2])
 
-    # Parallel vise jaws gripping bottom [-lz, -lz + grip_z] along +/-Y faces
-    _, vise_jaws = select_kurt_dx6_workholding(
-        stock_min,
-        stock_max,
-        part_min_mm=part_min,
-        part_max_mm=part_max,
-        vise_grip_z_mm=grip_z,
-        top_face_depth_mm=top_margin,
-        has_op2=False,
-    )
-
+    prov_stock_min = (-0.5 * lx, -0.5 * ly, min(part_min[2] - 25.0, -40.0))
     xs, ys, z_part_raw = rasterize_stl_top_heightfield(
-        mesh, stock_min, stock_max, shift, pitch_mm=pitch_mm
+        mesh, prov_stock_min, stock_max, shift, pitch_mm=pitch_mm
     )
     # Support material below part bottom down to vise base so clamp base remains intact
     z_target = np.maximum(z_part_raw, part_min[2])
-    # Preserve through-holes extending to part_min[2]: where z_part_raw <= stock_min[2] + 1e-3, hole goes to part_min[2] - 0.5
-    through_cells = z_part_raw <= (stock_min[2] + 1e-3)
-    z_target[through_cells] = max(stock_min[2], part_min[2] - 0.5)
+    # Preserve through-holes extending to part_min[2]: where z_part_raw <= prov_stock_min[2] + 1e-3, hole goes to part_min[2] - 0.5
+    through_cells = z_part_raw <= (prov_stock_min[2] + 1e-3)
+    z_target[through_cells] = part_min[2] - 0.5
 
     z_top_part = float(np.max(z_target))
     top_face_depth = max(0.0, 0.0 - z_top_part)
@@ -999,7 +1016,7 @@ def recognize_part_from_stl(
     border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
     has_ext_step = bool(np.mean(depressed[border_mask]) > 0.65)
     ext_step_z = z_top_part
-    boss_min_xy = (stock_min[0], stock_min[1])
+    boss_min_xy = (prov_stock_min[0], prov_stock_min[1])
     boss_max_xy = (stock_max[0], stock_max[1])
 
     interior_depressed = depressed.copy()
@@ -1149,6 +1166,32 @@ def recognize_part_from_stl(
         )
 
     holes.sort(key=lambda h: (round(h.diameter_mm, 3), h.center_xy_mm[0], h.center_xy_mm[1]))
+
+    # Size stock height lz so EVERY tool (including drill-point breakthrough & OMP40-2 side-web probe)
+    # maintains >= 0.050 in (1.27 mm; planned >= 1.60 mm) clearance above Kurt DX6 jaws & parallels!
+    stl_low_candidates: List[float] = [float(part_min[2]), -3.6]
+    for hl in holes:
+        stl_low_candidates.append(float(hl.z_bottom_mm) - 0.34 * float(hl.diameter_mm))
+        stl_low_candidates.append(float(hl.z_top_mm) - 0.52 * float(hl.diameter_mm))
+    lowest_stl_tool_z = min(stl_low_candidates)
+    req_stl_lz = max(
+        part_h + top_margin + grip_z + PLAN_VISE_CLEARANCE_MM,
+        grip_z - lowest_stl_tool_z + PLAN_VISE_CLEARANCE_MM,
+    )
+    lz = math.ceil(req_stl_lz * 2.0 - 1e-9) / 2.0
+    stock_min = (-0.5 * lx, -0.5 * ly, -lz)
+    z_target = np.maximum(z_target, stock_min[2])
+
+    _, vise_jaws = select_kurt_dx6_workholding(
+        stock_min,
+        stock_max,
+        part_min_mm=part_min,
+        part_max_mm=part_max,
+        vise_grip_z_mm=grip_z,
+        top_face_depth_mm=top_margin,
+        has_op2=False,
+    )
+
     return RecognizedFeatures(
         stock_min_mm=stock_min,
         stock_max_mm=stock_max,
@@ -1238,6 +1281,62 @@ class TAMPMultiToolResult:
     workholding: Dict[str, Any] = field(default_factory=dict)
     setup_sheet: Dict[str, Any] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    opt_probing_time_s: float = 0.0
+    min_vise_clearance_mm: float = 0.0
+
+
+def _inject_ots_tool_setting_ops(
+    ops: Sequence[PlannedOperationSpec],
+    eff_probing: ProbingConfig,
+) -> List[PlannedOperationSpec]:
+    """Insert an ``ots_tool_set`` operation right before the first cut of each unique cutting tool when opted in."""
+    if not (eff_probing.enabled and eff_probing.enable_tool_setter and eff_probing.probe_tools_in_program):
+        return [dataclasses.replace(op, op_index=i) for i, op in enumerate(ops, start=1)]
+
+    prb_tnum = int(eff_probing.spindle_probe.tool_number)
+    calibrated_tools: set[int] = {prb_tnum}
+    merged: List[PlannedOperationSpec] = []
+    for op in ops:
+        tnum = int(op.tool_number)
+        if (
+            op.op_kind not in ("wips_probe", "ots_tool_set")
+            and op.tool_record.entity_type != "probe"
+            and tnum not in calibrated_tools
+        ):
+            calibrated_tools.add(tnum)
+            ts_in = ToolSettingInput(
+                tool_number=tnum,
+                tool_label=op.tool_record.nominal_label,
+                entity_type=op.tool_record.entity_type,
+                diameter_mm=float(op.tool_record.diameter_mm),
+                stickout_mm=float(op.tool_assembly.holder_bottom_mm),
+                flutes=int(op.tool_record.flutes),
+                holder_label=op.holder_spec.description,
+            )
+            mode_id, mode_lbl = classify_ots_tool_mode(ts_in, eff_probing)
+            ots_rpm = 1800.0 if mode_id in ("ots_length_and_diameter", "ots_rotating_length") else 0.0
+            merged.append(
+                PlannedOperationSpec(
+                    op_index=len(merged) + 1,
+                    op_id=f"s{op.setup_index}_ots_t{tnum}",
+                    op_kind="ots_tool_set",
+                    tool_number=tnum,
+                    tool_record=op.tool_record,
+                    holder_spec=op.holder_spec,
+                    tool_assembly=op.tool_assembly,
+                    spindle_rpm=ots_rpm,
+                    base_feed_mm_s=15.0,
+                    target_hex_mm=0.0,
+                    doc_mm=0.0,
+                    woc_mm=0.0,
+                    notes=f"{op.work_offset} {eff_probing.tool_setter.label} — {mode_lbl} ({op.tool_record.nominal_label})",
+                    setup_index=op.setup_index,
+                    work_offset=op.work_offset,
+                )
+            )
+        merged.append(op)
+
+    return [dataclasses.replace(op, op_index=i) for i, op in enumerate(merged, start=1)]
 
 
 def _build_holemaking_motion_plan(
@@ -1903,7 +2002,7 @@ def _plan_arbitrary_cad_operations(
         if eff_probing.enabled and eff_probing.enable_spindle_wcs_probe and eff_probing.probe_after_flip:
             _add_probe_op(2, "G55")
 
-        hat_depth = max(0.5, float(features.vise_grip_z_mm))
+        hat_depth = round(max(0.5, float(features.part_min_mm[2] - features.stock_min_mm[2])), 4)
         face_mill_op2 = face_cands[0] if (span_xy_min >= 42.0 and face_cands) else None
         hat_tool = face_mill_op2 if face_mill_op2 is not None else t_rough
         tnum_h2, hld_h2, asm_h2 = _assign_tnum(hat_tool)
@@ -1977,7 +2076,7 @@ def _plan_arbitrary_cad_operations(
         _add_hole_and_chamfer_ops(2, "G55", features.brep_op2_holes, features.brep_op2_chamfers, features.brep_op2_freeform)
 
     _ = atc_swap_time_s
-    return ops
+    return _inject_ots_tool_setting_ops(ops, eff_probing)
 
 
 def plan_tamp_operations(
@@ -2045,6 +2144,8 @@ def plan_tamp_operations(
     tool_num_map: Dict[str, int] = {}
     prb_tnum = int(eff_probing.spindle_probe.tool_number)
 
+    min_shop_stickout = float(features.stock_max_mm[2] - features.stock_min_mm[2]) + 6.0
+
     def _assign_tnum(rec: CatalogToolRecord) -> Tuple[int, HolderSpec, C.ToolAssembly]:
         if rec.entity_type == "probe":
             tnum = prb_tnum
@@ -2057,11 +2158,12 @@ def plan_tamp_operations(
             tnum = tool_num_map[rec.tool_id]
         hld = library.select_holder_for_tool(rec, taper="BT30")
         asm = rec.to_tool_assembly(tnum, holder=hld)
-        if rec.entity_type == "probe":
-            asm = dataclasses.replace(
-                asm,
-                holder_bottom_mm=max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm)),
-            )
+        req_stick = (
+            max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
+            if rec.entity_type == "probe"
+            else max(float(asm.holder_bottom_mm), min_shop_stickout)
+        )
+        asm = dataclasses.replace(asm, holder_bottom_mm=req_stick)
         return tnum, hld, asm
 
     # STEP 1: Haas WIPS-R / Renishaw OMP40-2 Initial Stock & Top Z0 WCS Probing (G54)
@@ -2373,7 +2475,7 @@ def plan_tamp_operations(
                 )
             )
 
-    return ops
+    return _inject_ots_tool_setting_ops(ops, eff_probing)
 
 
 def _build_milling_op_bundle(
@@ -2523,6 +2625,7 @@ def _serialize_multitool_variant_for_viewer(
     total_eng_t = 0.0
     total_air_t = 0.0
     total_rap_t = 0.0
+    total_probe_t = 0.0
     total_rem_v = 0.0
     opt_hex_t = 0.0
     hex_w_sum = 0.0
@@ -2554,7 +2657,7 @@ def _serialize_multitool_variant_for_viewer(
     for op, plan in ops_and_plans:
         z_active = z_stock_op2 if op.setup_index >= 2 else z_stock_op1
         r_cut = float(op.tool_assembly.cutter_radius_mm)
-        is_probe = op.op_kind == "wips_probe" or op.tool_record.entity_type == "probe"
+        is_probe = op.op_kind in ("wips_probe", "ots_tool_set") or op.tool_record.entity_type == "probe"
 
         if prev_tool is not None and prev_tool != op.tool_number:
             p_safe = plan.initial_state.position_mm
@@ -2619,8 +2722,12 @@ def _serialize_multitool_variant_for_viewer(
             t1_v = round(cum_t + dur, 5)
 
             if seg.kind == C.SegmentKind.RAPID or ln <= 1e-8 or is_probe:
-                total_rap_t += dur if (seg.kind == C.SegmentKind.RAPID or is_probe) else 0.0
-                total_air_t += 0.0 if (seg.kind == C.SegmentKind.RAPID or is_probe) else dur
+                if is_probe:
+                    total_probe_t += dur
+                elif seg.kind == C.SegmentKind.RAPID:
+                    total_rap_t += dur
+                else:
+                    total_air_t += dur
                 segs_json.append(
                     {
                         "id": sid_global,
@@ -2734,9 +2841,11 @@ def _serialize_multitool_variant_for_viewer(
             "engaged_time_s": round(total_eng_t, 4),
             "air_cut_time_s": round(total_air_t, 4),
             "rapid_time_s": round(total_rap_t, 4),
+            "probing_time_s": round(total_probe_t, 4),
             "engaged_pct": round(100.0 * total_eng_t / denom_t, 2),
             "air_cut_pct": round(100.0 * total_air_t / denom_t, 2),
             "rapid_pct": round(100.0 * total_rap_t / denom_t, 2),
+            "probing_pct": round(100.0 * total_probe_t / denom_t, 2),
             "removed_volume_mm3": round(total_rem_v, 2),
             "mean_ae_pct": round(ae_w_sum / denom_e, 2) if total_eng_t > 1e-6 else 0.0,
             "mean_hex_mm": round(hex_w_sum / denom_e, 5) if total_eng_t > 1e-6 else 0.0,
@@ -2772,38 +2881,126 @@ def _audit_multitool_safety(
     rapid_collision = False
     holder_collision = False
     vise_collision = False
+    min_vise_clear = float("inf")
+    min_clear_req = MIN_VISE_TOOL_CLEARANCE_MM - 1e-3  # 0.050 in = 1.27 mm
+
+    # Construct Setup 1 Kurt DX6 hard-jaw + parallel AABBs and Setup 2 soft-jaw AABBs
+    s1_vise_zones: List[ViseJawZone] = list(features.vise_jaws)
+    par_t = KURT_DX6_PARALLEL_THICKNESS_MM
+    for jaw in features.vise_jaws:
+        jw_x = jaw.max_mm[0] - jaw.min_mm[0]
+        jw_y = jaw.max_mm[1] - jaw.min_mm[1]
+        if jw_y < jw_x:
+            if jaw.max_mm[1] <= 0.0:
+                s1_vise_zones.append(
+                    ViseJawZone(
+                        label="Kurt DX6 Parallel (-Y)",
+                        min_mm=(jaw.min_mm[0], jaw.max_mm[1], jaw.min_mm[2]),
+                        max_mm=(jaw.max_mm[0], jaw.max_mm[1] + par_t, float(z_min_stock)),
+                    )
+                )
+            else:
+                s1_vise_zones.append(
+                    ViseJawZone(
+                        label="Kurt DX6 Parallel (+Y)",
+                        min_mm=(jaw.min_mm[0], jaw.min_mm[1] - par_t, jaw.min_mm[2]),
+                        max_mm=(jaw.max_mm[0], jaw.min_mm[1], float(z_min_stock)),
+                    )
+                )
+        else:
+            if jaw.max_mm[0] <= 0.0:
+                s1_vise_zones.append(
+                    ViseJawZone(
+                        label="Kurt DX6 Parallel (-X)",
+                        min_mm=(jaw.max_mm[0], jaw.min_mm[1], jaw.min_mm[2]),
+                        max_mm=(jaw.max_mm[0] + par_t, jaw.max_mm[1], float(z_min_stock)),
+                    )
+                )
+            else:
+                s1_vise_zones.append(
+                    ViseJawZone(
+                        label="Kurt DX6 Parallel (+X)",
+                        min_mm=(jaw.min_mm[0] - par_t, jaw.min_mm[1], jaw.min_mm[2]),
+                        max_mm=(jaw.min_mm[0], jaw.max_mm[1], float(z_min_stock)),
+                    )
+                )
+
+    s2_vise_zones: List[ViseJawZone] = []
+    if op2_jaw_top_z_mm is not None:
+        lx_s = float(features.stock_max_mm[0] - features.stock_min_mm[0])
+        ly_s = float(features.stock_max_mm[1] - features.stock_min_mm[1])
+        half_jw = 0.5 * KURT_DX6_JAW_WIDTH_MM
+        sj_t = KURT_DX6_SOFT_JAW_THICKNESS_MM
+        bed_z2 = float(op2_jaw_top_z_mm) - KURT_DX6_JAW_HEIGHT_MM
+        if ly_s > KURT_DX6_MAX_OPENING_STD_MM and lx_s <= KURT_DX6_MAX_OPENING_STD_MM:
+            sp_min, sp_max = float(features.part_min_mm[0]), float(features.part_max_mm[0])
+            s2_vise_zones.append(
+                ViseJawZone("G55 Soft Jaw (-X)", (sp_min - sj_t, -half_jw, bed_z2), (sp_min, half_jw, float(op2_jaw_top_z_mm)))
+            )
+            s2_vise_zones.append(
+                ViseJawZone("G55 Soft Jaw (+X)", (sp_max, -half_jw, bed_z2), (sp_max + sj_t, half_jw, float(op2_jaw_top_z_mm)))
+            )
+        else:
+            sp_min, sp_max = -float(features.part_max_mm[1]), -float(features.part_min_mm[1])
+            s2_vise_zones.append(
+                ViseJawZone("G55 Soft Jaw (-Y)", (-half_jw, sp_min - sj_t, bed_z2), (half_jw, sp_min, float(op2_jaw_top_z_mm)))
+            )
+            s2_vise_zones.append(
+                ViseJawZone("G55 Soft Jaw (+Y)", (-half_jw, sp_max, bed_z2), (half_jw, sp_max + sj_t, float(op2_jaw_top_z_mm)))
+            )
+
+    def _check_segment_vise_clearance(
+        pa_pt: Tuple[float, float, float],
+        pb_pt: Tuple[float, float, float],
+        zones: Sequence[ViseJawZone],
+        rad_cut: float,
+        rad_hld: float,
+        hld_bot: float,
+    ) -> None:
+        nonlocal vise_collision, min_vise_clear
+        if not zones:
+            return
+        seg_len = math.dist(pa_pt, pb_pt)
+        n_steps = max(2, min(64, int(math.ceil(seg_len / 2.0)) + 1))
+        for k_st in range(n_steps):
+            alpha = k_st / float(n_steps - 1)
+            px = pa_pt[0] + alpha * (pb_pt[0] - pa_pt[0])
+            py = pa_pt[1] + alpha * (pb_pt[1] - pa_pt[1])
+            pz = pa_pt[2] + alpha * (pb_pt[2] - pa_pt[2])
+            for jaw in zones:
+                dx = max(jaw.min_mm[0] - px, 0.0, px - jaw.max_mm[0])
+                dy = max(jaw.min_mm[1] - py, 0.0, py - jaw.max_mm[1])
+                d_horiz = math.hypot(dx, dy)
+                d_xy_c = max(0.0, d_horiz - rad_cut)
+                d_z_c = max(0.0, pz - jaw.max_mm[2])
+                clr_c = math.hypot(d_xy_c, d_z_c)
+                if pz < jaw.max_mm[2] and d_horiz < rad_cut:
+                    clr_c = -min(rad_cut - d_horiz, jaw.max_mm[2] - pz)
+                if clr_c < min_vise_clear:
+                    min_vise_clear = clr_c
+                if clr_c < min_clear_req:
+                    vise_collision = True
+
+                pz_h = pz + hld_bot
+                d_xy_h = max(0.0, d_horiz - rad_hld)
+                d_z_h = max(0.0, pz_h - jaw.max_mm[2])
+                clr_h = math.hypot(d_xy_h, d_z_h)
+                if pz_h < jaw.max_mm[2] and d_horiz < rad_hld:
+                    clr_h = -min(rad_hld - d_horiz, jaw.max_mm[2] - pz_h)
+                if clr_h < min_vise_clear:
+                    min_vise_clear = clr_h
+                if clr_h < min_clear_req:
+                    vise_collision = True
 
     for op, plan in ops_and_plans:
         r_cut = float(op.tool_assembly.cutter_radius_mm)
         r_hld = float(op.tool_assembly.holder_radius_mm)
         h_bot = float(op.tool_assembly.holder_bottom_mm)
+        active_zones = s2_vise_zones if op.setup_index >= 2 else s1_vise_zones
 
-        if op.op_kind == "wips_probe" or op.tool_record.entity_type == "probe":
+        if op.op_kind in ("wips_probe", "ots_tool_set") or op.tool_record.entity_type == "probe":
             for seg in plan.segments:
-                pa, pb = seg.start_mm, seg.end_mm
-                for alpha in (0.0, 0.5, 1.0):
-                    px = pa[0] + alpha * (pb[0] - pa[0])
-                    py = pa[1] + alpha * (pb[1] - pa[1])
-                    pz = pa[2] + alpha * (pb[2] - pa[2])
-                    if op.setup_index == 1:
-                        for jaw in features.vise_jaws:
-                            dx = max(jaw.min_mm[0] - px, 0.0, px - jaw.max_mm[0])
-                            dy = max(jaw.min_mm[1] - py, 0.0, py - jaw.max_mm[1])
-                            if pz < jaw.max_mm[2] + 0.15 and math.hypot(dx, dy) < r_cut + 0.15:
-                                vise_collision = True
-                            if pz + h_bot < jaw.max_mm[2] + 0.15 and math.hypot(dx, dy) < r_hld + 0.15:
-                                vise_collision = True
-                    elif op2_jaw_top_z_mm is not None:
-                        outside_xy = (
-                            px < features.stock_min_mm[0] - 0.10
-                            or px > features.stock_max_mm[0] + 0.10
-                            or py < features.stock_min_mm[1] - 0.10
-                            or py > features.stock_max_mm[1] + 0.10
-                        )
-                        if outside_xy and pz < op2_jaw_top_z_mm + 0.15:
-                            vise_collision = True
-                        if outside_xy and pz + h_bot < op2_jaw_top_z_mm + 0.15:
-                            vise_collision = True
+                _check_segment_vise_clearance(seg.start_mm, seg.end_mm, active_zones, r_cut, r_hld, h_bot)
             continue
 
         z_active = z_stock_op2 if op.setup_index >= 2 else z_stock_op1
@@ -2816,18 +3013,7 @@ def _audit_multitool_safety(
 
         for seg in plan.segments:
             pa, pb = seg.start_mm, seg.end_mm
-            if op.setup_index == 1:
-                for alpha in (0.0, 0.5, 1.0):
-                    px = pa[0] + alpha * (pb[0] - pa[0])
-                    py = pa[1] + alpha * (pb[1] - pa[1])
-                    pz = pa[2] + alpha * (pb[2] - pa[2])
-                    for jaw in features.vise_jaws:
-                        dx = max(jaw.min_mm[0] - px, 0.0, px - jaw.max_mm[0])
-                        dy = max(jaw.min_mm[1] - py, 0.0, py - jaw.max_mm[1])
-                        if pz < jaw.max_mm[2] + 0.15 and math.hypot(dx, dy) < r_cut + 0.15:
-                            vise_collision = True
-                        if pz + h_bot < jaw.max_mm[2] + 0.15 and math.hypot(dx, dy) < r_hld + 0.15:
-                            vise_collision = True
+            _check_segment_vise_clearance(pa, pb, active_zones, r_cut, r_hld, h_bot)
 
             if seg.kind == C.SegmentKind.RAPID:
                 if not is_sub_bore_op:
@@ -2882,10 +3068,13 @@ def _audit_multitool_safety(
     res_depth = np.maximum(0.0, z_stock_op1 - features.z_target_grid_mm - 0.05)
     res_mm3 = float(np.sum(res_depth[flat_mask])) * cell_area
 
+    eff_min_clear = 999.0 if not math.isfinite(min_vise_clear) else round(float(min_vise_clear), 4)
     return {
         "gouge_volume_mm3": round(gouge_mm3, 4),
         "residual_volume_mm3": round(res_mm3, 4),
         "vise_collision": vise_collision,
+        "min_vise_clearance_mm": eff_min_clear,
+        "min_vise_clearance_in": round(eff_min_clear / 25.4, 5),
         "holder_collision": holder_collision,
         "rapid_collision": rapid_collision,
         "safety_pass": (
@@ -3057,12 +3246,13 @@ def execute_tamp_pipeline(
     opt_seq: List[Tuple[PlannedOperationSpec, C.MotionPlan]] = []
     per_op_metrics: List[Dict[str, Any]] = []
 
+    carrier_hat_mm = round(max(0.5, float(features.part_min_mm[2] - features.stock_min_mm[2])), 4)
     z_ipw_op1 = np.full_like(features.z_target_grid_mm, float(features.stock_max_mm[2]))
     z_ipw_op2 = np.full_like(features.z_target_grid_mm, float(features.stock_max_mm[2]))
     z_tgt_op2 = (
         features.op2_z_target_grid_mm
         if features.op2_z_target_grid_mm is not None
-        else np.full_like(features.z_target_grid_mm, -float(features.vise_grip_z_mm))
+        else np.full_like(features.z_target_grid_mm, -carrier_hat_mm)
     )
     pitch = float(features.xs_mm[1] - features.xs_mm[0])
 
@@ -3086,6 +3276,50 @@ def execute_tamp_pipeline(
             same_seq.append((op, pr_plan))
             opt_seq.append((op, pr_plan))
             t_op = sum(s.duration_s for s in pr_plan.segments)
+            per_op_metrics.append(
+                {
+                    "op_id": op.op_id,
+                    "op_kind": op.op_kind,
+                    "setup_index": op.setup_index,
+                    "work_offset": op.work_offset,
+                    "tool_number": op.tool_number,
+                    "tool_label": op.tool_record.nominal_label,
+                    "naive_time_s": round(t_op, 3),
+                    "same_speed_time_s": round(t_op, 3),
+                    "opt_chipload_time_s": round(t_op, 3),
+                    "max_xy_shift_mm": 0.0,
+                }
+            )
+            continue
+
+        if op.op_kind == "ots_tool_set":
+            ots_pos = compute_ots_table_position_mm(
+                features.stock_min_mm,
+                features.stock_max_mm,
+                wh_planned,
+                setup_index=op.setup_index,
+                stylus_disc_diameter_mm=eff_probing.tool_setter.stylus_disc_diameter_mm,
+            )
+            ts_in = ToolSettingInput(
+                tool_number=op.tool_number,
+                tool_label=op.tool_record.nominal_label,
+                entity_type=op.tool_record.entity_type,
+                diameter_mm=float(op.tool_record.diameter_mm),
+                stickout_mm=float(op.tool_assembly.holder_bottom_mm),
+                flutes=int(op.tool_record.flutes),
+                holder_label=op.holder_spec.description,
+            )
+            ots_plan = build_ots_tool_setting_motion_plan(
+                ots_pos,
+                tool=ts_in,
+                config=eff_probing,
+                z_safe_mm=10.0,
+                touch_feed_mm_s=max(8.0, float(op.base_feed_mm_s)),
+            )
+            naive_seq.append((op, ots_plan))
+            same_seq.append((op, ots_plan))
+            opt_seq.append((op, ots_plan))
+            t_op = sum(s.duration_s for s in ots_plan.segments)
             per_op_metrics.append(
                 {
                     "op_id": op.op_id,
@@ -3192,6 +3426,15 @@ def execute_tamp_pipeline(
             continue
 
         if op.op_kind in ("countersink", "chamfer_contour", "thread_mill"):
+            jaw_ceil_spec: Optional[float] = (
+                (jaw_top_s2_mm + PLAN_VISE_CLEARANCE_MM)
+                if (op.setup_index >= 2 and jaw_top_s2_mm is not None)
+                else (
+                    max(float(j.max_mm[2]) for j in features.vise_jaws) + PLAN_VISE_CLEARANCE_MM
+                    if (op.setup_index == 1 and features.vise_jaws)
+                    else None
+                )
+            )
             if op.op_kind == "countersink":
                 spec_plan = build_countersink_motion_plan(
                     op.brep_holes_spec,
@@ -3208,6 +3451,7 @@ def execute_tamp_pipeline(
                     op.tool_record.diameter_mm,
                     op.tool_record.tip_angle_deg,
                     base_feed_mm_s=op.base_feed_mm_s,
+                    z_min_clamp_mm=jaw_ceil_spec,
                 )
             else:
                 spec_plan = build_thread_mill_motion_plan(
@@ -3248,17 +3492,23 @@ def execute_tamp_pipeline(
             "helical_bore",
         ):
             naive_override: Optional[C.MotionPlan] = None
-            jaw_ceil_op1: Optional[float] = (
-                max(float(j.max_mm[2]) for j in features.vise_jaws) + 0.35
-                if (op.setup_index == 1 and features.vise_jaws)
-                else None
+            jaw_ceil_active: Optional[float] = (
+                (jaw_top_s2_mm + PLAN_VISE_CLEARANCE_MM)
+                if (op.setup_index >= 2 and jaw_top_s2_mm is not None)
+                else (
+                    max(float(j.max_mm[2]) for j in features.vise_jaws) + PLAN_VISE_CLEARANCE_MM
+                    if (op.setup_index == 1 and features.vise_jaws)
+                    else None
+                )
             )
             if op.op_kind in ("facing", "op2_hat_facing"):
                 z_face_tgt = (
-                    -float(features.vise_grip_z_mm)
+                    -carrier_hat_mm
                     if op.op_kind == "op2_hat_facing"
                     else (0.0 - float(features.top_face_depth_mm))
                 )
+                if jaw_ceil_active is not None:
+                    z_face_tgt = max(z_face_tgt, jaw_ceil_active)
                 nom_p = build_facing_motion_plan(
                     features.stock_min_mm,
                     features.stock_max_mm,
@@ -3272,13 +3522,13 @@ def execute_tamp_pipeline(
                 r_opt_dex = r_cut
             elif op.op_kind in ("levelset_rough", "levelset_rest_finish", "op2_levelset_rough"):
                 z_top_st = (
-                    -float(features.vise_grip_z_mm)
+                    -carrier_hat_mm
                     if op.setup_index >= 2
                     else (0.0 - float(features.top_face_depth_mm))
                 )
                 z_bot_lim = float(np.min(z_tgt_active)) if op.setup_index >= 2 else float(features.part_min_mm[2])
-                if jaw_ceil_op1 is not None:
-                    z_bot_lim = max(z_bot_lim, jaw_ceil_op1)
+                if jaw_ceil_active is not None:
+                    z_bot_lim = max(z_bot_lim, jaw_ceil_active)
                 nom_p = build_levelset_clearing_motion_plan(
                     features.xs_mm,
                     features.ys_mm,
@@ -3329,7 +3579,7 @@ def execute_tamp_pipeline(
                     stepover_mm=op.woc_mm,
                     base_feed_mm_s=op.base_feed_mm_s,
                     z_ipw=z_active,
-                    z_min_clamp_mm=jaw_ceil_op1,
+                    z_min_clamp_mm=jaw_ceil_active,
                 )
                 r_opt_dex = max(0.35, 0.16 * r_cut) if op.tool_record.entity_type == "ball end mill" else r_cut
             else:
@@ -3338,7 +3588,7 @@ def execute_tamp_pipeline(
                         b_xy,
                         b_d,
                         max(float(b_zt), _local_ipw_max(b_xy[0], b_xy[1], 0.5 * b_d + 0.5 * pitch) + 0.20),
-                        max(float(b_zb), jaw_ceil_op1) if jaw_ceil_op1 is not None else float(b_zb),
+                        max(float(b_zb), jaw_ceil_active) if jaw_ceil_active is not None else float(b_zb),
                     )
                     for b_xy, b_d, b_zt, b_zb in op.bores_spec
                 ]
@@ -3606,6 +3856,8 @@ def execute_tamp_pipeline(
         "probing_enabled": bool(eff_probing.enabled),
         "probing_profile": eff_probing.profile_id,
         "probing_package": setup_sheet_dict["probe_package"]["package_label"] if eff_probing.enabled else "Manual WCS / Offsets",
+        "min_vise_clearance_mm": float(audit["min_vise_clearance_mm"]),
+        "min_vise_clearance_in": float(audit["min_vise_clearance_in"]),
         "part_dims_mm": list(part_dims),
         "stock_dims_mm": [round(d, 2) for d in stock_dims],
         "bbox_mm_str": f"{part_dims[0]:.1f} × {part_dims[1]:.1f} × {part_dims[2]:.1f} mm",
@@ -3658,6 +3910,8 @@ def execute_tamp_pipeline(
         workholding=workholding_spec,
         setup_sheet=setup_sheet_dict,
         warnings=warnings_list,
+        opt_probing_time_s=float(v_opt["engagement"].get("probing_time_s", 0.0)),
+        min_vise_clearance_mm=float(audit["min_vise_clearance_mm"]),
     )
 
 

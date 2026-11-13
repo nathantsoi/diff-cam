@@ -636,7 +636,15 @@ def run_exp6_multitool_tamp() -> Dict[str, Any]:
 
         # Write viewer case JSON
         pck0 = feats.pockets[0] if feats.pockets else PocketBlueprint((-10.0, -8.0), (10.0, 8.0), -3.0)
-        t_primary = res.operations[0].tool_assembly
+        first_cut_op = next(
+            (
+                op
+                for op in res.operations
+                if op.op_kind not in ("wips_probe", "ots_tool_set") and op.tool_record.entity_type != "probe"
+            ),
+            res.operations[0],
+        )
+        t_primary = first_cut_op.tool_assembly
         nom_s = res.naive_total_time_s
         haas_url = f"/downloads/haas/{nc_name}"
         viewer_vars = [
@@ -672,14 +680,38 @@ def run_exp6_multitool_tamp() -> Dict[str, Any]:
             ),
         ]
 
+        ops_table = [
+            {
+                "op_index": op.op_index,
+                "op_id": op.op_id,
+                "op_kind": op.op_kind,
+                "setup_index": op.setup_index,
+                "work_offset": op.work_offset,
+                "tool_number": op.tool_number,
+                "tool_id": op.tool_record.tool_id,
+                "tool_label": op.tool_record.nominal_label,
+                "holder_label": op.holder_spec.description,
+                "spindle_rpm": round(op.spindle_rpm, 1),
+                "base_feed_mm_s": round(op.base_feed_mm_s, 3),
+                "target_hex_mm": round(op.target_hex_mm, 5),
+                "notes": op.notes,
+            }
+            for op in res.operations
+        ]
+
         case_json = {
             "schema": "diffcam-viewer-case/3",
             "case_id": bp.part_id,
+            "part_title": bp.title,
+            "source_cad_id": bp.part_id,
+            "can_replan": True,
+            "is_arbitrary_cad": True,
+            "default_path_color": "tool_number",
             "family": f"tamp_multitool_{res.unique_tools_used}T",
             "split": "tamp",
             "stock_material_id": mat_id,
-            "nominal_doc_mm": round(float(res.operations[0].doc_mm), 3),
-            "nominal_woc_mm": round(float(res.operations[0].woc_mm), 3),
+            "nominal_doc_mm": round(float(first_cut_op.doc_mm), 3),
+            "nominal_woc_mm": round(float(first_cut_op.woc_mm), 3),
             "max_accel_mm_s2": 150.0,
             "rapid_mm_s": 100.0,
             "stock_min_mm": list(feats.stock_min_mm),
@@ -692,7 +724,7 @@ def run_exp6_multitool_tamp() -> Dict[str, Any]:
                 for (ix0, iy0), (ix1, iy1) in pck0.islands_xy_mm
             ],
             "tool": {
-                "tool_number": 1,
+                "tool_number": first_cut_op.tool_number,
                 "cutter_radius_mm": t_primary.cutter_radius_mm,
                 "diameter_mm": 2.0 * t_primary.cutter_radius_mm,
                 "flute_length_mm": t_primary.flute_length_mm,
@@ -701,6 +733,11 @@ def run_exp6_multitool_tamp() -> Dict[str, Any]:
                 "holder_bottom_mm": t_primary.holder_bottom_mm,
                 "holder_height_mm": t_primary.holder_height_mm,
             },
+            "tools_table": res.tools_table,
+            "operations_table": ops_table,
+            "workholding": res.workholding,
+            "setup_sheet": res.setup_sheet,
+            "gcode_by_dialect": res.gcode_by_dialect,
             "target_stl_url": f"/data/meshes/{bp.part_id}_target.stl",
             "rustcnc_download_url": haas_url,
             "variants": viewer_vars,
@@ -736,6 +773,9 @@ def run_exp6_multitool_tamp() -> Dict[str, Any]:
         manifest_tamp_entries.append(
             {
                 "case_id": bp.part_id,
+                "part_title": bp.title,
+                "source_cad_id": bp.part_id,
+                "can_replan": True,
                 "family": f"tamp_multitool_{res.unique_tools_used}T",
                 "split": "tamp",
                 "nominal_cycle_time_s": res.naive_total_time_s,
