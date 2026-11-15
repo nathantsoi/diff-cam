@@ -728,8 +728,8 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
             )
         )
 
-    # 4. ANSI Fractional (1/64" .. 3/4" in 1/64" steps = 46) + Number (#1..#60) + Letter (A..Z) Twist Drills
-    for n64 in range(3, 49):
+    # 4. ANSI Fractional (1/64" .. 3/4" in 1/64" steps = 48) + Number (#1..#80) + Letter (A..Z) Twist Drills
+    for n64 in range(1, 49):
         d_in = n64 / 64.0
         d_mm = round(d_in * INCH_MM, 4)
         fl_len = round(max(8.0, 4.5 * d_mm), 2)
@@ -760,7 +760,7 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
             )
         )
 
-    # Standard ANSI B94.11M Wire Gauge #1..#60 diameters (inches)
+    # Standard ANSI B94.11M Wire Gauge #1..#80 diameters (inches)
     ansi_wire_in = [
         0.2280, 0.2210, 0.2130, 0.2090, 0.2055, 0.2040, 0.2010, 0.1990, 0.1960, 0.1935,
         0.1910, 0.1890, 0.1850, 0.1820, 0.1800, 0.1770, 0.1730, 0.1695, 0.1660, 0.1610,
@@ -768,6 +768,8 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
         0.1200, 0.1160, 0.1130, 0.1110, 0.1100, 0.1065, 0.1040, 0.1015, 0.0995, 0.0980,
         0.0960, 0.0935, 0.0890, 0.0860, 0.0820, 0.0810, 0.0785, 0.0760, 0.0730, 0.0700,
         0.0670, 0.0635, 0.0595, 0.0550, 0.0520, 0.0465, 0.0430, 0.0420, 0.0410, 0.0400,
+        0.0390, 0.0380, 0.0370, 0.0360, 0.0350, 0.0330, 0.0320, 0.0310, 0.0292, 0.0280,
+        0.0260, 0.0250, 0.0240, 0.0225, 0.0210, 0.0200, 0.0180, 0.0160, 0.0145, 0.0135,
     ]
     for gauge_num, d_in in enumerate(ansi_wire_in, start=1):
         d_mm = round(d_in * INCH_MM, 4)
@@ -1292,13 +1294,23 @@ def tool_record_to_viewer_dict(
     }
 
 
+EXACT_DRILL_MATCH_TOL_MM = 0.0127  # 0.0005 in
+
+_US_ALL_DRILL_IDS: Tuple[str, ...] = (
+    tuple(f"hole_in_drill_{n64}_64" for n64 in range(1, 49))
+    + tuple(f"hole_in_drill_num_{g:02d}" for g in range(1, 81))
+    + tuple(f"hole_in_drill_carbide_num_{g:02d}" for g in (3, 7, 19, 21, 25, 29, 36, 43))
+    + tuple(f"hole_in_drill_ltr_{ltr}" for ltr in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+)
+
 _STARTER_CRIB_PRESETS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
     (
         "us_haas_10t",
-        'US Haas Mini Mill Crib (12 Tools, Inch)',
+        'US Haas Mini Mill Crib (Fractional / #1-#80 / A-Z Drills, Inch)',
         "inches",
         'Shop-ready US Imperial Haas Mini Mill magazine: 2" Face Mill, 1/2"-1/8" Flat End Mills, '
-        '1/4" Ball Mill, 3/8" 90° Chamfer & Spot, #21/#7/1/4" Carbide Drills, and 1/4-20 Thread Mill.',
+        '1/4" Ball Mill, 3/8" 90° Chamfer & Spot, all Fractional (1/64"-3/4"), Number (#1-#80), '
+        'Letter (A-Z) Drills, and 1/4-20 Thread Mill.',
         (
             "mill_in_face_mill_2",
             "mill_in_flat_1_2",
@@ -1308,9 +1320,7 @@ _STARTER_CRIB_PRESETS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = 
             "mill_in_ball_1_4",
             "mill_in_chamfer_mill_3_8",
             "hole_in_spot_3_8_90deg",
-            "hole_in_drill_carbide_num_21",
-            "hole_in_drill_carbide_num_07",
-            "hole_in_drill_16_64",
+            *_US_ALL_DRILL_IDS,
             "mill_in_thread_1_4_20",
         ),
     ),
@@ -1627,11 +1637,11 @@ class StandardToolLibrary:
         ]
         if not matches:
             return None
-        # Prefer coated carbide over cobalt HSS, exact diameter match, and preferred unit system on ties
+        # Prefer exact diameter match first, then coated carbide over cobalt HSS, then preferred unit system
         matches.sort(
             key=lambda t: (
-                0 if t.tool_material_id == "carbide_coated" else 1,
                 round(abs(t.diameter_mm - hole_diameter_mm), 4),
+                0 if t.tool_material_id == "carbide_coated" else 1,
                 0 if (pref_unit is None or t.unit_system == pref_unit) else 1,
             )
         )
@@ -1798,17 +1808,53 @@ class StandardToolLibrary:
             res = _find_for_unit(None)
         return res
 
+    def find_closest_drill(
+        self,
+        hole_diameter_mm: float,
+        hole_depth_mm: float = 0.0,
+    ) -> Optional[CatalogToolRecord]:
+        """Return the closest available twist drill in diameter (with sufficient reach when possible)."""
+        drills = [
+            t
+            for t in self.tools
+            if t.entity_type == "drill"
+            and t.flute_length_mm + 1e-6 >= hole_depth_mm
+        ]
+        if not drills:
+            drills = [t for t in self.tools if t.entity_type == "drill"]
+        if not drills:
+            return None
+        pref_unit = self.preferred_unit_system
+        drills.sort(
+            key=lambda t: (
+                round(abs(t.diameter_mm - hole_diameter_mm), 5),
+                0 if t.tool_material_id == "carbide_coated" else 1,
+                0 if (pref_unit is None or t.unit_system == pref_unit) else 1,
+            )
+        )
+        return drills[0]
+
     def match_closest_available_drill_or_mill(
         self,
         hole_diameter_mm: float,
         hole_depth_mm: float,
+        *,
+        drill_tol_mm: float = 0.12,
+        allow_helical_bore_for_drillable: bool = False,
     ) -> Tuple[Optional[CatalogToolRecord], str]:
-        """Match an exact twist drill, or fall back to helical endmill boring or largest pilot drill."""
-        exact = self.match_drill(hole_diameter_mm, hole_depth_mm, tol_mm=0.12)
+        """Match an exact/tolerant twist drill; only helically bore holes beyond twist-drill range or in drill-free cribs."""
+        tol_eff = max(0.0, float(drill_tol_mm))
+        exact = self.match_drill(hole_diameter_mm, hole_depth_mm, tol_mm=tol_eff)
         if exact is not None:
             return exact, "drill"
 
-        # Helical interpolation with an available flat end mill (diameter <= hole_diameter_mm - 0.3)
+        avail_drills = [t for t in self.tools if t.entity_type == "drill"]
+        max_drill_d = max((t.diameter_mm for t in avail_drills), default=0.0)
+        in_twist_drill_range = bool(avail_drills) and (hole_diameter_mm <= max_drill_d + max(tol_eff, 0.25))
+        if in_twist_drill_range and not allow_helical_bore_for_drillable:
+            return None, "unmatched_drill"
+
+        # Helical interpolation with an available flat end mill (only for large bores or endmill-only cribs)
         max_mill_d = hole_diameter_mm - 0.3
         if max_mill_d >= 1.0:
             mill_cands = [

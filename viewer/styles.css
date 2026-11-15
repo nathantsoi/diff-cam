@@ -1597,3 +1597,328 @@ body {
   border: 1px solid rgba(57, 197, 207, 0.50);
   color: #76e3ea;
 }
+
+/* ------------------------------------------------------------------
+   Stock Size Controls (Physics Bar, Upload Modal, Setup Sheet Card)
+   ------------------------------------------------------------------ */
+
+.stock-bar-group {
+  min-width: 265px;
+  gap: 3px;
+}
+
+.stock-bar-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.stock-xyz-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stock-num-input {
+  width: 58px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: right;
+}
+
+.stock-num-input:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.stock-sep {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.stock-ref-inline {
+  font-family: var(--font-mono);
+  font-size: 9.8px;
+  color: var(--text-muted);
+}
+
+.stock-mode-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.2px;
+  font-weight: 700;
+  text-transform: uppercase;
+  background: rgba(56, 189, 248, 0.15);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.stock-mode-custom {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
+.btn-subtle {
+  background: rgba(148, 163, 184, 0.10);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: var(--text-muted);
+}
+
+.btn-subtle:hover:not(:disabled) {
+  color: var(--text-main);
+  border-color: rgba(148, 163, 184, 0.50);
+}
+
+.modal-stock-box {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.modal-stock-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modal-stock-header .field-label {
+  margin-right: auto;
+}
+
+.modal-stock-sub {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.modal-stock-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.setup-stock-card {
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: rgba(15, 23, 42, 0.55);
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-stock-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.setup-stock-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.modal-backdrop-elevated {
+  z-index: 65;
+}
+
+.drill-tol-card {
+  max-width: 560px;
+}
+
+.drill-tol-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.drill-tol-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.drill-tol-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(57, 197, 207, 0.16);
+  border: 1px solid rgba(57, 197, 207, 0.45);
+  color: #76e3ea;
+  font-weight: 700;
+  font-size: 10px;
+}
+
+.drill-tol-hole {
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.drill-tol-closest {
+  color: var(--text-muted);
+  margin-left: auto;
+}
+
+.drill-tol-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.btn-danger {
+  background: rgba(248, 81, 73, 0.16);
+  border-color: rgba(248, 81, 73, 0.65);
+  color: #ffa198;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(248, 81, 73, 0.28);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.btn-danger:disabled,
+.btn-danger-solid:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-danger-solid {
+  background: #da3633;
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background: var(--danger);
+}
+
+.uploaded-parts-box {
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.uploaded-parts-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uploaded-parts-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.uploaded-parts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.uploaded-part-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+}
+
+.uploaded-part-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.uploaded-part-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.uploaded-part-title {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text-main);
+}
+
+.uploaded-part-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.uploaded-part-active-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(57, 197, 207, 0.16);
+  border: 1px solid rgba(57, 197, 207, 0.45);
+  color: #76e3ea;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.uploaded-part-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.delete-part-card {
+  max-width: 480px;
+}
+
+.delete-part-summary {
+  padding: 9px 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-main);
+  word-break: break-word;
+}

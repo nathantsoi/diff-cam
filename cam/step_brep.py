@@ -842,12 +842,105 @@ def _clean_polygon_2d_and_idx(poly: np.ndarray, orig_idx: np.ndarray, eps: float
     return np.asarray(keep_p, dtype=np.float64), np.asarray(keep_i, dtype=np.int64)
 
 
+def _ccw_angle_2d(v_from: np.ndarray, v_to: np.ndarray) -> float:
+    """Return counter-clockwise angle in ``[0, 2*pi)`` from ``v_from`` to ``v_to``."""
+    cross = float(v_from[0] * v_to[1] - v_from[1] * v_to[0])
+    dot = float(v_from[0] * v_to[0] + v_from[1] * v_to[1])
+    ang = math.atan2(cross, dot)
+    return ang + 2.0 * math.pi if ang < 0.0 else ang
+
+
+def _in_ccw_interior_wedge_2d(
+    p_prev: np.ndarray,
+    p_cur: np.ndarray,
+    p_next: np.ndarray,
+    q_target: np.ndarray,
+    eps: float = 1e-9,
+) -> bool:
+    """Return True if segment ``p_cur -> q_target`` lies strictly inside the CCW interior wedge at ``p_cur``."""
+    e_next = p_next - p_cur
+    e_prev = p_prev - p_cur
+    d = q_target - p_cur
+    if math.hypot(float(d[0]), float(d[1])) <= 1e-11:
+        return False
+    if math.hypot(float(e_next[0]), float(e_next[1])) <= 1e-12:
+        return False
+    if math.hypot(float(e_prev[0]), float(e_prev[1])) <= 1e-12:
+        return False
+    ang_cone = _ccw_angle_2d(e_next, e_prev)
+    ang_d = _ccw_angle_2d(e_next, d)
+    return bool(ang_d > eps and ang_d < ang_cone - eps)
+
+
+def _point_on_segment_2d(p: np.ndarray, a: np.ndarray, b: np.ndarray, eps: float = 1e-9) -> bool:
+    """Return True if ``p`` lies collinearly on segment ``a-b`` within tolerance ``eps``."""
+    ab = b - a
+    len_ab = math.hypot(float(ab[0]), float(ab[1]))
+    if len_ab <= 1e-12:
+        return False
+    cross = abs(float(ab[0] * (p[1] - a[1]) - ab[1] * (p[0] - a[0])))
+    if cross > eps * max(1.0, len_ab):
+        return False
+    return bool(
+        min(float(a[0]), float(b[0])) - eps <= float(p[0]) <= max(float(a[0]), float(b[0])) + eps
+        and min(float(a[1]), float(b[1])) - eps <= float(p[1]) <= max(float(a[1]), float(b[1])) + eps
+    )
+
+
+def _segment_intersects_any_edge_2d(
+    a: np.ndarray,
+    b: np.ndarray,
+    ring: np.ndarray,
+    eps: float = 1e-9,
+) -> bool:
+    """Return True if open segment ``a-b`` properly crosses or hits any edge/vertex of ``ring``."""
+    n = len(ring)
+    if n < 2:
+        return False
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    min_ab_x, max_ab_x = min(ax, bx) - eps, max(ax, bx) + eps
+    min_ab_y, max_ab_y = min(ay, by) - eps, max(ay, by) + eps
+    abx, aby = bx - ax, by - ay
+    for i in range(n):
+        c = ring[i]
+        d = ring[(i + 1) % n]
+        cx, cy = float(c[0]), float(c[1])
+        dx, dy = float(d[0]), float(d[1])
+        if (
+            math.hypot(ax - cx, ay - cy) <= 1e-8
+            or math.hypot(ax - dx, ay - dy) <= 1e-8
+            or math.hypot(bx - cx, by - cy) <= 1e-8
+            or math.hypot(bx - dx, by - dy) <= 1e-8
+        ):
+            continue
+        if max(cx, dx) < min_ab_x or min(cx, dx) > max_ab_x or max(cy, dy) < min_ab_y or min(cy, dy) > max_ab_y:
+            continue
+        cdx, cdy = dx - cx, dy - cy
+        o1 = abx * (cy - ay) - aby * (cx - ax)
+        o2 = abx * (dy - ay) - aby * (dx - ax)
+        o3 = cdx * (ay - cy) - cdy * (ax - cx)
+        o4 = cdx * (by - cy) - cdy * (bx - cx)
+        if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and (
+            (o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)
+        ):
+            return True
+        if (
+            _point_on_segment_2d(c, a, b, eps=eps)
+            or _point_on_segment_2d(d, a, b, eps=eps)
+            or _point_on_segment_2d(a, c, d, eps=eps)
+            or _point_on_segment_2d(b, c, d, eps=eps)
+        ):
+            return True
+    return False
+
+
 def _earclip_polygon_with_holes(
     outer_uv: np.ndarray,
     outer_idx: np.ndarray,
     holes_uv_and_idx: Sequence[Tuple[np.ndarray, np.ndarray]],
 ) -> np.ndarray:
-    """Bridge inner hole rings into ``outer_uv`` (Eberly horizontal ray) and ear-clip to index triples."""
+    """Bridge inner hole rings into ``outer_uv`` via mutual-visibility bridges and ear-clip to index triples."""
     poly, pidx = _clean_polygon_2d_and_idx(outer_uv, outer_idx)
     if len(poly) < 3:
         return np.zeros((0, 3), dtype=np.int64)
@@ -855,95 +948,136 @@ def _earclip_polygon_with_holes(
         poly = poly[::-1].copy()
         pidx = pidx[::-1].copy()
 
-    # Sort holes by rightmost X descending and splice via mutual-visibility bridge
-    cleaned_holes: List[Tuple[float, np.ndarray, np.ndarray]] = []
+    # Orient all holes CW (interior on the left) and process rightmost-first
+    cleaned_holes: List[Tuple[float, float, np.ndarray, np.ndarray]] = []
     for huv, hidx in holes_uv_and_idx:
         hp, hi = _clean_polygon_2d_and_idx(huv, hidx)
         if len(hp) >= 3:
             if _signed_area_2d(hp) > 0.0:
                 hp = hp[::-1].copy()
                 hi = hi[::-1].copy()
-            cleaned_holes.append((float(np.max(hp[:, 0])), hp, hi))
-    cleaned_holes.sort(key=lambda item: -item[0])
+            lex_top = int(np.lexsort((hp[:, 1], hp[:, 0]))[-1])
+            cleaned_holes.append((float(hp[lex_top, 0]), float(hp[lex_top, 1]), hp, hi))
+    cleaned_holes.sort(key=lambda item: (-item[0], -item[1]))
 
-    for _, hp, hi in cleaned_holes:
-        m_idx = int(np.argmax(hp[:, 0]))
-        mx, my = float(hp[m_idx, 0]), float(hp[m_idx, 1])
-        # Find closest intersection of horizontal ray (mx + t, my), t >= 0, with current outer poly
-        best_t = float("inf")
-        best_edge_v = 0
-        n_p = len(poly)
-        for i in range(n_p):
-            p0, p1 = poly[i], poly[(i + 1) % n_p]
-            if (p0[1] > my) != (p1[1] > my):
-                x_int = p0[0] + (my - p0[1]) * (p1[0] - p0[0]) / (p1[1] - p0[1])
-                if x_int >= mx - 1e-9 and (x_int - mx) < best_t:
-                    best_t = x_int - mx
-                    best_edge_v = i if p0[0] >= p1[0] else (i + 1) % n_p
-        if not math.isfinite(best_t):
-            best_edge_v = int(np.argmin(np.sum((poly - hp[m_idx][None, :]) ** 2, axis=1)))
-        else:
-            # Check reflex vertices inside triangle (M, I, P_vis)
-            ix_pt = np.array([mx + best_t, my], dtype=np.float64)
-            p_vis = poly[best_edge_v]
-            tri = np.vstack([hp[m_idx], ix_pt, p_vis])
-            if abs(_signed_area_2d(tri)) > 1e-11:
-                if _signed_area_2d(tri) < 0.0:
-                    tri = tri[::-1]
-                best_ang = float("inf")
-                for k in range(n_p):
-                    if k == best_edge_v:
+    for idx_h, (_, _, hp, hi) in enumerate(cleaned_holes):
+        nh = len(hp)
+        rem_rings = [rem_hp for _, _, rem_hp, _ in cleaned_holes[idx_h + 1 :]]
+        cand_anchors: List[int] = [int(np.lexsort((hp[:, 1], hp[:, 0]))[-1])]
+        for a_idx in (int(np.argmax(hp[:, 1])), int(np.argmin(hp[:, 0])), int(np.argmin(hp[:, 1]))):
+            if a_idx not in cand_anchors:
+                cand_anchors.append(a_idx)
+
+        chosen: Optional[Tuple[int, int]] = None
+        for wedge_eps in (1e-9, -1e-9):
+            for m_idx in cand_anchors:
+                m_pt = hp[m_idx]
+                h_prev = hp[(m_idx - 1) % nh]
+                h_next = hp[(m_idx + 1) % nh]
+                n_p = len(poly)
+                d2 = np.sum((poly - m_pt[None, :]) ** 2, axis=1)
+                for k_raw in np.argsort(d2, kind="mergesort"):
+                    k = int(k_raw)
+                    p_k = poly[k]
+                    if not _in_ccw_interior_wedge_2d(h_prev, m_pt, h_next, p_k, eps=wedge_eps):
                         continue
-                    prv = poly[(k - 1) % n_p]
-                    cur = poly[k]
-                    nxt = poly[(k + 1) % n_p]
-                    cross = (cur[0] - prv[0]) * (nxt[1] - cur[1]) - (cur[1] - prv[1]) * (nxt[0] - cur[0])
-                    if cross < 0.0 and _points_in_polygon_2d(cur[None, :], tri)[0]:
-                        vec = cur - hp[m_idx]
-                        ang = abs(math.atan2(vec[1], max(vec[0], 1e-12)))
-                        if ang < best_ang:
-                            best_ang = ang
-                            best_edge_v = k
+                    if not _in_ccw_interior_wedge_2d(
+                        poly[(k - 1) % n_p], p_k, poly[(k + 1) % n_p], m_pt, eps=wedge_eps
+                    ):
+                        continue
+                    if _segment_intersects_any_edge_2d(m_pt, p_k, poly):
+                        continue
+                    if _segment_intersects_any_edge_2d(m_pt, p_k, hp):
+                        continue
+                    if any(_segment_intersects_any_edge_2d(m_pt, p_k, r_hp) for r_hp in rem_rings):
+                        continue
+                    chosen = (m_idx, k)
+                    break
+                if chosen is not None:
+                    break
+            if chosen is not None:
+                break
 
-        # Splice hole starting at m_idx into poly at best_edge_v
+        if chosen is None:
+            m_idx = cand_anchors[0]
+            m_pt = hp[m_idx]
+            d2 = np.sum((poly - m_pt[None, :]) ** 2, axis=1)
+            best_k = int(np.argmin(d2))
+        else:
+            m_idx, best_k = chosen
+
+        # Splice hole starting at m_idx into poly at best_k
         h_rot_p = np.roll(hp, -m_idx, axis=0)
         h_rot_i = np.roll(hi, -m_idx, axis=0)
-        poly = np.vstack([poly[: best_edge_v + 1], h_rot_p, h_rot_p[:1], poly[best_edge_v:]])
-        pidx = np.concatenate([pidx[: best_edge_v + 1], h_rot_i, h_rot_i[:1], pidx[best_edge_v:]])
+        poly = np.vstack([poly[: best_k + 1], h_rot_p, h_rot_p[:1], poly[best_k:]])
+        pidx = np.concatenate([pidx[: best_k + 1], h_rot_i, h_rot_i[:1], pidx[best_k:]])
 
-    # Ear-clip merged simple polygon
+    def _collapse_active_degenerates(act: List[int]) -> None:
+        collapsed = True
+        while collapsed and len(act) > 3:
+            collapsed = False
+            m_cur = len(act)
+            for p_i in range(m_cur):
+                a_i = act[p_i]
+                b_i = act[(p_i + 1) % m_cur]
+                if math.hypot(float(poly[a_i, 0] - poly[b_i, 0]), float(poly[a_i, 1] - poly[b_i, 1])) <= 1e-9:
+                    act.pop((p_i + 1) % m_cur)
+                    collapsed = True
+                    break
+            if collapsed or len(act) <= 3:
+                continue
+            for p_i in range(m_cur):
+                ia_s = act[(p_i - 1) % m_cur]
+                ic_s = act[(p_i + 1) % m_cur]
+                if math.hypot(float(poly[ia_s, 0] - poly[ic_s, 0]), float(poly[ia_s, 1] - poly[ic_s, 1])) <= 1e-9:
+                    act.pop(p_i)
+                    collapsed = True
+                    break
+
+    # Ear-clip merged simple polygon using strictly positive convexity & boundary-aware containment
     active = list(range(len(poly)))
+    _collapse_active_degenerates(active)
     tris: List[Tuple[int, int, int]] = []
-    tol_list = (1e-10, -1e-9, -1e-6)
-    for tol in tol_list:
+    for pass_tol in (1e-9, 1e-12):
         progress = True
         while len(active) > 3 and progress:
+            _collapse_active_degenerates(active)
+            if len(active) <= 3:
+                break
             progress = False
             m_len = len(active)
+            act_pts = poly[np.asarray(active, dtype=np.int64)]
             for pos in range(m_len):
                 ia = active[(pos - 1) % m_len]
                 ib = active[pos]
                 ic = active[(pos + 1) % m_len]
-                pa, pb, pc = poly[ia], poly[ib], poly[ic]
-                cross = (pb[0] - pa[0]) * (pc[1] - pb[1]) - (pb[1] - pa[1]) * (pc[0] - pb[0])
-                if cross <= tol:
+                if pidx[ia] == pidx[ib] or pidx[ib] == pidx[ic] or pidx[ia] == pidx[ic]:
                     continue
-                if cross > 1e-12:
-                    ear_tri = np.vstack([pa, pb, pc])
-                    other_pts = np.asarray(
-                        [poly[idx] for idx in active if idx not in (ia, ib, ic) and pidx[idx] not in (pidx[ia], pidx[ib], pidx[ic])],
-                        dtype=np.float64,
-                    )
-                    if len(other_pts) > 0:
-                        w0_den = (pb[1] - pc[1]) * (pa[0] - pc[0]) + (pc[0] - pb[0]) * (pa[1] - pc[1])
-                        if abs(w0_den) > 1e-14:
-                            w0 = ((pb[1] - pc[1]) * (other_pts[:, 0] - pc[0]) + (pc[0] - pb[0]) * (other_pts[:, 1] - pc[1])) / w0_den
-                            w1 = ((pc[1] - pa[1]) * (other_pts[:, 0] - pc[0]) + (pa[0] - pc[0]) * (other_pts[:, 1] - pc[1])) / w0_den
-                            w2 = 1.0 - w0 - w1
-                            if np.any((w0 > 1e-8) & (w1 > 1e-8) & (w2 > 1e-8)):
-                                continue
-                if pidx[ia] != pidx[ib] and pidx[ib] != pidx[ic] and pidx[ia] != pidx[ic]:
-                    tris.append((int(pidx[ia]), int(pidx[ib]), int(pidx[ic])))
+                pa, pb, pc = poly[ia], poly[ib], poly[ic]
+                cross = float((pb[0] - pa[0]) * (pc[1] - pb[1]) - (pb[1] - pa[1]) * (pc[0] - pb[0]))
+                if cross <= pass_tol:
+                    continue
+                ia_prev = active[(pos - 2) % m_len]
+                ic_next = active[(pos + 2) % m_len]
+                if m_len > 3:
+                    if not _in_ccw_interior_wedge_2d(poly[ia_prev], pa, pb, pc, eps=1e-11):
+                        continue
+                    if not _in_ccw_interior_wedge_2d(pb, pc, poly[ic_next], pa, eps=1e-11):
+                        continue
+                d2_a = (act_pts[:, 0] - pa[0]) ** 2 + (act_pts[:, 1] - pa[1]) ** 2
+                d2_b = (act_pts[:, 0] - pb[0]) ** 2 + (act_pts[:, 1] - pb[1]) ** 2
+                d2_c = (act_pts[:, 0] - pc[0]) ** 2 + (act_pts[:, 1] - pc[1]) ** 2
+                other_mask = (d2_a > 1e-14) & (d2_b > 1e-14) & (d2_c > 1e-14)
+                if np.any(other_mask):
+                    other_pts = act_pts[other_mask]
+                    w0_den = float((pb[1] - pc[1]) * (pa[0] - pc[0]) + (pc[0] - pb[0]) * (pa[1] - pc[1]))
+                    if abs(w0_den) > 1e-14:
+                        w0 = ((pb[1] - pc[1]) * (other_pts[:, 0] - pc[0]) + (pc[0] - pb[0]) * (other_pts[:, 1] - pc[1])) / w0_den
+                        w1 = ((pc[1] - pa[1]) * (other_pts[:, 0] - pc[0]) + (pa[0] - pc[0]) * (other_pts[:, 1] - pc[1])) / w0_den
+                        w2 = 1.0 - w0 - w1
+                        if np.any((w0 >= -1e-7) & (w1 >= -1e-7) & (w2 >= -1e-7)):
+                            continue
+                tris.append((int(pidx[ia]), int(pidx[ib]), int(pidx[ic])))
                 active.pop(pos)
                 progress = True
                 break
@@ -952,8 +1086,24 @@ def _earclip_polygon_with_holes(
 
     if len(active) == 3:
         ia, ib, ic = active[0], active[1], active[2]
-        if pidx[ia] != pidx[ib] and pidx[ib] != pidx[ic] and pidx[ia] != pidx[ic]:
+        pa, pb, pc = poly[ia], poly[ib], poly[ic]
+        cross = float((pb[0] - pa[0]) * (pc[1] - pb[1]) - (pb[1] - pa[1]) * (pc[0] - pb[0]))
+        if cross >= -1e-9 and pidx[ia] != pidx[ib] and pidx[ib] != pidx[ic] and pidx[ia] != pidx[ic]:
             tris.append((int(pidx[ia]), int(pidx[ib]), int(pidx[ic])))
+    elif len(active) > 3:
+        rem_poly = poly[np.asarray(active, dtype=np.int64)]
+        rem_idx = pidx[np.asarray(active, dtype=np.int64)]
+        try:
+            tri_dt = Delaunay(rem_poly)
+            simplices = tri_dt.simplices
+            centroids = np.mean(rem_poly[simplices], axis=1)
+            inside = _points_in_polygon_2d(centroids, rem_poly)
+            for s in simplices[inside]:
+                a_i, b_i, c_i = int(rem_idx[s[0]]), int(rem_idx[s[1]]), int(rem_idx[s[2]])
+                if a_i != b_i and b_i != c_i and a_i != c_i:
+                    tris.append((a_i, b_i, c_i))
+        except Exception:
+            pass
     return np.asarray(tris, dtype=np.int64) if tris else np.zeros((0, 3), dtype=np.int64)
 
 
@@ -1147,11 +1297,22 @@ def _tessellate_advanced_face(doc: _STEPDocument, face_id: int, chord_tol_mm: fl
 
     # Identify outer bound (prefer FACE_OUTER_BOUND; fallback to largest 3D bbox bound)
     outer_bid = bound_ids[0]
+    found_outer = False
     for bid in bound_ids:
         bt, _ = doc.get(bid)
         if bt == "FACE_OUTER_BOUND":
             outer_bid = bid
+            found_outer = True
             break
+    if not found_outer and len(bound_ids) > 1:
+        best_diag = -1.0
+        for bid in bound_ids:
+            pts_b, _, _ = _assemble_edge_loop(doc, bid, chord_tol_mm=chord_tol_mm)
+            if len(pts_b) >= 3:
+                diag = float(np.linalg.norm(np.max(pts_b, axis=0) - np.min(pts_b, axis=0)))
+                if diag > best_diag:
+                    best_diag = diag
+                    outer_bid = bid
     inner_bids = [bid for bid in bound_ids if bid != outer_bid]
 
     axis_origin_t: Optional[Tuple[float, float, float]] = None
@@ -1464,9 +1625,18 @@ _TAP_DRILL_TABLE: Tuple[Tuple[float, str, float, float], ...] = (
 )
 
 
-def _match_tap_drill(diam_mm: float, source_unit: str) -> Tuple[Optional[str], Optional[float], Optional[float]]:
+def _match_tap_drill(
+    diam_mm: float,
+    source_unit: str,
+    *,
+    is_through: bool = False,
+    has_lead_relief: bool = False,
+    has_explicit_thread: bool = False,
+) -> Tuple[Optional[str], Optional[float], Optional[float]]:
+    if is_through and not has_lead_relief and not has_explicit_thread:
+        return None, None, None
     best: Optional[Tuple[float, str, float, float]] = None
-    best_err = 0.095
+    best_err = 0.080 if (has_lead_relief or has_explicit_thread) else 0.030
     prefer_inch = source_unit == "inch"
     for td_mm, spec, maj_mm, pitch_mm in _TAP_DRILL_TABLE:
         err = abs(diam_mm - td_mm)
@@ -1603,6 +1773,7 @@ def _extract_brep_features(
     bounds_min_mm: Tuple[float, float, float],
     bounds_max_mm: Tuple[float, float, float],
     source_unit: str,
+    has_explicit_thread: bool = False,
 ) -> Tuple[
     Tuple[BRepHoleFeature, ...],
     Tuple[BRepHoleFeature, ...],
@@ -1718,7 +1889,14 @@ def _extract_brep_features(
         is_through = (not drill_cone_bot and not drill_cone_top) and (
             z_all_lo <= z_part_min + 0.25 or (z_all_hi - z_all_lo) >= 0.85 * (z_part_max - z_part_min)
         )
-        t_spec, t_maj, t_pitch = _match_tap_drill(main_d, source_unit)
+        has_lead_relief = (cbore_d is not None) or (csink_d is not None)
+        t_spec, t_maj, t_pitch = _match_tap_drill(
+            main_d,
+            source_unit,
+            is_through=is_through,
+            has_lead_relief=has_lead_relief,
+            has_explicit_thread=has_explicit_thread,
+        )
 
         hf = BRepHoleFeature(
             side=side,
@@ -1929,11 +2107,16 @@ def load_step_brep(
     ori_bmin = tuple(float(v) for v in np.min(ori_pts, axis=0))
     ori_bmax = tuple(float(v) for v in np.max(ori_pts, axis=0))
 
+    has_explicit_thread = any(
+        ("THREAD" in body.upper()) or ("TAPPED" in body.upper())
+        for body in doc.raw_entities.values()
+    )
     op1_h, op2_h, op1_c, op2_c, op1_ff, op2_ff, req_op2 = _extract_brep_features(
         oriented_faces,
         ori_bmin,  # type: ignore[arg-type]
         ori_bmax,  # type: ignore[arg-type]
         doc.source_unit,
+        has_explicit_thread=has_explicit_thread,
     )
 
     return STEPLoadResult(
@@ -1959,15 +2142,677 @@ def load_step_brep(
     )
 
 
+MAX_STL_RECONSTRUCT_TRIANGLES: int = 500_000
+
+
+def _fit_cylinder_or_cone(
+    pts: np.ndarray,
+    norms: np.ndarray,
+    weights: np.ndarray,
+    cents: np.ndarray,
+) -> Optional[
+    Tuple[
+        str,
+        Tuple[float, float, float],
+        Tuple[float, float, float],
+        Optional[float],
+        Optional[float],
+        bool,
+    ]
+]:
+    """Fit an analytic cylinder or cone to a cluster of oriented planar patches."""
+    if len(norms) < 3 or len(pts) < 4:
+        return None
+    w_sum = max(float(np.sum(weights)), 1e-12)
+    w_norm = weights / w_sum
+    w_sqrt = np.sqrt(w_norm)[:, None]
+
+    # 1. Try CYLINDRICAL_SURFACE fit: patch normals lie in a plane perpendicular to cylinder axis
+    _, _, vt_cyl = np.linalg.svd(norms * w_sqrt, full_matrices=False)
+    axis_c = vt_cyl[2] / max(float(np.linalg.norm(vt_cyl[2])), 1e-12)
+    if abs(float(axis_c[2])) > 0.5:
+        if axis_c[2] < 0.0:
+            axis_c = -axis_c
+    elif axis_c[int(np.argmax(np.abs(axis_c)))] < 0.0:
+        axis_c = -axis_c
+
+    if float(np.max(np.abs(norms @ axis_c))) <= 0.055:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(float(axis_c[0])) < 0.8 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(axis_c, ref)
+        e1 = e1 / max(float(np.linalg.norm(e1)), 1e-12)
+        e2 = np.cross(axis_c, e1)
+        basis_uv = np.column_stack([e1, e2])
+        n_uv = norms @ basis_uv
+        angs = np.sort(np.mod(np.arctan2(n_uv[:, 1], n_uv[:, 0]), 2.0 * math.pi))
+        max_gap = float(np.max(np.diff(np.concatenate([angs, [angs[0] + 2.0 * math.pi]]))))
+        if (2.0 * math.pi - max_gap) >= math.radians(22.0):
+            uv = pts @ basis_uv
+            uv_mean = np.mean(uv, axis=0)
+            uv_c = uv - uv_mean[None, :]
+            a_mat = np.column_stack([2.0 * uv_c[:, 0], 2.0 * uv_c[:, 1], np.ones(len(uv_c))])
+            b_vec = uv_c[:, 0] ** 2 + uv_c[:, 1] ** 2
+            sol, *_ = np.linalg.lstsq(a_mat, b_vec, rcond=None)
+            cu_c, cv_c, c0 = float(sol[0]), float(sol[1]), float(sol[2])
+            r_sq = cu_c * cu_c + cv_c * cv_c + c0
+            if r_sq > 0.0:
+                r = math.sqrt(r_sq)
+                if 0.25 <= r <= 250.0:
+                    cu = cu_c + float(uv_mean[0])
+                    cv = cv_c + float(uv_mean[1])
+                    rad_err = np.abs(np.hypot(uv[:, 0] - cu, uv[:, 1] - cv) - r)
+                    if (
+                        float(np.max(rad_err)) <= max(0.045, 0.018 * r)
+                        and float(np.percentile(rad_err, 95)) <= max(0.025, 0.010 * r)
+                    ):
+                        c_uv = cents @ basis_uv - np.array([[cu, cv]])
+                        r_dots = np.sum(n_uv * c_uv, axis=1)
+                        in_frac = float(np.sum(w_norm[r_dots < 0.0]))
+                        out_frac = float(np.sum(w_norm[r_dots > 0.0]))
+                        if in_frac >= 0.90 or out_frac >= 0.90:
+                            inward = in_frac >= 0.90
+                            ax_z = float(np.mean(pts @ axis_c))
+                            origin = ax_z * axis_c + cu * e1 + cv * e2
+                            return (
+                                "CYLINDRICAL_SURFACE",
+                                (float(origin[0]), float(origin[1]), float(origin[2])),
+                                (float(axis_c[0]), float(axis_c[1]), float(axis_c[2])),
+                                float(r),
+                                None,
+                                inward,
+                            )
+
+    # 2. Try CONICAL_SURFACE fit: patch normals trace a small circle n . axis == sin(alpha)
+    n_mean = np.sum(norms * w_norm[:, None], axis=0)
+    _, _, vt_con = np.linalg.svd((norms - n_mean[None, :]) * w_sqrt, full_matrices=False)
+    axis_k = vt_con[2] / max(float(np.linalg.norm(vt_con[2])), 1e-12)
+    c_vals = norms @ axis_k
+    sin_a = float(np.sum(w_norm * c_vals))
+    if sin_a < 0.0:
+        axis_k = -axis_k
+        c_vals = -c_vals
+        sin_a = -sin_a
+
+    if (
+        0.06 <= sin_a <= 0.985
+        and float(np.max(np.abs(c_vals - sin_a))) <= 0.075
+        and float(np.percentile(np.abs(c_vals - sin_a), 95)) <= 0.050
+    ):
+        ref = np.array([1.0, 0.0, 0.0]) if abs(float(axis_k[0])) < 0.8 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(axis_k, ref)
+        e1 = e1 / max(float(np.linalg.norm(e1)), 1e-12)
+        e2 = np.cross(axis_k, e1)
+        n_uv = norms @ np.column_stack([e1, e2])
+        angs = np.sort(np.mod(np.arctan2(n_uv[:, 1], n_uv[:, 0]), 2.0 * math.pi))
+        max_gap = float(np.max(np.diff(np.concatenate([angs, [angs[0] + 2.0 * math.pi]]))))
+        if (2.0 * math.pi - max_gap) >= math.radians(22.0):
+            c_mean = np.mean(cents, axis=0)
+            a_con = norms * w_sqrt
+            b_con = np.sum(norms * (cents - c_mean[None, :]), axis=1) * w_sqrt[:, 0]
+            dp_apex, *_ = np.linalg.lstsq(a_con, b_con, rcond=None)
+            p_apex = c_mean + dp_apex
+            semi_ang = math.asin(min(1.0, max(-1.0, sin_a)))
+            cos_a = math.cos(semi_ang)
+            tan_a = math.tan(semi_ang)
+            rel = pts - p_apex[None, :]
+            z_ax = rel @ axis_k
+            r_perp = np.linalg.norm(rel - z_ax[:, None] * axis_k[None, :], axis=1)
+            single_nappe = bool(np.all(z_ax >= -0.05) or np.all(z_ax <= 0.05))
+            if single_nappe and float(np.max(r_perp)) <= 250.0:
+                perp_err = np.abs(r_perp - tan_a * np.abs(z_ax)) * cos_a
+                if float(np.max(perp_err)) <= 0.065 and float(np.percentile(perp_err, 95)) <= 0.045:
+                    c_rel = cents - p_apex[None, :]
+                    r_vec = c_rel - (c_rel @ axis_k)[:, None] * axis_k[None, :]
+                    r_dots = np.sum(norms * r_vec, axis=1)
+                    in_frac = float(np.sum(w_norm[r_dots < 0.0]))
+                    out_frac = float(np.sum(w_norm[r_dots > 0.0]))
+                    if in_frac >= 0.90 or out_frac >= 0.90:
+                        inward = in_frac >= 0.90
+                        return (
+                            "CONICAL_SURFACE",
+                            (float(p_apex[0]), float(p_apex[1]), float(p_apex[2])),
+                            (float(axis_k[0]), float(axis_k[1]), float(axis_k[2])),
+                            None,
+                            float(semi_ang),
+                            inward,
+                        )
+    return None
+
+
+def _infer_stl_unit_hint(
+    faces: Sequence[STEPFaceRecord],
+    bounds_min_mm: Tuple[float, float, float],
+    bounds_max_mm: Tuple[float, float, float],
+    explicit_hint: Optional[str],
+) -> str:
+    """Infer dominant CAD authoring units (``"inch"`` vs ``"mm"``) from hole diameters and bounding spans."""
+    if explicit_hint in ("inch", "mm"):
+        return explicit_hint
+
+    inch_votes = 0.0
+    mm_votes = 0.0
+    seen_diams: List[float] = []
+    ansi_tds = [td for td, sp, _, _ in _TAP_DRILL_TABLE if not sp.startswith("M")]
+    iso_tds = [td for td, sp, _, _ in _TAP_DRILL_TABLE if sp.startswith("M")]
+
+    for f in faces:
+        if f.surface_type != "CYLINDRICAL_SURFACE" or not f.inward_concave or f.radius_mm is None or f.axis_dir is None:
+            continue
+        if abs(float(f.axis_dir[2])) < 0.94 or f.axis_origin_mm is None:
+            continue
+        pts_xy = f.triangles_mm.reshape(-1, 3)[:, :2] - np.array([[f.axis_origin_mm[0], f.axis_origin_mm[1]]])
+        angs = np.sort(np.mod(np.arctan2(pts_xy[:, 1], pts_xy[:, 0]), 2.0 * math.pi))
+        max_gap = float(np.max(np.diff(np.concatenate([angs, [angs[0] + 2.0 * math.pi]]))))
+        if math.degrees(2.0 * math.pi - max_gap) < 170.0:
+            continue
+        d_mm = 2.0 * float(f.radius_mm)
+        if any(abs(d_mm - prev) < 0.01 for prev in seen_diams):
+            continue
+        seen_diams.append(d_mm)
+
+        min_ansi = min(abs(d_mm - td) for td in ansi_tds)
+        min_iso = min(abs(d_mm - td) for td in iso_tds)
+        if min_ansi <= 0.012 and min_ansi + 0.004 < min_iso:
+            inch_votes += 2.0
+        elif min_iso <= 0.012 and min_iso + 0.004 < min_ansi:
+            mm_votes += 2.0
+
+        d_64 = (d_mm / 25.4) * 64.0
+        is_frac_in = abs(d_64 - round(d_64)) <= 0.035
+        d_01mm = d_mm * 10.0
+        is_dec_mm = abs(d_01mm - round(d_01mm)) <= 0.035
+        if is_frac_in and not is_dec_mm:
+            inch_votes += 1.0
+        elif is_dec_mm and not is_frac_in:
+            mm_votes += 1.0
+
+    for k in range(3):
+        span = bounds_max_mm[k] - bounds_min_mm[k]
+        s_32 = (span / 25.4) * 32.0
+        s_20 = (span / 25.4) * 20.0
+        is_in_span = (abs(s_32 - round(s_32)) <= 0.025) or (abs(s_20 - round(s_20)) <= 0.025)
+        is_mm_span = abs(span * 2.0 - round(span * 2.0)) <= 0.025
+        if is_in_span and not is_mm_span:
+            inch_votes += 1.0
+        elif is_mm_span and not is_in_span:
+            mm_votes += 1.0
+
+    return "inch" if inch_votes > mm_votes else "mm"
+
+
+def reconstruct_brep_from_mesh(
+    triangles_mm: np.ndarray,
+    *,
+    auto_orient: bool = True,
+    part_name: str = "stl_part",
+    source_unit_hint: Optional[str] = None,
+) -> STEPLoadResult:
+    """Reconstruct analytic B-Rep surfaces, 6-axis setup orientation, and CNC features from an STL mesh."""
+    tris = np.asarray(triangles_mm, dtype=np.float64)
+    if tris.ndim != 3 or tris.shape[1:] != (3, 3):
+        raise ValueError("triangles_mm must have shape (N, 3, 3)")
+    if len(tris) < 1 or len(tris) > MAX_STL_RECONSTRUCT_TRIANGLES:
+        raise ValueError(f"triangles_mm count {len(tris)} out of supported range 1..{MAX_STL_RECONSTRUCT_TRIANGLES}")
+    if not np.all(np.isfinite(tris)):
+        raise ValueError("triangles_mm contains non-finite coordinates")
+
+    raw_n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    dbl_area = np.linalg.norm(raw_n, axis=1)
+    valid = dbl_area > 2e-10
+    if not np.any(valid):
+        raise ValueError("triangles_mm contains zero non-degenerate triangles")
+
+    tris_v = tris[valid]
+    fnorms = raw_n[valid] / dbl_area[valid, None]
+    fareas = 0.5 * dbl_area[valid]
+    n_tris = len(tris_v)
+
+    # Fast path for pure axis-aligned voxelized meshes (preserves 2.5D blueprint benchmark behavior)
+    if n_tris > 200 and bool(np.all(np.max(np.abs(fnorms), axis=1) >= 0.9999)):
+        plane_groups: Dict[Tuple[int, int, int, float], List[int]] = {}
+        for ti in range(n_tris):
+            fn = fnorms[ti]
+            nk = (int(round(float(fn[0]))), int(round(float(fn[1]))), int(round(float(fn[2]))))
+            d_val = round(float(np.dot(fn, tris_v[ti, 0])), 2)
+            plane_groups.setdefault((nk[0], nk[1], nk[2], d_val), []).append(ti)
+        vox_faces: List[STEPFaceRecord] = []
+        for f_idx, ((nx_i, ny_i, nz_i, _), tidxs) in enumerate(plane_groups.items(), start=1):
+            t_sub = tris_v[np.asarray(tidxs, dtype=np.int64)]
+            pts_sub = t_sub.reshape(-1, 3)
+            vox_faces.append(
+                STEPFaceRecord(
+                    face_id=f_idx,
+                    surface_type="PLANE",
+                    same_sense=True,
+                    axis_origin_mm=(float(pts_sub[0, 0]), float(pts_sub[0, 1]), float(pts_sub[0, 2])),
+                    axis_dir=(float(nx_i), float(ny_i), float(nz_i)),
+                    radius_mm=None,
+                    semi_angle_rad=None,
+                    inward_concave=False,
+                    triangles_mm=t_sub,
+                    area_mm2=float(np.sum(fareas[np.asarray(tidxs, dtype=np.int64)])),
+                    bbox_min_mm=tuple(float(v) for v in np.min(pts_sub, axis=0)),  # type: ignore[arg-type]
+                    bbox_max_mm=tuple(float(v) for v in np.max(pts_sub, axis=0)),  # type: ignore[arg-type]
+                )
+            )
+        raw_pts_v = tris_v.reshape(-1, 3)
+        raw_bmin_v = tuple(float(v) for v in np.min(raw_pts_v, axis=0))
+        raw_bmax_v = tuple(float(v) for v in np.max(raw_pts_v, axis=0))
+        # Staircase voxel meshes are already defined in +Z work coordinates;
+        # staircase risers along curved holes/fillets are discretization artifacts, not CAD faces.
+        rot_v = np.eye(3, dtype=np.float64)
+        axis_lbl_v = "+Z"
+        ori_faces_v = tuple(vox_faces)
+        ori_tris_v = np.vstack([f.triangles_mm for f in ori_faces_v])
+        ori_pts_v = ori_tris_v.reshape(-1, 3)
+        return STEPLoadResult(
+            part_name=part_name,
+            source_unit=source_unit_hint if source_unit_hint in ("inch", "mm") else "mm",
+            unit_to_mm=1.0,
+            raw_bounds_min_mm=raw_bmin_v,  # type: ignore[arg-type]
+            raw_bounds_max_mm=raw_bmax_v,  # type: ignore[arg-type]
+            setup_rotation=rot_v,
+            setup_axis_label=axis_lbl_v,
+            oriented_triangles_mm=ori_tris_v,
+            oriented_bounds_min_mm=tuple(float(v) for v in np.min(ori_pts_v, axis=0)),  # type: ignore[arg-type]
+            oriented_bounds_max_mm=tuple(float(v) for v in np.max(ori_pts_v, axis=0)),  # type: ignore[arg-type]
+            stl_bytes=triangles_to_binary_stl_bytes(ori_tris_v),
+            faces=ori_faces_v,
+            op1_holes=(),
+            op2_holes=(),
+            op1_chamfers=(),
+            op2_chamfers=(),
+            op1_freeform=(),
+            op2_freeform=(),
+            requires_op2_flip=False,
+        )
+
+    # 1. Vectorized 1 um vertex welding and manifold edge adjacency
+    verts_flat = tris_v.reshape(-1, 3)
+    q_verts = np.round(verts_flat * 1000.0).astype(np.int64)
+    _, inv = np.unique(q_verts, axis=0, return_inverse=True)
+    f_vids = inv.reshape(n_tris, 3)
+    max_vid = int(np.max(inv)) + 1
+
+    va = np.concatenate([f_vids[:, 0], f_vids[:, 1], f_vids[:, 2]])
+    vb = np.concatenate([f_vids[:, 1], f_vids[:, 2], f_vids[:, 0]])
+    f_idx_arr = np.tile(np.arange(n_tris, dtype=np.int64), 3)
+    lo_v = np.minimum(va, vb)
+    hi_v = np.maximum(va, vb)
+    edge_keys = lo_v * np.int64(max_vid) + hi_v
+    order = np.argsort(edge_keys, kind="mergesort")
+    k_s = edge_keys[order]
+    f_s = f_idx_arr[order]
+
+    tri_adj: List[List[int]] = [[] for _ in range(n_tris)]
+    match_idx = np.where((k_s[:-1] == k_s[1:]) & (f_s[:-1] != f_s[1:]))[0]
+    for m in match_idx.tolist():
+        fa, fb = int(f_s[m]), int(f_s[m + 1])
+        tri_adj[fa].append(fb)
+        tri_adj[fb].append(fa)
+
+    # 2. Coplanar elementary planar patches
+    tri_to_patch = [-1] * n_tris
+    patch_tris: List[List[int]] = []
+    patch_areas: List[float] = []
+    patch_norms: List[np.ndarray] = []
+    patch_cents: List[np.ndarray] = []
+    patch_pts: List[np.ndarray] = []
+    patch_widths: List[float] = []
+    patch_max_spans: List[float] = []
+
+    tri_cents = np.mean(tris_v, axis=1)
+    for t0 in range(n_tris):
+        if tri_to_patch[t0] != -1:
+            continue
+        pid = len(patch_tris)
+        n0 = fnorms[t0]
+        p0 = tris_v[t0, 0]
+        stack = [t0]
+        tri_to_patch[t0] = pid
+        comp_t: List[int] = []
+        while stack:
+            cur = stack.pop()
+            comp_t.append(cur)
+            for nb in tri_adj[cur]:
+                if tri_to_patch[nb] != -1:
+                    continue
+                if float(np.dot(n0, fnorms[nb])) >= 0.99985:
+                    if float(np.max(np.abs((tris_v[nb] - p0) @ n0))) <= 0.015:
+                        tri_to_patch[nb] = pid
+                        stack.append(nb)
+
+        t_arr = np.asarray(comp_t, dtype=np.int64)
+        a_sub = fareas[t_arr]
+        a_tot = float(np.sum(a_sub))
+        w_nrm = np.sum(fnorms[t_arr] * a_sub[:, None], axis=0)
+        n_len = float(np.linalg.norm(w_nrm))
+        n_avg = (w_nrm / n_len) if n_len > 1e-12 else n0
+        cent = np.sum(tri_cents[t_arr] * a_sub[:, None], axis=0) / max(a_tot, 1e-12)
+
+        v_ids_p = np.unique(f_vids[t_arr].reshape(-1))
+        pts_raw_p = tris_v[t_arr].reshape(-1, 3)
+        _, first_occ = np.unique(f_vids[t_arr].reshape(-1), return_index=True)
+        u_pts = pts_raw_p[first_occ]
+
+        width_p = 0.0
+        max_span_p = 0.0
+        if len(t_arr) == 1:
+            e01 = float(np.linalg.norm(tris_v[t0, 1] - tris_v[t0, 0]))
+            e12 = float(np.linalg.norm(tris_v[t0, 2] - tris_v[t0, 1]))
+            e20 = float(np.linalg.norm(tris_v[t0, 0] - tris_v[t0, 2]))
+            max_span_p = max(e01, e12, e20, 1e-12)
+            width_p = (2.0 * a_tot) / max_span_p
+        elif len(u_pts) >= 3 and len(v_ids_p) >= 3:
+            ref = np.array([1.0, 0.0, 0.0]) if abs(float(n_avg[0])) < 0.8 else np.array([0.0, 1.0, 0.0])
+            u_ax = np.cross(n_avg, ref)
+            u_ax = u_ax / max(float(np.linalg.norm(u_ax)), 1e-12)
+            v_ax = np.cross(n_avg, u_ax)
+            uv_p = (u_pts - cent[None, :]) @ np.column_stack([u_ax, v_ax])
+            _, evecs = np.linalg.eigh(uv_p.T @ uv_p)
+            spans = np.ptp(uv_p @ evecs, axis=0)
+            width_p = float(np.min(spans))
+            max_span_p = float(np.max(spans))
+
+        patch_tris.append(comp_t)
+        patch_areas.append(a_tot)
+        patch_norms.append(n_avg)
+        patch_cents.append(cent)
+        patch_pts.append(u_pts)
+        patch_widths.append(width_p)
+        patch_max_spans.append(max_span_p)
+
+    n_patches = len(patch_tris)
+    p_norms_arr = np.vstack(patch_norms)
+    p_areas_arr = np.asarray(patch_areas, dtype=np.float64)
+    p_cents_arr = np.vstack(patch_cents)
+
+    # 3. Width-ratio-gated smooth patch graph
+    smooth_sets: List[set[int]] = [set() for _ in range(n_patches)]
+    for m in match_idx.tolist():
+        p0 = tri_to_patch[int(f_s[m])]
+        p1 = tri_to_patch[int(f_s[m + 1])]
+        if p0 == p1:
+            continue
+        if float(np.dot(p_norms_arr[p0], p_norms_arr[p1])) < 0.82:
+            continue
+        a_max = max(patch_areas[p0], patch_areas[p1])
+        if a_max >= 3.0:
+            w0, w1 = patch_widths[p0], patch_widths[p1]
+            if max(w0, w1) > 4.5 * min(w0, w1) + 0.25:
+                continue
+        smooth_sets[p0].add(p1)
+        smooth_sets[p1].add(p0)
+
+    def _emit_face(
+        face_id_val: int,
+        stype: str,
+        p_ids: Sequence[int],
+        ax_orig: Optional[Tuple[float, float, float]],
+        ax_dir: Optional[Tuple[float, float, float]],
+        rad: Optional[float],
+        semi_ang: Optional[float],
+        inward: bool,
+    ) -> STEPFaceRecord:
+        t_list = [ti for pid in p_ids for ti in patch_tris[pid]]
+        t_arr = tris_v[np.asarray(t_list, dtype=np.int64)]
+        pts_f = t_arr.reshape(-1, 3)
+        return STEPFaceRecord(
+            face_id=face_id_val,
+            surface_type=stype,
+            same_sense=not inward,
+            axis_origin_mm=ax_orig,
+            axis_dir=ax_dir,
+            radius_mm=rad,
+            semi_angle_rad=semi_ang,
+            inward_concave=inward,
+            triangles_mm=t_arr,
+            area_mm2=float(np.sum(p_areas_arr[np.asarray(p_ids, dtype=np.int64)])),
+            bbox_min_mm=tuple(float(v) for v in np.min(pts_f, axis=0)),  # type: ignore[arg-type]
+            bbox_max_mm=tuple(float(v) for v in np.max(pts_f, axis=0)),  # type: ignore[arg-type]
+        )
+
+    def _fit_patches(p_ids: Sequence[int]) -> Optional[Tuple[str, Tuple[float, float, float], Tuple[float, float, float], Optional[float], Optional[float], bool]]:
+        pts_c = np.vstack([patch_pts[p] for p in p_ids])
+        p_arr = np.asarray(p_ids, dtype=np.int64)
+        return _fit_cylinder_or_cone(pts_c, p_norms_arr[p_arr], p_areas_arr[p_arr], p_cents_arr[p_arr])
+
+    # 4. Smooth component classification + constant-tilt sub-splitting
+    visited_p = [False] * n_patches
+    raw_faces: List[STEPFaceRecord] = []
+    next_fid = 1
+
+    for p_seed in range(n_patches):
+        if visited_p[p_seed]:
+            continue
+        comp_p: List[int] = []
+        q_p = [p_seed]
+        visited_p[p_seed] = True
+        while q_p:
+            cp = q_p.pop()
+            comp_p.append(cp)
+            for nb_p in smooth_sets[cp]:
+                if not visited_p[nb_p]:
+                    visited_p[nb_p] = True
+                    q_p.append(nb_p)
+
+        if len(comp_p) <= 2:
+            for pid in comp_p:
+                nrm = p_norms_arr[pid]
+                cnt = p_cents_arr[pid]
+                raw_faces.append(
+                    _emit_face(
+                        next_fid,
+                        "PLANE",
+                        [pid],
+                        (float(cnt[0]), float(cnt[1]), float(cnt[2])),
+                        (float(nrm[0]), float(nrm[1]), float(nrm[2])),
+                        None,
+                        None,
+                        False,
+                    )
+                )
+                next_fid += 1
+            continue
+
+        direct_fit = _fit_patches(comp_p)
+        if direct_fit is not None:
+            st, ao, ad, rad, sa, inw = direct_fit
+            raw_faces.append(_emit_face(next_fid, st, comp_p, ao, ad, rad, sa, inw))
+            next_fid += 1
+            continue
+
+        # Try splitting along Z, Y, X constant-normal-tilt sub-components to isolate coaxial bores/cones
+        comp_set = set(comp_p)
+        best_area = -1.0
+        best_fitted: List[Tuple[List[int], Tuple[str, Tuple[float, float, float], Tuple[float, float, float], Optional[float], Optional[float], bool]]] = []
+        for ax_i in (2, 1, 0):
+            seen_sub: set[int] = set()
+            cand_fitted: List[Tuple[List[int], Tuple[str, Tuple[float, float, float], Tuple[float, float, float], Optional[float], Optional[float], bool]]] = []
+            cand_area = 0.0
+            for sp in comp_p:
+                if sp in seen_sub:
+                    continue
+                sub_p: List[int] = []
+                sq = [sp]
+                seen_sub.add(sp)
+                n_ax0 = float(p_norms_arr[sp, ax_i])
+                while sq:
+                    u_p = sq.pop()
+                    sub_p.append(u_p)
+                    for nb_p in smooth_sets[u_p]:
+                        if nb_p in comp_set and nb_p not in seen_sub:
+                            if abs(float(p_norms_arr[nb_p, ax_i]) - n_ax0) <= 0.045:
+                                seen_sub.add(nb_p)
+                                sq.append(nb_p)
+                if len(sub_p) >= 3:
+                    fit_sub = _fit_patches(sub_p)
+                    if fit_sub is not None:
+                        cand_fitted.append((sub_p, fit_sub))
+                        cand_area += float(np.sum(p_areas_arr[np.asarray(sub_p, dtype=np.int64)]))
+            if cand_area > best_area + 1e-6:
+                best_area = cand_area
+                best_fitted = cand_fitted
+
+        fitted_pids: set[int] = set()
+        for sub_p, (st, ao, ad, rad, sa, inw) in best_fitted:
+            raw_faces.append(_emit_face(next_fid, st, sub_p, ao, ad, rad, sa, inw))
+            next_fid += 1
+            fitted_pids.update(sub_p)
+
+        rem_pids: List[int] = []
+        for rp in comp_p:
+            if rp in fitted_pids:
+                continue
+            if (
+                len(patch_tris[rp]) >= 2
+                and patch_areas[rp] >= 2.2
+                and patch_widths[rp] <= 4.5
+                and patch_max_spans[rp] >= 3.0
+                and patch_max_spans[rp] >= 5.0 * max(patch_widths[rp], 1e-6)
+            ):
+                nrm = p_norms_arr[rp]
+                cnt = p_cents_arr[rp]
+                raw_faces.append(
+                    _emit_face(
+                        next_fid,
+                        "PLANE",
+                        [rp],
+                        (float(cnt[0]), float(cnt[1]), float(cnt[2])),
+                        (float(nrm[0]), float(nrm[1]), float(nrm[2])),
+                        None,
+                        None,
+                        False,
+                    )
+                )
+                next_fid += 1
+            else:
+                rem_pids.append(rp)
+        rem_set = set(rem_pids)
+        seen_rem: set[int] = set()
+        for rp in rem_pids:
+            if rp in seen_rem:
+                continue
+            rem_sub: List[int] = []
+            rq = [rp]
+            seen_rem.add(rp)
+            while rq:
+                ur = rq.pop()
+                rem_sub.append(ur)
+                for nb_p in smooth_sets[ur]:
+                    if nb_p in rem_set and nb_p not in seen_rem:
+                        seen_rem.add(nb_p)
+                        rq.append(nb_p)
+            if len(rem_sub) == 1:
+                pid0 = rem_sub[0]
+                if patch_areas[pid0] < 2.5 and len(smooth_sets[pid0]) > 0:
+                    raw_faces.append(_emit_face(next_fid, "TOROIDAL_SURFACE", [pid0], None, None, None, None, False))
+                else:
+                    nrm = p_norms_arr[pid0]
+                    cnt = p_cents_arr[pid0]
+                    raw_faces.append(
+                        _emit_face(
+                            next_fid,
+                            "PLANE",
+                            [pid0],
+                            (float(cnt[0]), float(cnt[1]), float(cnt[2])),
+                            (float(nrm[0]), float(nrm[1]), float(nrm[2])),
+                            None,
+                            None,
+                            False,
+                        )
+                    )
+                next_fid += 1
+            else:
+                r_arr = np.asarray(rem_sub, dtype=np.int64)
+                tot_area = float(np.sum(p_areas_arr[r_arr]))
+                pts_r = np.vstack([patch_pts[p] for p in rem_sub])
+                spans_3d = np.max(pts_r, axis=0) - np.min(pts_r, axis=0)
+                n_r = p_norms_arr[r_arr]
+                sv_n = np.linalg.svd(n_r - np.mean(n_r, axis=0, keepdims=True), compute_uv=False)
+                is_doubly_curved = (
+                    len(rem_sub) >= 12
+                    and tot_area >= 1.5
+                    and len(sv_n) >= 3
+                    and float(sv_n[1]) >= 0.12
+                    and float(sv_n[2]) >= 0.03
+                    and float(np.min(spans_3d)) >= 0.30
+                )
+                is_large_sculptured = (
+                    len(rem_sub) >= 10
+                    and tot_area >= 18.0
+                    and len(sv_n) >= 2
+                    and float(sv_n[1]) >= 0.08
+                    and float(np.min(spans_3d)) >= 0.65
+                )
+                stype_rem = "B_SPLINE_SURFACE_WITH_KNOTS" if (is_doubly_curved or is_large_sculptured) else "TOROIDAL_SURFACE"
+                raw_faces.append(_emit_face(next_fid, stype_rem, rem_sub, None, None, None, None, False))
+                next_fid += 1
+
+    raw_pts_all = tris_v.reshape(-1, 3)
+    raw_bmin = tuple(float(v) for v in np.min(raw_pts_all, axis=0))
+    raw_bmax = tuple(float(v) for v in np.max(raw_pts_all, axis=0))
+
+    if auto_orient:
+        rot, axis_label = _choose_setup_orientation(raw_faces, raw_pts_all)
+        oriented_faces = _rotate_faces(raw_faces, rot)
+    else:
+        rot = np.eye(3, dtype=np.float64)
+        axis_label = "+Z"
+        oriented_faces = tuple(raw_faces)
+
+    ori_tris = np.vstack([f.triangles_mm for f in oriented_faces])
+    ori_pts = ori_tris.reshape(-1, 3)
+    ori_bmin = tuple(float(v) for v in np.min(ori_pts, axis=0))
+    ori_bmax = tuple(float(v) for v in np.max(ori_pts, axis=0))
+
+    inferred_unit = _infer_stl_unit_hint(
+        oriented_faces,
+        ori_bmin,  # type: ignore[arg-type]
+        ori_bmax,  # type: ignore[arg-type]
+        source_unit_hint,
+    )
+    op1_h, op2_h, op1_c, op2_c, op1_ff, op2_ff, req_op2 = _extract_brep_features(
+        oriented_faces,
+        ori_bmin,  # type: ignore[arg-type]
+        ori_bmax,  # type: ignore[arg-type]
+        inferred_unit,
+        has_explicit_thread=False,
+    )
+
+    return STEPLoadResult(
+        part_name=part_name,
+        source_unit=inferred_unit,
+        unit_to_mm=25.4 if inferred_unit == "inch" else 1.0,
+        raw_bounds_min_mm=raw_bmin,  # type: ignore[arg-type]
+        raw_bounds_max_mm=raw_bmax,  # type: ignore[arg-type]
+        setup_rotation=rot,
+        setup_axis_label=axis_label,
+        oriented_triangles_mm=ori_tris,
+        oriented_bounds_min_mm=ori_bmin,  # type: ignore[arg-type]
+        oriented_bounds_max_mm=ori_bmax,  # type: ignore[arg-type]
+        stl_bytes=triangles_to_binary_stl_bytes(ori_tris),
+        faces=oriented_faces,
+        op1_holes=op1_h,
+        op2_holes=op2_h,
+        op1_chamfers=op1_c,
+        op2_chamfers=op2_c,
+        op1_freeform=op1_ff,
+        op2_freeform=op2_ff,
+        requires_op2_flip=req_op2,
+    )
+
+
 __all__ = [
     "BRepChamferFeature",
     "BRepFreeformRegion",
     "BRepHoleFeature",
     "MAX_STEP_BYTES",
     "MAX_STEP_ENTITIES",
+    "MAX_STL_RECONSTRUCT_TRIANGLES",
     "STEPFaceRecord",
     "STEPLoadResult",
     "is_step_payload",
     "load_step_brep",
+    "reconstruct_brep_from_mesh",
     "triangles_to_binary_stl_bytes",
 ]

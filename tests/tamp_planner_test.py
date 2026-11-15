@@ -19,6 +19,7 @@ from cam.tamp_planner import (
     HoleBlueprint,
     PocketBlueprint,
     PrismaticPartBlueprint,
+    StockSizingError,
     build_stl_from_blueprint,
     execute_tamp_pipeline,
     export_tamp_result_to_viewer_bundle,
@@ -331,3 +332,71 @@ def test_tamp_pocket_rough_stock_to_leave_and_contour_finish_and_inch_post(tmp_p
     in_file = bundle_dir / "haas_ngc_packets" / in_rel.split("/")[-1]
     assert mm_file.is_file() and "G21" in mm_file.read_text(encoding="utf-8")
     assert in_file.is_file() and "G20" in in_file.read_text(encoding="utf-8")
+
+
+def test_custom_stock_sizing_op1_op2_and_validation(tmp_path) -> None:
+    # Prismatic part: 40x30x12 mm with a through-pocket so Op2 flip is triggered when forced
+    bp = PrismaticPartBlueprint(
+        part_id="tamp-cust-stock-00",
+        title="Custom Stock Sizing & Op2 Test",
+        outer_min_mm=(-20.0, -15.0, -12.0),
+        outer_max_mm=(20.0, 15.0, 0.0),
+        stock_top_margin_mm=1.5,
+        vise_grip_z_mm=3.0,
+        pockets=(
+            PocketBlueprint(
+                min_xy_mm=(-10.0, -7.0),
+                max_xy_mm=(10.0, 7.0),
+                floor_z_mm=-12.0,
+                corner_fillet_mm=2.5,
+            ),
+        ),
+        holes=(HoleBlueprint(center_xy_mm=(14.0, 0.0), diameter_mm=4.0, z_top_mm=0.0, z_bottom_mm=-8.0),),
+    )
+    stl_bytes = build_stl_from_blueprint(bp, pitch_mm=0.35)
+
+    # 1. Auto baseline records tight auto_stock_dims_mm and has_custom_stock=False
+    res_auto = execute_tamp_pipeline(stl_bytes, part_id="tamp-cust-auto", opt_iters_per_op=4)
+    assert res_auto.safety_pass is True
+    assert res_auto.cad_metadata["has_custom_stock"] is False
+    assert res_auto.cad_metadata["stock_mode"] == "auto"
+    assert res_auto.cad_metadata["stock_dims_mm"] == res_auto.cad_metadata["auto_stock_dims_mm"]
+    auto_x, auto_y, auto_z = res_auto.cad_metadata["auto_stock_dims_mm"]
+    assert auto_x >= 40.0 and auto_y >= 30.0 and auto_z >= 12.0
+
+    # 2. Undersized stock dimensions raise StockSizingError (fail fast)
+    with pytest.raises(StockSizingError, match="smaller than the minimum required"):
+        execute_tamp_pipeline(stl_bytes, part_id="tamp-bad-x", custom_stock_dims_mm=(35.0, 45.0, 22.0), opt_iters_per_op=0)
+    with pytest.raises(StockSizingError, match="smaller than the minimum required"):
+        execute_tamp_pipeline(stl_bytes, part_id="tamp-bad-y", custom_stock_dims_mm=(55.0, 25.0, 22.0), opt_iters_per_op=0)
+    with pytest.raises(StockSizingError, match="smaller than the minimum required"):
+        execute_tamp_pipeline(stl_bytes, part_id="tamp-bad-z", custom_stock_dims_mm=(65.0, 50.0, 10.0), opt_iters_per_op=0)
+
+    # 3. Larger bar stock (64 x 50 x 25.4 mm with 2.0 mm top margin) succeeds cleanly with 0 gouge & Op2 clearance
+    res_cust = execute_tamp_pipeline(
+        stl_bytes,
+        part_id="tamp-cust-large",
+        custom_stock_dims_mm=(64.0, 50.0, 25.4),
+        stock_top_margin_mm=2.0,
+        opt_iters_per_op=4,
+    )
+    assert res_cust.safety_pass is True
+    assert res_cust.gouge_volume_mm3 == pytest.approx(0.0, abs=1e-6)
+    assert res_cust.min_vise_clearance_mm >= 1.27
+    assert res_cust.cad_metadata["has_custom_stock"] is True
+    assert res_cust.cad_metadata["stock_mode"] == "custom"
+    assert res_cust.cad_metadata["stock_dims_mm"] == pytest.approx([64.0, 50.0, 25.4], abs=1e-3)
+    assert res_cust.cad_metadata["auto_stock_dims_mm"] == pytest.approx([auto_x, auto_y, auto_z], abs=0.5)
+    assert res_cust.cad_metadata["stock_top_margin_mm"] == pytest.approx(2.0, abs=1e-3)
+    assert res_cust.setup_sheet["stock_dims_mm"] == pytest.approx([64.0, 50.0, 25.4], abs=1e-3)
+    assert res_cust.setup_sheet["auto_stock_dims_mm"] == pytest.approx([auto_x, auto_y, auto_z], abs=0.5)
+    assert res_cust.setup_sheet["has_custom_stock"] is True
+    assert res_cust.features.stock_max_mm == pytest.approx((32.0, 25.0, 0.0), abs=1e-3)
+    assert res_cust.features.stock_min_mm == pytest.approx((-32.0, -25.0, -25.4), abs=1e-3)
+    assert res_cust.features.part_max_mm[2] == pytest.approx(-2.0, abs=1e-3)
+
+    case_json, _ = export_tamp_result_to_viewer_bundle(res_cust, tmp_path / "cust_run")
+    assert case_json["cad_metadata"]["has_custom_stock"] is True
+    assert case_json["cad_metadata"]["stock_dims_mm"] == pytest.approx([64.0, 50.0, 25.4], abs=1e-3)
+    assert case_json["stock_max_mm"] == pytest.approx([32.0, 25.0, 0.0], abs=1e-3)
+    assert case_json["stock_min_mm"] == pytest.approx([-32.0, -25.0, -25.4], abs=1e-3)

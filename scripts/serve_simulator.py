@@ -4,7 +4,7 @@
 Security posture:
 - Binds strictly to ``127.0.0.1``, ``::1``, or ``localhost``; refuses ``0.0.0.0`` and non-loopback binds.
 - Per-route HTTP method allow-list (``GET``, ``HEAD`` on static assets & ``/api/session``; ``POST`` only on
-  ``/api/machine-part``; ``405`` with accurate ``Allow`` header on all other verbs).
+  ``/api/machine-part`` and ``/api/delete-part``; ``405`` with accurate ``Allow`` header on all other verbs).
 - Strict ``Content-Security-Policy`` (no ``unsafe-inline`` or ``unsafe-eval``), ``X-Frame-Options: DENY``,
   ``X-Content-Type-Options: nosniff``, ``Permissions-Policy``, ``Cache-Control: no-store``, and COOP/CORP.
 - Expiring ``HttpOnly; SameSite=Strict`` server-side sessions + HMAC-bound Synchronizer CSRF token
@@ -33,6 +33,7 @@ import http.cookies
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -57,8 +58,15 @@ from cam.multi_dialect_post import SUPPORTED_MULTI_DIALECTS
 from cam.probing import PROBING_DRIVERS
 from cam.step_brep import is_step_payload
 from cam.tamp_planner import (
+    MAX_CUSTOM_STOCK_XY_MM,
+    MAX_CUSTOM_STOCK_Z_MM,
+    MAX_STOCK_TOP_MARGIN_MM,
+    MIN_CUSTOM_STOCK_XY_MM,
+    MIN_CUSTOM_STOCK_Z_MM,
+    StockSizingError,
     execute_tamp_pipeline,
     export_tamp_result_to_viewer_bundle,
+    inspect_unmatched_cad_drills,
     load_stl_mesh,
 )
 from cam.tool_library import DEFAULT_TOOL_LIBRARY
@@ -69,6 +77,7 @@ LOGGER = logging.getLogger("diffcam.simulator_http")
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SERVED_BYTES = 64 * 1024 * 1024  # 64 MiB defensive static ceiling
 MAX_JSON_BODY_BYTES = 15 * 1024 * 1024  # 15 MiB max JSON envelope (covers 10 MiB base64 CAD)
+MAX_DELETE_BODY_BYTES = 16 * 1024  # 16 KiB max JSON body for /api/delete-part
 MAX_UPLOAD_CAD_BYTES = 10 * 1024 * 1024  # 10 MiB max decoded CAD binary/STEP payload
 
 RATE_LIMIT_MAX_REQUESTS = 240
@@ -81,13 +90,15 @@ MAX_ACTIVE_SESSIONS = 256
 
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+CUSTOM_CASE_ID_RE = re.compile(r"^custom-[A-Za-z0-9][A-Za-z0-9_-]{0,56}$")
 SAFE_TITLE_CHARS_RE = re.compile(r"[^A-Za-z0-9 _.#+/()-]+")
 
 ALLOWED_CAD_EXTENSIONS = frozenset({".step", ".stp", ".stl"})
 ALLOWED_UNIT_SYSTEMS = frozenset({"inches", "millimeters", "both"})
 ALLOWED_OUTPUT_UNITS = frozenset({"mm", "inch"})
 ALLOWED_SETUP_MODES = frozenset({"auto", "single_op1", "dual_op1_op2"})
-ALLOWED_CRIB_MODES = frozenset({"selected_crib", "all_unit"})
+ALLOWED_CRIB_MODES = frozenset({"selected_crib", "all_unit", "full_unit_library"})
+ALLOWED_STOCK_MODES = frozenset({"auto", "custom"})
 
 EXTENSION_CONTENT_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -138,6 +149,25 @@ def _resolve_session_secret() -> bytes:
         "DIFFCAM_SESSION_SECRET not configured; generating ephemeral 256-bit OS CSPRNG secret (instance-isolated)."
     )
     return secrets.token_bytes(32)
+
+
+def _atomic_write_json(target_path: Path, payload: Dict[str, Any], *, mode: int = 0o644) -> None:
+    """Atomically write a JSON dictionary to ``target_path`` via a sibling temp file."""
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    tmp_path = safe_resolve_under(target_path.parent, f".{target_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+    try:
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def validate_loopback_host(host: str) -> str:
@@ -285,10 +315,194 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
         self.valid_tool_ids = frozenset(t.tool_id for t in DEFAULT_TOOL_LIBRARY.tools)
 
         self.state_lock = threading.Lock()
+        self.quarantine_index_path = safe_resolve_under(self.run_dir, ".quarantine_index.json")
         self.cad_registry: Dict[str, Tuple[Path, str]] = {}
         self.dynamic_cases: Dict[str, Dict[str, Any]] = {}
         self.next_program_number: int = 2401
+        self._load_persisted_custom_state()
         super().__init__((validated_host, int(port)), SimulatorRequestHandler)
+
+    def _is_quarantined_file(self, candidate: Path) -> bool:
+        try:
+            if candidate.is_symlink():
+                return False
+            expected = safe_resolve_under(self.quarantine_root, candidate.name)
+            return expected == candidate.resolve()
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _manifest_entry_from_case_doc(cid: str, doc: Dict[str, Any]) -> Dict[str, Any]:
+        """Reconstruct a viewer manifest case entry from a saved ``cases/<cid>.json`` document."""
+        nom_s = same_s = same_gain = opt_s = opt_gain = 0.0
+        bench = doc.get("benchmark_table")
+        if isinstance(bench, list):
+            for row in bench:
+                if not isinstance(row, dict):
+                    continue
+                method = str(row.get("method") or "").lower()
+                if "naive" in method:
+                    nom_s = float(row.get("cycle_time_mean_s") or 0.0)
+                elif "same speed" in method:
+                    same_s = float(row.get("cycle_time_mean_s") or 0.0)
+                    same_gain = float(row.get("gain_mean_pct") or 0.0)
+                elif "optimal chipload" in method:
+                    opt_s = float(row.get("cycle_time_mean_s") or 0.0)
+                    opt_gain = float(row.get("gain_mean_pct") or 0.0)
+        if nom_s == 0.0 and opt_s == 0.0 and isinstance(doc.get("variants"), list):
+            for var in doc["variants"]:
+                if not isinstance(var, dict):
+                    continue
+                vid = str(var.get("id") or "")
+                metrics = var.get("metrics") or {}
+                if not isinstance(metrics, dict):
+                    continue
+                if vid == "nominal_cam":
+                    nom_s = float(metrics.get("cycle_time_s") or 0.0)
+                elif vid == "shac_chipload":
+                    same_s = float(metrics.get("cycle_time_s") or 0.0)
+                    same_gain = float(metrics.get("cycle_time_reduction_pct") or 0.0)
+                elif vid == "chipload_ste":
+                    opt_s = float(metrics.get("cycle_time_s") or 0.0)
+                    opt_gain = float(metrics.get("cycle_time_reduction_pct") or 0.0)
+
+        return {
+            "case_id": cid,
+            "part_title": str(doc.get("part_title") or cid),
+            "family": str(doc.get("family") or "Custom CAD"),
+            "split": str(doc.get("split") or "custom_cad"),
+            "source_cad_id": str(doc.get("source_cad_id") or cid),
+            "can_replan": bool(doc.get("can_replan", True)),
+            "deletable": bool(doc.get("deletable", True)),
+            "nominal_cycle_time_s": nom_s,
+            "ste_cycle_time_s": same_s,
+            "ste_gain_pct": same_gain,
+            "chipload_cycle_time_s": opt_s,
+            "chipload_gain_pct": opt_gain,
+            "shac_cycle_time_s": same_s,
+            "shac_gain_pct": same_gain,
+            "rustcnc_download_url": str(doc.get("rustcnc_download_url") or ""),
+            "case_json_url": f"/data/cases/{cid}.json",
+        }
+
+    def _save_quarantine_index_unlocked(self) -> None:
+        """Persist quarantined CAD mappings to a private 0o600 index outside quarantine_root."""
+        entries: Dict[str, Dict[str, str]] = {}
+        for key, (cad_path, fname_hint) in self.cad_registry.items():
+            if not SAFE_ID_RE.fullmatch(key):
+                continue
+            if not self._is_quarantined_file(cad_path) or not cad_path.is_file():
+                continue
+            entries[key] = {
+                "q_name": cad_path.name,
+                "filename": PurePath(str(fname_hint or cad_path.name)).name,
+            }
+        _atomic_write_json(self.quarantine_index_path, {"entries": entries}, mode=0o600)
+
+    def _load_persisted_custom_state(self) -> None:
+        """Restore persisted quarantine CAD mappings and previously uploaded ``custom-*`` cases."""
+        if self.quarantine_index_path.is_file() and not self.quarantine_index_path.is_symlink():
+            try:
+                raw_idx = json.loads(self.quarantine_index_path.read_text(encoding="utf-8"))
+                entries = raw_idx.get("entries") if isinstance(raw_idx, dict) else None
+                if isinstance(entries, dict):
+                    for key, rec in entries.items():
+                        if not isinstance(key, str) or not SAFE_ID_RE.fullmatch(key) or not isinstance(rec, dict):
+                            continue
+                        q_name = str(rec.get("q_name") or "").strip()
+                        if not SAFE_FILENAME_RE.fullmatch(q_name):
+                            continue
+                        try:
+                            q_path = safe_resolve_under(self.quarantine_root, q_name)
+                        except ValueError:
+                            continue
+                        if q_path.is_file() and not q_path.is_symlink():
+                            clean_fname = PurePath(str(rec.get("filename") or q_name)).name or q_name
+                            self.cad_registry[key] = (q_path, clean_fname)
+            except Exception as exc:
+                LOGGER.warning("Ignoring unreadable quarantine index %s: %s", self.quarantine_index_path, type(exc).__name__)
+
+        try:
+            cases_dir = safe_resolve_under(self.sim_data_root, "cases")
+        except ValueError:
+            return
+        if not cases_dir.is_dir() or cases_dir.is_symlink():
+            return
+
+        cand_files: List[Tuple[float, str, Path]] = []
+        for p in cases_dir.glob("custom-*.json"):
+            try:
+                if not p.is_file() or p.is_symlink():
+                    continue
+                if safe_resolve_under(cases_dir, p.name) != p.resolve():
+                    continue
+                if not CUSTOM_CASE_ID_RE.fullmatch(p.stem):
+                    continue
+                cand_files.append((p.stat().st_mtime, p.name, p))
+            except (OSError, ValueError):
+                continue
+
+        cand_files.sort(key=lambda item: (item[0], item[1]))
+        for _, _, p in cand_files:
+            cid = p.stem
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(doc, dict) or doc.get("case_id") != cid or doc.get("deletable", True) is False:
+                continue
+            entry = self._manifest_entry_from_case_doc(cid, doc)
+            self.dynamic_cases[cid] = entry
+            src_cad_id = entry["source_cad_id"]
+            if src_cad_id in self.cad_registry and cid not in self.cad_registry:
+                self.cad_registry[cid] = self.cad_registry[src_cad_id]
+            m_prog = re.search(r"/O(\d{5})_", entry["rustcnc_download_url"])
+            if m_prog:
+                self.next_program_number = max(self.next_program_number, int(m_prog.group(1)) + 1)
+
+    def _manifest_contains_case_unlocked(self, case_id: str) -> bool:
+        try:
+            manifest_path = safe_resolve_under(self.sim_data_root, "manifest.json")
+        except ValueError:
+            return False
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            return False
+        try:
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        cases = doc.get("cases") if isinstance(doc, dict) else None
+        return isinstance(cases, list) and any(isinstance(c, dict) and c.get("case_id") == case_id for c in cases)
+
+    def _sync_manifest_custom_case_unlocked(self, case_id: str, entry: Optional[Dict[str, Any]]) -> None:
+        """Upsert or remove ``case_id`` in ``simulator_viewer/manifest.json`` atomically."""
+        manifest_path = safe_resolve_under(self.sim_data_root, "manifest.json")
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            return
+        try:
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(doc, dict) or not isinstance(doc.get("cases"), list):
+            return
+
+        cases_list = [c for c in doc["cases"] if isinstance(c, dict)]
+        if entry is None:
+            filtered = [c for c in cases_list if c.get("case_id") != case_id]
+            if len(filtered) == len(cases_list):
+                return
+            doc["cases"] = filtered
+        else:
+            updated = False
+            for idx, existing in enumerate(cases_list):
+                if existing.get("case_id") == case_id:
+                    cases_list[idx] = dict(entry)
+                    updated = True
+                    break
+            if not updated:
+                cases_list.insert(0, dict(entry))
+            doc["cases"] = cases_list
+        _atomic_write_json(manifest_path, doc, mode=0o644)
 
     def allowed_origins(self) -> Tuple[str, ...]:
         port = int(self.server_address[1])
@@ -540,11 +754,12 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         if reg is not None and reg[0].is_file() and not reg[0].is_symlink():
             return reg[0], reg[1], src_id, None, ""
 
-        if src_id in EXAMPLE_PARTS_ALLOWLIST:
-            fname, _ = EXAMPLE_PARTS_ALLOWLIST[src_id]
+        src_id_lower = src_id.lower()
+        if src_id_lower in EXAMPLE_PARTS_ALLOWLIST:
+            fname, _ = EXAMPLE_PARTS_ALLOWLIST[src_id_lower]
             ex_path = safe_resolve_under(srv.example_parts_root, fname)
             if ex_path.is_file() and not ex_path.is_symlink():
-                return ex_path, fname, src_id, None, ""
+                return ex_path, fname, src_id_lower, None, ""
 
         # Check TAMP STL input packet fallback (e.g. tamp-flanged-bracket)
         try:
@@ -554,30 +769,46 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             pass
 
+        # Fallback to bundled simulator target STL mesh (matches build_example_cases)
+        try:
+            sim_stl = safe_resolve_under(srv.sim_data_root, f"meshes/{src_id}_target.stl")
+            if sim_stl.is_file() and not sim_stl.is_symlink():
+                return sim_stl, sim_stl.name, src_id, None, ""
+        except ValueError:
+            pass
+
         return None, "", "", HTTPStatus.NOT_FOUND, "Original CAD source not found for re-planning; please upload the CAD file."
 
-    def _handle_machine_part_post(self) -> None:
-        srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
+    def _read_authenticated_json_post(
+        self,
+        srv: SimulatorHTTPServer,
+        *,
+        max_body_bytes: int,
+        rate_limiter: SlidingWindowRateLimiter,
+        rate_limit_msg: str,
+        too_large_msg: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Enforce Origin, CSRF, rate limit, JSON Content-Type, bounded length, and dict JSON body."""
         client_ip = str(self.client_address[0]) if self.client_address else "local"
 
         if not self._verify_same_origin_post(srv):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin POST forbidden."})
-            return
+            return None
 
         sid = self._extract_session_id()
         csrf_hdr = (self.headers.get("X-CSRF-Token") or "").strip()
         if not srv.sessions.verify_csrf(sid, csrf_hdr):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or expired session CSRF token."})
-            return
+            return None
 
-        if not srv.compute_rate_limiter.allow(client_ip):
-            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Machining rate limit exceeded; please wait a moment."})
-            return
+        if not rate_limiter.allow(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": rate_limit_msg})
+            return None
 
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype != "application/json":
             self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected Content-Type: application/json."})
-            return
+            return None
 
         try:
             content_len = int(self.headers.get("Content-Length") or "-1")
@@ -585,20 +816,33 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             content_len = -1
         if content_len <= 0:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty request body."})
-            return
-        if content_len > MAX_JSON_BODY_BYTES:
-            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request payload exceeds 15 MiB limit."})
-            return
+            return None
+        if content_len > max_body_bytes:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": too_large_msg})
+            return None
 
         try:
             raw_body = self.rfile.read(content_len)
             req_data = json.loads(raw_body.decode("utf-8"))
         except Exception:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Malformed JSON request payload."})
-            return
+            return None
 
         if not isinstance(req_data, dict):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object body."})
+            return None
+        return req_data
+
+    def _handle_machine_part_post(self) -> None:
+        srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
+        req_data = self._read_authenticated_json_post(
+            srv,
+            max_body_bytes=MAX_JSON_BODY_BYTES,
+            rate_limiter=srv.compute_rate_limiter,
+            rate_limit_msg="Machining rate limit exceeded; please wait a moment.",
+            too_large_msg="Request payload exceeds 15 MiB limit.",
+        )
+        if req_data is None:
             return
 
         # Strict allow-list validation of all machining options
@@ -629,7 +873,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         allowed_tool_ids: Optional[List[str]] = None
         if crib_mode == "selected_crib":
             raw_ids = req_data.get("allowed_tool_ids")
-            if not isinstance(raw_ids, list) or len(raw_ids) == 0 or len(raw_ids) > 800:
+            if not isinstance(raw_ids, list) or len(raw_ids) == 0 or len(raw_ids) > 2000:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Select at least one valid tool in the Tool Crib."})
                 return
             validated_ids = [str(tid) for tid in raw_ids if isinstance(tid, str) and tid in srv.valid_tool_ids]
@@ -673,6 +917,99 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         enable_chamfer = bool(req_data.get("enable_chamfer", True))
         enable_threading = bool(req_data.get("enable_threading", True))
 
+        stock_mode = str(req_data.get("stock_mode") or "auto").strip().lower()
+        if stock_mode not in ALLOWED_STOCK_MODES:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid stock_mode (must be auto or custom)."})
+            return
+
+        raw_top_margin = req_data.get("stock_top_margin_mm", 1.5)
+        if raw_top_margin is None:
+            stock_top_margin_mm = 1.5
+        elif isinstance(raw_top_margin, bool):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_top_margin_mm must be a finite number."})
+            return
+        else:
+            try:
+                stock_top_margin_mm = float(raw_top_margin)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_top_margin_mm must be a finite number."})
+                return
+            if not math.isfinite(stock_top_margin_mm) or stock_top_margin_mm < 0.0 or stock_top_margin_mm > MAX_STOCK_TOP_MARGIN_MM:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"stock_top_margin_mm must be between 0.0 and {MAX_STOCK_TOP_MARGIN_MM:g} mm."},
+                )
+                return
+
+        custom_stock_dims_mm: Optional[Tuple[float, float, float]] = None
+        if stock_mode == "custom":
+            raw_dims = req_data.get("stock_dims_mm")
+            if not isinstance(raw_dims, (list, tuple)) or len(raw_dims) != 3:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "stock_dims_mm must be a [X, Y, Z] array of 3 dimensions in mm when stock_mode is custom."},
+                )
+                return
+            parsed_dims: List[float] = []
+            for item in raw_dims:
+                if isinstance(item, bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_dims_mm values must be finite numbers."})
+                    return
+                try:
+                    val = float(item)
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_dims_mm values must be finite numbers."})
+                    return
+                if not math.isfinite(val):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_dims_mm values must be finite numbers."})
+                    return
+                parsed_dims.append(val)
+            sx, sy, sz = parsed_dims[0], parsed_dims[1], parsed_dims[2]
+            if (
+                sx < MIN_CUSTOM_STOCK_XY_MM
+                or sx > MAX_CUSTOM_STOCK_XY_MM
+                or sy < MIN_CUSTOM_STOCK_XY_MM
+                or sy > MAX_CUSTOM_STOCK_XY_MM
+                or sz < MIN_CUSTOM_STOCK_Z_MM
+                or sz > MAX_CUSTOM_STOCK_Z_MM
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": (
+                            f"stock_dims_mm out of range: XY must be {MIN_CUSTOM_STOCK_XY_MM:g}-{MAX_CUSTOM_STOCK_XY_MM:g} mm, "
+                            f"Z must be {MIN_CUSTOM_STOCK_Z_MM:g}-{MAX_CUSTOM_STOCK_Z_MM:g} mm."
+                        )
+                    },
+                )
+                return
+            custom_stock_dims_mm = (sx, sy, sz)
+
+        raw_prompt_dt = req_data.get("prompt_drill_tolerance", False)
+        if not isinstance(raw_prompt_dt, bool):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt_drill_tolerance must be a boolean."})
+            return
+        prompt_drill_tolerance = raw_prompt_dt
+
+        raw_drill_tol = req_data.get("drill_tolerance_mm", None)
+        drill_tolerance_mm: Optional[float] = None
+        if raw_drill_tol is not None:
+            if isinstance(raw_drill_tol, bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "drill_tolerance_mm must be a finite number."})
+                return
+            try:
+                dt_val = float(raw_drill_tol)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "drill_tolerance_mm must be a finite number."})
+                return
+            if not math.isfinite(dt_val) or dt_val < 0.0 or dt_val > 5.0:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "drill_tolerance_mm must be between 0.0 and 5.0 mm."},
+                )
+                return
+            drill_tolerance_mm = dt_val
+
         if source_mode == "upload":
             cad_path, fname_hint, src_cad_id, err_st, err_msg = self._quarantine_uploaded_cad(
                 srv, str(req_data.get("filename") or ""), str(req_data.get("cad_base64") or "")
@@ -682,6 +1019,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 return
             with srv.state_lock:
                 srv.cad_registry[src_cad_id] = (cad_path, fname_hint)
+                srv._save_quarantine_index_unlocked()
         else:
             cad_path, fname_hint, src_cad_id, err_st, err_msg = self._resolve_replan_or_example_cad(
                 srv, source_mode, req_data
@@ -694,6 +1032,45 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         if not raw_title:
             raw_title = Path(fname_hint).stem
         clean_title = SAFE_TITLE_CHARS_RE.sub("", raw_title).strip()[:48] or "Custom CAD Part"
+
+        if prompt_drill_tolerance and drill_tolerance_mm is None:
+            try:
+                drill_check = inspect_unmatched_cad_drills(
+                    cad_path,
+                    filename_hint=fname_hint,
+                    unit_system=None if unit_sys == "both" else unit_sys,
+                    allowed_tool_ids=allowed_tool_ids,
+                    setup_mode=setup_mode,
+                    custom_stock_dims_mm=custom_stock_dims_mm,
+                    stock_top_margin_mm=stock_top_margin_mm,
+                )
+            except StockSizingError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except Exception as exc:
+                LOGGER.error("Drill inspection failed for %s: %s", fname_hint, type(exc).__name__)
+                self._send_json(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    {"error": "Unable to inspect CAD holes for the supplied geometry."},
+                )
+                return
+            if drill_check.get("has_unmatched"):
+                raw_cid = str(req_data.get("case_id") or "")
+                safe_cid = raw_cid if SAFE_ID_RE.fullmatch(raw_cid) else ""
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": False,
+                        "needs_drill_tolerance": True,
+                        "source_cad_id": src_cad_id,
+                        "case_id": safe_cid,
+                        "part_title": clean_title,
+                        "unmatched_holes": drill_check["unmatched_holes"],
+                        "max_diff_mm": drill_check["max_diff_mm"],
+                        "suggested_tolerance_mm": drill_check["suggested_tolerance_mm"],
+                    },
+                )
+                return
 
         with srv.state_lock:
             prog_num = srv.next_program_number
@@ -726,6 +1103,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 enable_chamfer=enable_chamfer,
                 enable_threading=enable_threading,
                 output_units=out_units,
+                custom_stock_dims_mm=custom_stock_dims_mm,
+                stock_top_margin_mm=stock_top_margin_mm,
+                drill_tolerance_mm=drill_tolerance_mm,
             )
             _, manifest_entry = export_tamp_result_to_viewer_bundle(
                 res,
@@ -735,6 +1115,10 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 source_cad_id=src_cad_id,
                 can_replan=True,
             )
+        except StockSizingError as stock_err:
+            LOGGER.warning("Custom stock validation failed for %s: %s", part_id, stock_err)
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(stock_err)})
+            return
         except Exception as exc:
             LOGGER.error("Automated CAD planning failed for %s: %s", part_id, type(exc).__name__)
             self._send_json(
@@ -743,9 +1127,12 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        manifest_entry["deletable"] = True
         with srv.state_lock:
             srv.cad_registry[part_id] = (cad_path, fname_hint)
             srv.dynamic_cases[part_id] = manifest_entry
+            srv._save_quarantine_index_unlocked()
+            srv._sync_manifest_custom_case_unlocked(part_id, manifest_entry)
 
         self._send_json(
             HTTPStatus.OK,
@@ -754,6 +1141,115 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 "case_entry": manifest_entry,
                 "case_json_url": manifest_entry["case_json_url"],
                 "warnings": res.warnings,
+            },
+        )
+
+    @staticmethod
+    def _unlink_matching_files(dir_path: Path, name_re: re.Pattern[str]) -> None:
+        if not dir_path.is_dir() or dir_path.is_symlink():
+            return
+        for cand in list(dir_path.iterdir()):
+            if not name_re.fullmatch(cand.name) or cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                resolved = safe_resolve_under(dir_path, cand.name)
+                if resolved == cand.resolve():
+                    resolved.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                continue
+
+    @staticmethod
+    def _unlink_safe_file(root: Path, rel_path: str) -> None:
+        try:
+            target = safe_resolve_under(root, rel_path)
+            if target.is_file() and not target.is_symlink():
+                target.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
+    def _handle_delete_part_post(self) -> None:
+        srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
+        req_data = self._read_authenticated_json_post(
+            srv,
+            max_body_bytes=MAX_DELETE_BODY_BYTES,
+            rate_limiter=srv.rate_limiter,
+            rate_limit_msg="Rate limit exceeded; please wait a moment.",
+            too_large_msg="Request payload exceeds 16 KiB limit.",
+        )
+        if req_data is None:
+            return
+
+        case_id = str(req_data.get("case_id") or "").strip()
+        if not SAFE_ID_RE.fullmatch(case_id):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid case_id."})
+            return
+        if not CUSTOM_CASE_ID_RE.fullmatch(case_id):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Built-in benchmark and example parts cannot be deleted."},
+            )
+            return
+
+        escaped_id = re.escape(case_id)
+        mesh_re = re.compile(rf"^{escaped_id}_[A-Za-z0-9_-]+\.stl$")
+        haas_re = re.compile(rf"^O\d{{5}}_{escaped_id}(?:_(?:mm|in))?\.nc$")
+
+        with srv.state_lock:
+            case_json_path = safe_resolve_under(srv.sim_data_root, f"cases/{case_id}.json")
+            case_exists = (
+                (case_id in srv.dynamic_cases)
+                or (case_json_path.is_file() and not case_json_path.is_symlink())
+                or srv._manifest_contains_case_unlocked(case_id)
+            )
+            if not case_exists:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Uploaded part not found."})
+                return
+
+            dyn_entry = srv.dynamic_cases.get(case_id) or {}
+            source_cad_id = str(dyn_entry.get("source_cad_id") or "").strip()
+            if not source_cad_id and case_json_path.is_file() and not case_json_path.is_symlink():
+                try:
+                    case_doc = json.loads(case_json_path.read_text(encoding="utf-8"))
+                    if isinstance(case_doc, dict):
+                        source_cad_id = str(case_doc.get("source_cad_id") or "").strip()
+                except Exception:
+                    source_cad_id = ""
+
+            srv.dynamic_cases.pop(case_id, None)
+            srv._sync_manifest_custom_case_unlocked(case_id, None)
+
+            if case_json_path.is_file() and not case_json_path.is_symlink():
+                case_json_path.unlink(missing_ok=True)
+            self._unlink_matching_files(safe_resolve_under(srv.sim_data_root, "meshes"), mesh_re)
+            self._unlink_matching_files(srv.haas_root, haas_re)
+            self._unlink_safe_file(srv.rustcnc_root, f"{case_id}.rustcnc")
+            self._unlink_safe_file(srv.camotics_root, f"{case_id}.camotics")
+
+            reg_part = srv.cad_registry.pop(case_id, None)
+            reg_src = None
+            if (
+                source_cad_id
+                and SAFE_ID_RE.fullmatch(source_cad_id)
+                and not any(dc.get("source_cad_id") == source_cad_id for dc in srv.dynamic_cases.values())
+            ):
+                reg_src = srv.cad_registry.pop(source_cad_id, None)
+
+            still_referenced = {p.resolve() for (p, _) in srv.cad_registry.values()}
+            for cand_reg in (reg_part, reg_src):
+                if cand_reg is None:
+                    continue
+                cp = cand_reg[0]
+                if srv._is_quarantined_file(cp) and cp.resolve() not in still_referenced and cp.is_file():
+                    cp.unlink(missing_ok=True)
+            srv._save_quarantine_index_unlocked()
+            remaining_cases = list(srv.dynamic_cases.values())
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "deleted_case_id": case_id,
+                "dynamic_cases": remaining_cases,
             },
         )
 
@@ -772,7 +1268,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         if segments == ["api", "session"]:
             self._handle_api_session()
             return
-        if segments == ["api", "machine-part"]:
+        if segments in (["api", "machine-part"], ["api", "delete-part"]):
             self._send_plain_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.", allow_methods="POST")
             return
 
@@ -813,7 +1309,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
 
     def _allowed_methods_for_current_path(self) -> str:
         segments, err = self._clean_path_segments(self.path)
-        if err is None and segments == ["api", "machine-part"]:
+        if err is None and segments in (["api", "machine-part"], ["api", "delete-part"]):
             return "POST"
         return "GET, HEAD"
 
@@ -830,6 +1326,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             return
         if segments == ["api", "machine-part"]:
             self._handle_machine_part_post()
+            return
+        if segments == ["api", "delete-part"]:
+            self._handle_delete_part_post()
             return
         self._send_plain_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.", allow_methods="GET, HEAD")
 

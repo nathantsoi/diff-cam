@@ -853,6 +853,8 @@ def build_setup_sheet(
     operations_table: Sequence[Dict[str, Any]],
     probing_config: Optional[ProbingConfig] = None,
     output_units: str = "mm",
+    auto_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
+    has_custom_stock: bool = False,
 ) -> Dict[str, Any]:
     """Build a complete operator Setup Sheet & Per-Tool OTS schedule for the webapp."""
     unit_norm = "inch" if str(output_units).lower() in {"in", "inch", "inches", "imperial", "g20"} else "mm"
@@ -1104,6 +1106,12 @@ def build_setup_sheet(
             stylus_disc_diameter_mm=ts.stylus_disc_diameter_mm,
         ),
         "stock_dims_mm": [lx, ly, lz],
+        "auto_stock_dims_mm": (
+            [round(float(d), 3) for d in auto_stock_dims_mm]
+            if auto_stock_dims_mm is not None
+            else [lx, ly, lz]
+        ),
+        "has_custom_stock": bool(has_custom_stock),
         "stock_min_mm": [round(float(v), 3) for v in stock_min_mm],
         "stock_max_mm": [round(float(v), 3) for v in stock_max_mm],
         "part_dims_mm": [px, py, pz],

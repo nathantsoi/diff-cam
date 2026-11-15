@@ -71,6 +71,7 @@ from cam.arbitrary_cad_ops import (
     optimize_arbitrary_cwe_plan,
 )
 from cam.feeds_and_speeds import (
+    INCH_MM,
     MachineEnvelopeSpec,
     compute_feeds_and_speeds,
     compute_holemaking_feeds_and_speeds,
@@ -100,10 +101,12 @@ from cam.step_brep import (
     STEPLoadResult,
     is_step_payload,
     load_step_brep,
+    reconstruct_brep_from_mesh,
     triangles_to_binary_stl_bytes,
 )
 from cam.tool_library import (
     DEFAULT_TOOL_LIBRARY,
+    EXACT_DRILL_MATCH_TOL_MM,
     CatalogToolRecord,
     HolderSpec,
     StandardToolLibrary,
@@ -371,6 +374,81 @@ KURT_DX6_BED_HEIGHT_MM = 73.025        # 2.875 in (table to precision slide ways
 KURT_DX6_BODY_LENGTH_MM = 429.26       # 16.90 in (overall cast ductile-iron body)
 KURT_DX6_PARALLEL_THICKNESS_MM = 3.175 # 0.125 in (precision ground steel parallels)
 
+MIN_CUSTOM_STOCK_XY_MM: float = 4.0
+MAX_CUSTOM_STOCK_XY_MM: float = KURT_DX6_MAX_OPENING_REV_MM
+MIN_CUSTOM_STOCK_Z_MM: float = 3.0
+MAX_CUSTOM_STOCK_Z_MM: float = 200.0
+DEFAULT_STOCK_TOP_MARGIN_MM: float = 1.5
+MIN_STOCK_TOP_MARGIN_MM: float = 0.0
+MAX_STOCK_TOP_MARGIN_MM: float = 50.0
+
+
+class StockSizingError(ValueError):
+    """Deterministic user-facing error when custom workpiece stock violates part or vise bounds."""
+
+
+def _validate_custom_stock_params(
+    custom_stock_dims_mm: Optional[Tuple[float, float, float]],
+    stock_top_margin_mm: float,
+) -> None:
+    """Validate custom stock dimensions and top face allowance against finite shop bounds."""
+    if isinstance(stock_top_margin_mm, bool) or not isinstance(stock_top_margin_mm, (int, float)):
+        raise StockSizingError("Top Z face allowance must be a finite number in mm.")
+    top_m = float(stock_top_margin_mm)
+    if not math.isfinite(top_m) or not (MIN_STOCK_TOP_MARGIN_MM <= top_m <= MAX_STOCK_TOP_MARGIN_MM):
+        raise StockSizingError(
+            f"Top Z face allowance must be between {MIN_STOCK_TOP_MARGIN_MM:.1f} and {MAX_STOCK_TOP_MARGIN_MM:.1f} mm "
+            f"(0.000 to {MAX_STOCK_TOP_MARGIN_MM / 25.4:.3f} in)."
+        )
+
+    if custom_stock_dims_mm is None:
+        return
+    if not isinstance(custom_stock_dims_mm, (tuple, list)) or len(custom_stock_dims_mm) != 3:
+        raise StockSizingError("Custom stock dimensions must contain three finite [X, Y, Z] values in mm.")
+    parsed: List[float] = []
+    for val in custom_stock_dims_mm:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise StockSizingError("Custom stock dimensions must contain numeric finite [X, Y, Z] values in mm.")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise StockSizingError("Custom stock dimensions must be finite numbers.")
+        parsed.append(fval)
+
+    cx, cy, cz = parsed
+    if not (MIN_CUSTOM_STOCK_XY_MM <= cx <= MAX_CUSTOM_STOCK_XY_MM) or not (
+        MIN_CUSTOM_STOCK_XY_MM <= cy <= MAX_CUSTOM_STOCK_XY_MM
+    ):
+        raise StockSizingError(
+            f"Custom stock X/Y dimensions must be between {MIN_CUSTOM_STOCK_XY_MM:.1f} and {MAX_CUSTOM_STOCK_XY_MM:.1f} mm "
+            f"({MIN_CUSTOM_STOCK_XY_MM / 25.4:.3f} to {MAX_CUSTOM_STOCK_XY_MM / 25.4:.2f} in Kurt DX6 max opening)."
+        )
+    if not (MIN_CUSTOM_STOCK_Z_MM <= cz <= MAX_CUSTOM_STOCK_Z_MM):
+        raise StockSizingError(
+            f"Custom stock Z thickness must be between {MIN_CUSTOM_STOCK_Z_MM:.1f} and {MAX_CUSTOM_STOCK_Z_MM:.1f} mm "
+            f"({MIN_CUSTOM_STOCK_Z_MM / 25.4:.3f} to {MAX_CUSTOM_STOCK_Z_MM / 25.4:.2f} in)."
+        )
+
+
+def _check_custom_stock_fits_part(
+    *,
+    lx: float,
+    ly: float,
+    lz: float,
+    min_lx: float,
+    min_ly: float,
+    min_lz: float,
+    top_margin: float,
+) -> None:
+    """Ensure custom stock encloses the part envelope plus top Z margin and vise clearance."""
+    if lx + 1e-3 < min_lx or ly + 1e-3 < min_ly or lz + 1e-3 < min_lz:
+        raise StockSizingError(
+            f"Custom stock {lx:.2f} × {ly:.2f} × {lz:.2f} mm "
+            f"({lx / 25.4:.3f} × {ly / 25.4:.3f} × {lz / 25.4:.3f} in) is smaller than the minimum "
+            f"required {min_lx:.2f} × {min_ly:.2f} × {min_lz:.2f} mm "
+            f"({min_lx / 25.4:.3f} × {min_ly / 25.4:.3f} × {min_lz / 25.4:.3f} in) for part geometry, "
+            f"{top_margin:.2f} mm top Z allowance, and Kurt DX6 vise clearance."
+        )
+
 
 @dataclass(frozen=True)
 class ViseJawZone:
@@ -586,6 +664,7 @@ class RecognizedFeatures:
     ys_mm: np.ndarray
     z_target_grid_mm: np.ndarray
     is_step_cad: bool = False
+    has_cad_brep_features: bool = False
     source_unit: str = "mm"
     setup_axis_label: str = "+Z"
     part_name: str = ""
@@ -599,6 +678,9 @@ class RecognizedFeatures:
     requires_op2_flip: bool = False
     op2_z_target_grid_mm: Optional[np.ndarray] = None
     vise_grip_z_mm: float = 2.0
+    auto_stock_dims_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    min_stock_dims_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    has_custom_stock: bool = False
 
 
 def rasterize_stl_top_heightfield(
@@ -696,38 +778,203 @@ def _is_step_source(source: Union[str, Path, bytes], filename_hint: str = "") ->
     return False
 
 
+def _partition_brep_features_to_g54(
+    brep_res: STEPLoadResult,
+    shift: Tuple[float, float, float],
+    prov_stock_min: Tuple[float, float, float],
+    eff_pitch: float,
+    z_target: np.ndarray,
+) -> Tuple[
+    Tuple[BRepHoleFeature, ...],
+    List[BRepHoleFeature],
+    Tuple[BRepChamferFeature, ...],
+    Tuple[BRepFreeformRegion, ...],
+    bool,
+]:
+    """Shift B-Rep features to G54 and route roof-occluded blind holes to Op2."""
+    dx, dy, dz = shift
+    nx_g, ny_g = z_target.shape
+    op1_holes_list: List[BRepHoleFeature] = []
+    extra_op2_shifted: List[BRepHoleFeature] = []
+    for h in brep_res.op1_holes:
+        hs = h.shifted(dx, dy, dz)
+        rad_occ = max(0.6 * eff_pitch, 0.35 * hs.diameter_mm)
+        ix0_h = max(0, int(math.floor((hs.center_xy_mm[0] - rad_occ - prov_stock_min[0]) / eff_pitch)))
+        ix1_h = min(nx_g, int(math.ceil((hs.center_xy_mm[0] + rad_occ - prov_stock_min[0]) / eff_pitch)) + 1)
+        iy0_h = max(0, int(math.floor((hs.center_xy_mm[1] - rad_occ - prov_stock_min[1]) / eff_pitch)))
+        iy1_h = min(ny_g, int(math.ceil((hs.center_xy_mm[1] + rad_occ - prov_stock_min[1]) / eff_pitch)) + 1)
+        z_roof_min = (
+            float(np.min(z_target[ix0_h:ix1_h, iy0_h:iy1_h]))
+            if (ix0_h < ix1_h and iy0_h < iy1_h)
+            else hs.z_bottom_mm
+        )
+        if z_roof_min > hs.z_bottom_mm + max(1.5, 0.55 * hs.diameter_mm):
+            extra_op2_shifted.append(hs)
+        else:
+            op1_holes_list.append(hs)
+    op1_holes_g54 = tuple(op1_holes_list)
+    op1_chamf_g54 = tuple(c.shifted(dx, dy, dz) for c in brep_res.op1_chamfers)
+    op1_ff_g54 = tuple(f.shifted(dx, dy, dz) for f in brep_res.op1_freeform)
+    requires_op2_eff = bool(brep_res.requires_op2_flip or len(extra_op2_shifted) > 0)
+    return op1_holes_g54, extra_op2_shifted, op1_chamf_g54, op1_ff_g54, requires_op2_eff
+
+
+def _build_op2_g55_data(
+    brep_res: STEPLoadResult,
+    shifted_tris: np.ndarray,
+    through_cells: np.ndarray,
+    shift: Tuple[float, float, float],
+    stock_min: Tuple[float, float, float],
+    stock_max: Tuple[float, float, float],
+    part_min: Tuple[float, float, float],
+    part_max: Tuple[float, float, float],
+    extra_op2_shifted: Sequence[BRepHoleFeature],
+    eff_pitch: float,
+) -> Tuple[
+    np.ndarray,
+    Tuple[BRepHoleFeature, ...],
+    Tuple[BRepChamferFeature, ...],
+    Tuple[BRepFreeformRegion, ...],
+]:
+    """Build flipped G55 Op2 heightfield and transform Op2 B-Rep features."""
+    dx, dy, dz = shift
+    lz = -float(stock_min[2])
+    flip_tris = shifted_tris.copy()
+    flip_tris[:, :, 1] = -shifted_tris[:, :, 1]
+    flip_tris[:, :, 2] = -lz - shifted_tris[:, :, 2]
+    mesh_g55 = STLMesh(
+        triangles_mm=flip_tris,
+        bounds_min_mm=(part_min[0], -part_max[1], -lz - part_max[2]),
+        bounds_max_mm=(part_max[0], -part_min[1], -lz - part_min[2]),
+        signed_volume_mm3=1.0,
+    )
+    _, _, z_op2_raw = rasterize_stl_top_heightfield(
+        mesh_g55, stock_min, stock_max, (0.0, 0.0, 0.0), pitch_mm=eff_pitch
+    )
+    op2_part_bot = -lz - part_max[2]
+    z_op2_target = np.maximum(z_op2_raw, op2_part_bot)
+    op2_through = z_op2_raw <= (stock_min[2] + 1e-3)
+    z_op2_target[op2_through] = max(stock_min[2], op2_part_bot - 0.5)
+    carrier_hat_op2 = round(float(part_min[2] - stock_min[2]), 4)
+    op1_cut_through_g55 = through_cells[:, ::-1]
+    z_op2_target[op2_through & op1_cut_through_g55] = max(stock_min[2], -carrier_hat_op2)
+
+    op2_holes_g55: List[BRepHoleFeature] = []
+    for hs in [*(h.shifted(dx, dy, dz) for h in brep_res.op2_holes), *extra_op2_shifted]:
+        op2_holes_g55.append(
+            BRepHoleFeature(
+                side="op2_bottom",
+                center_xy_mm=(hs.center_xy_mm[0], round(-hs.center_xy_mm[1], 4)),
+                diameter_mm=hs.diameter_mm,
+                z_top_mm=round(-lz - hs.z_bottom_mm, 4),
+                z_bottom_mm=round(-lz - hs.z_top_mm, 4),
+                is_through=hs.is_through,
+                counterbore_diameter_mm=hs.counterbore_diameter_mm,
+                counterbore_depth_mm=hs.counterbore_depth_mm,
+                countersink_diameter_mm=hs.countersink_diameter_mm,
+                countersink_angle_deg=hs.countersink_angle_deg,
+                thread_spec=hs.thread_spec,
+                thread_major_mm=hs.thread_major_mm,
+                thread_pitch_mm=hs.thread_pitch_mm,
+            )
+        )
+
+    op2_chamf_g55: List[BRepChamferFeature] = []
+    for c in brep_res.op2_chamfers:
+        cs = c.shifted(dx, dy, dz)
+        op2_chamf_g55.append(
+            BRepChamferFeature(
+                side="op2_bottom",
+                z_top_mm=round(-lz - cs.z_bottom_mm, 4),
+                z_bottom_mm=round(-lz - cs.z_top_mm, 4),
+                width_mm=cs.width_mm,
+                angle_deg=cs.angle_deg,
+                polyline_xy_mm=tuple((px, round(-py, 4)) for px, py in cs.polyline_xy_mm),
+                is_circular_hole_chamfer=cs.is_circular_hole_chamfer,
+            )
+        )
+
+    op2_ff_g55: List[BRepFreeformRegion] = []
+    for ff in brep_res.op2_freeform:
+        ffs = ff.shifted(dx, dy, dz)
+        op2_ff_g55.append(
+            BRepFreeformRegion(
+                side="op2_bottom",
+                min_xy_mm=(ffs.min_xy_mm[0], round(-ffs.max_xy_mm[1], 4)),
+                max_xy_mm=(ffs.max_xy_mm[0], round(-ffs.min_xy_mm[1], 4)),
+                z_min_mm=round(-lz - ffs.z_max_mm, 4),
+                z_max_mm=round(-lz - ffs.z_min_mm, 4),
+                surface_types=ffs.surface_types,
+                area_mm2=ffs.area_mm2,
+            )
+        )
+
+    return z_op2_target, tuple(op2_holes_g55), tuple(op2_chamf_g55), tuple(op2_ff_g55)
+
+
 def load_cad_part(
     cad_source: Union[str, Path, bytes],
     *,
     filename_hint: str = "",
     auto_orient: bool = True,
     stock_top_margin_mm: float = 1.5,
+    custom_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
     vise_grip_z_mm: float = 2.0,
     pitch_mm: Optional[float] = None,
+    force_op2: bool = False,
 ) -> RecognizedFeatures:
     """Ingest arbitrary ISO 10303-21 STEP (``.step``/``.stp``) or ``.stl`` CAD into G54/G55 work coordinates."""
+    _validate_custom_stock_params(custom_stock_dims_mm, stock_top_margin_mm)
     if not _is_step_source(cad_source, filename_hint=filename_hint):
-        eff_pitch = float(pitch_mm) if pitch_mm is not None else 0.25
-        mesh_chk = load_stl_mesh(cad_source)
-        max_span_stl = max(
-            mesh_chk.bounds_max_mm[0] - mesh_chk.bounds_min_mm[0],
-            mesh_chk.bounds_max_mm[1] - mesh_chk.bounds_min_mm[1],
-        )
-        if pitch_mm is None and max_span_stl > 85.0:
-            eff_pitch = min(0.75, max(0.35, round((max_span_stl / 220.0) * 20.0) / 20.0))
-        feats_stl = recognize_part_from_stl(
+        return recognize_part_from_stl(
             cad_source,
+            filename_hint=filename_hint,
+            auto_orient=auto_orient,
             stock_top_margin_mm=stock_top_margin_mm,
+            custom_stock_dims_mm=custom_stock_dims_mm,
             vise_grip_z_mm=vise_grip_z_mm,
-            pitch_mm=eff_pitch,
+            pitch_mm=pitch_mm,
+            force_op2=force_op2,
         )
-        return feats_stl
 
     step_res: STEPLoadResult = load_step_brep(cad_source, auto_orient=auto_orient)
     bmin, bmax = step_res.oriented_bounds_min_mm, step_res.oriented_bounds_max_mm
     span_x = bmax[0] - bmin[0]
     span_y = bmax[1] - bmin[1]
-    max_xy = max(span_x, span_y)
+    part_h = bmax[2] - bmin[2]
+    has_custom = (custom_stock_dims_mm is not None) or (
+        not math.isclose(float(stock_top_margin_mm), DEFAULT_STOCK_TOP_MARGIN_MM, abs_tol=1e-4)
+    )
+    auto_lx = math.ceil(span_x * 2.0 - 1e-9) / 2.0
+    auto_ly = math.ceil(span_y * 2.0 - 1e-9) / 2.0
+    top_margin = (
+        round(float(stock_top_margin_mm), 4)
+        if has_custom
+        else round(round(stock_top_margin_mm / 0.5) * 0.5, 4)
+    )
+    grip_z = round(round(vise_grip_z_mm / 0.5) * 0.5, 4)
+
+    if custom_stock_dims_mm is not None:
+        lx = round(float(custom_stock_dims_mm[0]), 4)
+        ly = round(float(custom_stock_dims_mm[1]), 4)
+        custom_lz = round(float(custom_stock_dims_mm[2]), 4)
+        min_lz_prelim = part_h + top_margin + max(grip_z + PLAN_VISE_CLEARANCE_MM, 3.8 if (step_res.requires_op2_flip or force_op2) else 0.0)
+        if lx + 1e-3 < span_x or ly + 1e-3 < span_y:
+            _check_custom_stock_fits_part(
+                lx=lx,
+                ly=ly,
+                lz=custom_lz,
+                min_lx=span_x,
+                min_ly=span_y,
+                min_lz=min_lz_prelim,
+                top_margin=top_margin,
+            )
+    else:
+        lx = auto_lx
+        ly = auto_ly
+        custom_lz = None
+
+    max_xy = max(span_x, span_y, lx, ly)
 
     if pitch_mm is None:
         if max_xy <= 65.0:
@@ -736,12 +983,6 @@ def load_cad_part(
             eff_pitch = min(0.75, max(0.35, round((max_xy / 230.0) * 20.0) / 20.0))
     else:
         eff_pitch = float(pitch_mm)
-
-    lx = math.ceil(span_x * 2.0 - 1e-9) / 2.0
-    ly = math.ceil(span_y * 2.0 - 1e-9) / 2.0
-    part_h = bmax[2] - bmin[2]
-    top_margin = round(round(stock_top_margin_mm / 0.5) * 0.5, 4)
-    grip_z = round(round(vise_grip_z_mm / 0.5) * 0.5, 4)
 
     stock_max = (0.5 * lx, 0.5 * ly, 0.0)
     shift = (
@@ -770,31 +1011,9 @@ def load_cad_part(
     through_cells = z_part_raw <= (prov_stock_min[2] + 1e-3)
     z_target[through_cells] = part_min[2] - 0.5
 
-    # Shift semantic B-Rep features into G54 (Op1) and partition occluded blind holes into Op2 (G55)
-    dx, dy, dz = shift
-    nx_g, ny_g = z_target.shape
-    op1_holes_list: List[BRepHoleFeature] = []
-    extra_op2_shifted: List[BRepHoleFeature] = []
-    for h in step_res.op1_holes:
-        hs = h.shifted(dx, dy, dz)
-        rad_occ = max(0.6 * eff_pitch, 0.35 * hs.diameter_mm)
-        ix0_h = max(0, int(math.floor((hs.center_xy_mm[0] - rad_occ - prov_stock_min[0]) / eff_pitch)))
-        ix1_h = min(nx_g, int(math.ceil((hs.center_xy_mm[0] + rad_occ - prov_stock_min[0]) / eff_pitch)) + 1)
-        iy0_h = max(0, int(math.floor((hs.center_xy_mm[1] - rad_occ - prov_stock_min[1]) / eff_pitch)))
-        iy1_h = min(ny_g, int(math.ceil((hs.center_xy_mm[1] + rad_occ - prov_stock_min[1]) / eff_pitch)) + 1)
-        z_roof_min = (
-            float(np.min(z_target[ix0_h:ix1_h, iy0_h:iy1_h]))
-            if (ix0_h < ix1_h and iy0_h < iy1_h)
-            else hs.z_bottom_mm
-        )
-        if z_roof_min > hs.z_bottom_mm + max(1.5, 0.55 * hs.diameter_mm):
-            extra_op2_shifted.append(hs)
-        else:
-            op1_holes_list.append(hs)
-    op1_holes_g54 = tuple(op1_holes_list)
-    op1_chamf_g54 = tuple(c.shifted(dx, dy, dz) for c in step_res.op1_chamfers)
-    op1_ff_g54 = tuple(f.shifted(dx, dy, dz) for f in step_res.op1_freeform)
-    requires_op2_eff = bool(step_res.requires_op2_flip or len(extra_op2_shifted) > 0)
+    op1_holes_g54, extra_op2_shifted, op1_chamf_g54, op1_ff_g54, requires_op2_eff = (
+        _partition_brep_features_to_g54(step_res, shift, prov_stock_min, eff_pitch, z_target)
+    )
 
     # Ensure stock height lz leaves >= 0.050 in (1.27 mm; planned >= 1.60 mm) clearance between ALL tools/probes and vise!
     op1_low_candidates: List[float] = [float(part_min[2]), -3.6]
@@ -804,15 +1023,38 @@ def load_cad_part(
     for cs in op1_chamf_g54:
         op1_low_candidates.append(float(cs.z_bottom_mm) - max(0.85, 0.55 * float(cs.width_mm)))
     lowest_op1_tool_z = min(op1_low_candidates)
-    min_carrier_hat = max(grip_z + PLAN_VISE_CLEARANCE_MM, 3.8 if requires_op2_eff else 0.0)
+    min_carrier_hat = max(grip_z + PLAN_VISE_CLEARANCE_MM, 3.8 if (requires_op2_eff or force_op2) else 0.0)
     req_lz = max(
         part_h + top_margin + min_carrier_hat,
         grip_z - lowest_op1_tool_z + PLAN_VISE_CLEARANCE_MM,
     )
-    lz = math.ceil(req_lz * 2.0 - 1e-9) / 2.0
+    dz_top = DEFAULT_STOCK_TOP_MARGIN_MM - top_margin
+    auto_lowest_z = min(
+        [cand - dz_top if idx != 1 else -3.6 for idx, cand in enumerate(op1_low_candidates)]
+    )
+    auto_req_lz = max(
+        part_h + DEFAULT_STOCK_TOP_MARGIN_MM + min_carrier_hat,
+        grip_z - auto_lowest_z + PLAN_VISE_CLEARANCE_MM,
+    )
+    auto_lz = math.ceil(auto_req_lz * 2.0 - 1e-9) / 2.0
+    if custom_lz is not None:
+        lz = custom_lz
+        _check_custom_stock_fits_part(
+            lx=lx,
+            ly=ly,
+            lz=lz,
+            min_lx=span_x,
+            min_ly=span_y,
+            min_lz=req_lz,
+            top_margin=top_margin,
+        )
+    else:
+        lz = math.ceil(req_lz * 2.0 - 1e-9) / 2.0
 
     stock_min = (-0.5 * lx, -0.5 * ly, -lz)
     z_target = np.maximum(z_target, stock_min[2])
+    has_carrier_hat = float(part_min[2] - stock_min[2]) > 0.25
+    requires_op2_final = bool(requires_op2_eff or has_carrier_hat)
 
     _, vise_jaws = select_kurt_dx6_workholding(
         stock_min,
@@ -821,77 +1063,21 @@ def load_cad_part(
         part_max_mm=part_max,
         vise_grip_z_mm=grip_z,
         top_face_depth_mm=top_margin,
-        has_op2=requires_op2_eff,
+        has_op2=requires_op2_final,
     )
 
-    # Op2 (-Z flipped G55) target heightfield under SO(3) 180-deg X-axis flip:
-    # F(x, y, z) = (x, -y, -lz - z) -> flip triangle winding (swap v1, v2) to preserve outward det=+1
-    flip_tris = shifted_tris.copy()
-    flip_tris[:, :, 1] = -shifted_tris[:, :, 1]
-    flip_tris[:, :, 2] = -lz - shifted_tris[:, :, 2]
-    mesh_g55 = STLMesh(
-        triangles_mm=flip_tris,
-        bounds_min_mm=(part_min[0], -part_max[1], -lz - part_max[2]),
-        bounds_max_mm=(part_max[0], -part_min[1], -lz - part_min[2]),
-        signed_volume_mm3=1.0,
+    z_op2_target, op2_holes_g55, op2_chamf_g55, op2_ff_g55 = _build_op2_g55_data(
+        step_res,
+        shifted_tris,
+        through_cells,
+        shift,
+        stock_min,
+        stock_max,
+        part_min,
+        part_max,
+        extra_op2_shifted,
+        eff_pitch,
     )
-    _, _, z_op2_raw = rasterize_stl_top_heightfield(
-        mesh_g55, stock_min, stock_max, (0.0, 0.0, 0.0), pitch_mm=eff_pitch
-    )
-    op2_part_bot = -lz - part_max[2]
-    z_op2_target = np.maximum(z_op2_raw, op2_part_bot)
-    op2_through = z_op2_raw <= (stock_min[2] + 1e-3)
-    z_op2_target[op2_through] = max(stock_min[2], op2_part_bot - 0.5)
-
-    op2_holes_g55: List[BRepHoleFeature] = []
-    for hs in [*(h.shifted(dx, dy, dz) for h in step_res.op2_holes), *extra_op2_shifted]:
-        op2_holes_g55.append(
-            BRepHoleFeature(
-                side="op2_bottom",
-                center_xy_mm=(hs.center_xy_mm[0], round(-hs.center_xy_mm[1], 4)),
-                diameter_mm=hs.diameter_mm,
-                z_top_mm=round(-lz - hs.z_bottom_mm, 4),
-                z_bottom_mm=round(-lz - hs.z_top_mm, 4),
-                is_through=hs.is_through,
-                counterbore_diameter_mm=hs.counterbore_diameter_mm,
-                counterbore_depth_mm=hs.counterbore_depth_mm,
-                countersink_diameter_mm=hs.countersink_diameter_mm,
-                countersink_angle_deg=hs.countersink_angle_deg,
-                thread_spec=hs.thread_spec,
-                thread_major_mm=hs.thread_major_mm,
-                thread_pitch_mm=hs.thread_pitch_mm,
-            )
-        )
-
-    op2_chamf_g55: List[BRepChamferFeature] = []
-    for c in step_res.op2_chamfers:
-        cs = c.shifted(dx, dy, dz)
-        op2_chamf_g55.append(
-            BRepChamferFeature(
-                side="op2_bottom",
-                z_top_mm=round(-lz - cs.z_bottom_mm, 4),
-                z_bottom_mm=round(-lz - cs.z_top_mm, 4),
-                width_mm=cs.width_mm,
-                angle_deg=cs.angle_deg,
-                polyline_xy_mm=tuple((px, round(-py, 4)) for px, py in cs.polyline_xy_mm),
-                is_circular_hole_chamfer=cs.is_circular_hole_chamfer,
-            )
-        )
-
-    op2_ff_g55: List[BRepFreeformRegion] = []
-    for ff in step_res.op2_freeform:
-        ffs = ff.shifted(dx, dy, dz)
-        op2_ff_g55.append(
-            BRepFreeformRegion(
-                side="op2_bottom",
-                min_xy_mm=(ffs.min_xy_mm[0], round(-ffs.max_xy_mm[1], 4)),
-                max_xy_mm=(ffs.max_xy_mm[0], round(-ffs.min_xy_mm[1], 4)),
-                z_min_mm=round(-lz - ffs.z_max_mm, 4),
-                z_max_mm=round(-lz - ffs.z_min_mm, 4),
-                surface_types=ffs.surface_types,
-                area_mm2=ffs.area_mm2,
-            )
-        )
 
     hole_bps = tuple(
         HoleBlueprint(
@@ -908,7 +1094,6 @@ def load_cad_part(
     for f in step_res.faces:
         if f.surface_type == "CYLINDRICAL_SURFACE" and f.inward_concave and f.radius_mm is not None and f.axis_dir is not None:
             if abs(f.axis_dir[2]) >= 0.92 and 0.75 <= f.radius_mm <= 8.0:
-                # Pocket fillet!
                 min_corner_r = min(min_corner_r, round(f.radius_mm, 3))
     z_top_part = float(np.max(z_target))
     top_face_depth = max(0.0, 0.0 - z_top_part)
@@ -945,46 +1130,127 @@ def load_cad_part(
         ys_mm=ys,
         z_target_grid_mm=z_target,
         is_step_cad=True,
+        has_cad_brep_features=True,
         source_unit=step_res.source_unit,
         setup_axis_label=step_res.setup_axis_label,
         part_name=step_res.part_name,
         target_stl_bytes=target_stl_bytes,
         brep_op1_holes=op1_holes_g54,
-        brep_op2_holes=tuple(op2_holes_g55),
+        brep_op2_holes=op2_holes_g55,
         brep_op1_chamfers=op1_chamf_g54,
-        brep_op2_chamfers=tuple(op2_chamf_g55),
+        brep_op2_chamfers=op2_chamf_g55,
         brep_op1_freeform=op1_ff_g54,
-        brep_op2_freeform=tuple(op2_ff_g55),
-        requires_op2_flip=requires_op2_eff,
+        brep_op2_freeform=op2_ff_g55,
+        requires_op2_flip=requires_op2_final,
         op2_z_target_grid_mm=z_op2_target,
         vise_grip_z_mm=grip_z,
+        auto_stock_dims_mm=(auto_lx, auto_ly, auto_lz),
+        min_stock_dims_mm=(round(span_x, 4), round(span_y, 4), round(req_lz, 4)),
+        has_custom_stock=has_custom,
     )
 
 
 def recognize_part_from_stl(
     stl_source: Union[str, Path, bytes],
     *,
+    filename_hint: str = "",
+    auto_orient: bool = False,
     stock_top_margin_mm: float = 1.5,
+    custom_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
     vise_grip_z_mm: float = 2.0,
-    pitch_mm: float = 0.25,
+    pitch_mm: Optional[float] = 0.25,
+    force_op2: bool = False,
 ) -> RecognizedFeatures:
-    """Automatically select stock/workholding and recognize 2.5D + hole features from an ``.stl`` (or STEP)."""
-    if _is_step_source(stl_source):
+    """Automatically select stock/workholding and extract 2.5D + B-Rep CAD features from an ``.stl`` (or STEP)."""
+    _validate_custom_stock_params(custom_stock_dims_mm, stock_top_margin_mm)
+    if _is_step_source(stl_source, filename_hint=filename_hint):
         return load_cad_part(
             stl_source,
+            filename_hint=filename_hint,
+            auto_orient=auto_orient,
             stock_top_margin_mm=stock_top_margin_mm,
+            custom_stock_dims_mm=custom_stock_dims_mm,
             vise_grip_z_mm=vise_grip_z_mm,
             pitch_mm=pitch_mm,
+            force_op2=force_op2,
         )
-    mesh = load_stl_mesh(stl_source)
+    raw_mesh = load_stl_mesh(stl_source)
+    part_stem = (
+        Path(filename_hint).stem
+        if filename_hint
+        else (Path(stl_source).stem if isinstance(stl_source, (str, Path)) else "stl_part")
+    )
+    brep_res = reconstruct_brep_from_mesh(
+        raw_mesh.triangles_mm,
+        auto_orient=auto_orient,
+        part_name=part_stem,
+    )
+    has_raw_cad_surfaces = bool(
+        brep_res.op1_holes
+        or brep_res.op2_holes
+        or brep_res.op1_chamfers
+        or brep_res.op2_chamfers
+        or brep_res.op1_freeform
+        or brep_res.op2_freeform
+        or brep_res.requires_op2_flip
+        or brep_res.setup_axis_label != "+Z"
+        or any(f.surface_type != "PLANE" for f in brep_res.faces)
+    )
+    mesh = STLMesh(
+        triangles_mm=brep_res.oriented_triangles_mm,
+        bounds_min_mm=brep_res.oriented_bounds_min_mm,
+        bounds_max_mm=brep_res.oriented_bounds_max_mm,
+        signed_volume_mm3=raw_mesh.signed_volume_mm3,
+    )
     bmin, bmax = mesh.bounds_min_mm, mesh.bounds_max_mm
 
-    # Quantize stock dimensions cleanly to 0.5 mm multiples for exact voxel alignment
-    lx = math.ceil((bmax[0] - bmin[0]) * 2.0 - 1e-9) / 2.0
-    ly = math.ceil((bmax[1] - bmin[1]) * 2.0 - 1e-9) / 2.0
+    span_x = bmax[0] - bmin[0]
+    span_y = bmax[1] - bmin[1]
     part_h = bmax[2] - bmin[2]
-    top_margin = round(round(stock_top_margin_mm / 0.5) * 0.5, 4)
+    has_custom = (custom_stock_dims_mm is not None) or (
+        not math.isclose(float(stock_top_margin_mm), DEFAULT_STOCK_TOP_MARGIN_MM, abs_tol=1e-4)
+    )
+
+    # Quantize auto stock dimensions cleanly to 0.5 mm multiples for exact voxel alignment
+    auto_lx = math.ceil(span_x * 2.0 - 1e-9) / 2.0
+    auto_ly = math.ceil(span_y * 2.0 - 1e-9) / 2.0
+    top_margin = (
+        round(float(stock_top_margin_mm), 4)
+        if has_custom
+        else round(round(stock_top_margin_mm / 0.5) * 0.5, 4)
+    )
     grip_z = round(round(vise_grip_z_mm / 0.5) * 0.5, 4)
+
+    if custom_stock_dims_mm is not None:
+        lx = round(float(custom_stock_dims_mm[0]), 4)
+        ly = round(float(custom_stock_dims_mm[1]), 4)
+        custom_lz = round(float(custom_stock_dims_mm[2]), 4)
+        min_stl_lz_prelim = part_h + top_margin + max(
+            grip_z + PLAN_VISE_CLEARANCE_MM,
+            3.8 if (brep_res.requires_op2_flip or force_op2) else 0.0,
+        )
+        if lx + 1e-3 < span_x or ly + 1e-3 < span_y:
+            _check_custom_stock_fits_part(
+                lx=lx,
+                ly=ly,
+                lz=custom_lz,
+                min_lx=span_x,
+                min_ly=span_y,
+                min_lz=min_stl_lz_prelim,
+                top_margin=top_margin,
+            )
+    else:
+        lx = auto_lx
+        ly = auto_ly
+        custom_lz = None
+
+    max_xy = max(span_x, span_y, lx, ly)
+    if pitch_mm is not None:
+        eff_pitch = float(pitch_mm)
+    elif has_raw_cad_surfaces:
+        eff_pitch = 0.30 if max_xy <= 65.0 else min(0.75, max(0.35, round((max_xy / 230.0) * 20.0) / 20.0))
+    else:
+        eff_pitch = 0.25 if max_xy <= 85.0 else min(0.75, max(0.35, round((max_xy / 220.0) * 20.0) / 20.0))
 
     stock_max = (0.5 * lx, 0.5 * ly, 0.0)
     # Shift STL so XY is centered at (0, 0) and part top sits at Z = -top_margin
@@ -995,16 +1261,29 @@ def recognize_part_from_stl(
     )
     part_min = (bmin[0] + shift[0], bmin[1] + shift[1], bmin[2] + shift[2])
     part_max = (bmax[0] + shift[0], bmax[1] + shift[1], bmax[2] + shift[2])
+    shifted_tris = mesh.triangles_mm + np.asarray(shift, dtype=np.float64)[None, None, :]
+    target_stl_bytes = triangles_to_binary_stl_bytes(shifted_tris)
 
     prov_stock_min = (-0.5 * lx, -0.5 * ly, min(part_min[2] - 25.0, -40.0))
     xs, ys, z_part_raw = rasterize_stl_top_heightfield(
-        mesh, prov_stock_min, stock_max, shift, pitch_mm=pitch_mm
+        mesh, prov_stock_min, stock_max, shift, pitch_mm=eff_pitch
     )
     # Support material below part bottom down to vise base so clamp base remains intact
     z_target = np.maximum(z_part_raw, part_min[2])
     # Preserve through-holes extending to part_min[2]: where z_part_raw <= prov_stock_min[2] + 1e-3, hole goes to part_min[2] - 0.5
     through_cells = z_part_raw <= (prov_stock_min[2] + 1e-3)
     z_target[through_cells] = part_min[2] - 0.5
+
+    if has_raw_cad_surfaces:
+        op1_holes_g54, extra_op2_shifted, op1_chamf_g54, op1_ff_g54, requires_op2_eff = (
+            _partition_brep_features_to_g54(brep_res, shift, prov_stock_min, eff_pitch, z_target)
+        )
+    else:
+        op1_holes_g54 = ()
+        extra_op2_shifted = []
+        op1_chamf_g54 = ()
+        op1_ff_g54 = ()
+        requires_op2_eff = False
 
     z_top_part = float(np.max(z_target))
     top_face_depth = max(0.0, 0.0 - z_top_part)
@@ -1027,22 +1306,22 @@ def recognize_part_from_stl(
         if np.any(high_plate):
             hx_idx, hy_idx = np.where(high_plate)
             boss_min_xy = (
-                round(float(xs[np.min(hx_idx)] - 0.5 * pitch_mm), 3),
-                round(float(ys[np.min(hy_idx)] - 0.5 * pitch_mm), 3),
+                round(float(xs[np.min(hx_idx)] - 0.5 * eff_pitch), 3),
+                round(float(ys[np.min(hy_idx)] - 0.5 * eff_pitch), 3),
             )
             boss_max_xy = (
-                round(float(xs[np.max(hx_idx)] + 0.5 * pitch_mm), 3),
-                round(float(ys[np.max(hy_idx)] + 0.5 * pitch_mm), 3),
+                round(float(xs[np.max(hx_idx)] + 0.5 * eff_pitch), 3),
+                round(float(ys[np.max(hy_idx)] + 0.5 * eff_pitch), 3),
             )
             border_vals = z_target[border_mask & depressed]
             ext_step_z = round(float(np.median(border_vals)) * 4.0) / 4.0
             # Remove the outer step ring from interior pocket/hole search
             gx, gy = np.meshgrid(xs, ys, indexing="ij")
             in_boss_box = (
-                (gx >= boss_min_xy[0] + pitch_mm)
-                & (gx <= boss_max_xy[0] - pitch_mm)
-                & (gy >= boss_min_xy[1] + pitch_mm)
-                & (gy <= boss_max_xy[1] - pitch_mm)
+                (gx >= boss_min_xy[0] + eff_pitch)
+                & (gx <= boss_max_xy[0] - eff_pitch)
+                & (gy >= boss_min_xy[1] + eff_pitch)
+                & (gy <= boss_max_xy[1] - eff_pitch)
             )
             interior_depressed = depressed & in_boss_box
 
@@ -1052,10 +1331,11 @@ def recognize_part_from_stl(
     pockets: List[PocketBlueprint] = []
     min_channel_mm = 20.0
     min_corner_r_mm = 3.0
+    for f in brep_res.faces:
+        if f.surface_type == "CYLINDRICAL_SURFACE" and f.inward_concave and f.radius_mm is not None and f.axis_dir is not None:
+            if abs(f.axis_dir[2]) >= 0.92 and 0.75 <= f.radius_mm <= 8.0:
+                min_corner_r_mm = min(min_corner_r_mm, round(f.radius_mm, 3))
 
-    # First detect deep circular holes relative to surrounding local floor
-    deep_thresh = np.percentile(z_target[interior_depressed], 20) if np.any(interior_depressed) else z_top_part
-    # Check top-level interior depressions, exterior flange holes, and sub-pocket floor depressions
     candidate_masks = [interior_depressed]
     if has_ext_step:
         deeper_than_flange = depressed & (~interior_depressed) & (z_target < ext_step_z - 0.35)
@@ -1072,15 +1352,25 @@ def recognize_part_from_stl(
                 candidate_masks.append(deeper_than_pocket)
 
     hole_mask_global = np.zeros_like(depressed)
+    if op1_holes_g54:
+        gxx, gyy = np.meshgrid(xs, ys, indexing="ij")
+        for hs in op1_holes_g54:
+            r_h_mask = 0.55 * max(
+                float(hs.diameter_mm),
+                float(hs.counterbore_diameter_mm or 0.0),
+                float(hs.countersink_diameter_mm or 0.0),
+            )
+            hole_mask_global |= ((gxx - hs.center_xy_mm[0]) ** 2 + (gyy - hs.center_xy_mm[1]) ** 2) <= (r_h_mask ** 2)
+
     for cmask in candidate_masks:
         for cx_i, cy_i in _connected_components_2d(cmask):
-            area_mm2 = float(len(cx_i)) * (pitch_mm * pitch_mm)
+            area_mm2 = float(len(cx_i)) * (eff_pitch * eff_pitch)
             if area_mm2 < 1.8:
                 continue
-            xmin_c = float(xs[np.min(cx_i)] - 0.5 * pitch_mm)
-            xmax_c = float(xs[np.max(cx_i)] + 0.5 * pitch_mm)
-            ymin_c = float(ys[np.min(cy_i)] - 0.5 * pitch_mm)
-            ymax_c = float(ys[np.max(cy_i)] + 0.5 * pitch_mm)
+            xmin_c = float(xs[np.min(cx_i)] - 0.5 * eff_pitch)
+            xmax_c = float(xs[np.max(cx_i)] + 0.5 * eff_pitch)
+            ymin_c = float(ys[np.min(cy_i)] - 0.5 * eff_pitch)
+            ymax_c = float(ys[np.max(cy_i)] + 0.5 * eff_pitch)
             w_x = xmax_c - xmin_c
             w_y = ymax_c - ymin_c
             aspect = max(w_x, w_y) / max(min(w_x, w_y), 1e-6)
@@ -1113,18 +1403,37 @@ def recognize_part_from_stl(
                     )
                     hole_mask_global[cx_i, cy_i] = True
 
+    if op1_holes_g54:
+        fused_holes: List[HoleBlueprint] = [
+            HoleBlueprint(
+                center_xy_mm=hs.center_xy_mm,
+                diameter_mm=hs.diameter_mm,
+                z_top_mm=hs.z_top_mm,
+                z_bottom_mm=hs.z_bottom_mm,
+            )
+            for hs in op1_holes_g54
+        ]
+        for hg in holes:
+            if not any(
+                math.hypot(hg.center_xy_mm[0] - hs.center_xy_mm[0], hg.center_xy_mm[1] - hs.center_xy_mm[1])
+                < 0.6 * max(float(hs.diameter_mm), float(hg.diameter_mm))
+                for hs in op1_holes_g54
+            ):
+                fused_holes.append(hg)
+        holes = fused_holes
+
     # Remaining large interior depressed regions are 2.5D pockets!
     pocket_mask = interior_depressed & (~hole_mask_global)
     for cx_i, cy_i in _connected_components_2d(pocket_mask):
-        area_mm2 = float(len(cx_i)) * (pitch_mm * pitch_mm)
+        area_mm2 = float(len(cx_i)) * (eff_pitch * eff_pitch)
         if area_mm2 < 25.0:
             continue
         ix_lo, ix_hi = int(np.min(cx_i)), int(np.max(cx_i))
         iy_lo, iy_hi = int(np.min(cy_i)), int(np.max(cy_i))
-        px0 = round(float(xs[ix_lo] - 0.5 * pitch_mm) * 2.0) / 2.0
-        px1 = round(float(xs[ix_hi] + 0.5 * pitch_mm) * 2.0) / 2.0
-        py0 = round(float(ys[iy_lo] - 0.5 * pitch_mm) * 2.0) / 2.0
-        py1 = round(float(ys[iy_hi] + 0.5 * pitch_mm) * 2.0) / 2.0
+        px0 = round(float(xs[ix_lo] - 0.5 * eff_pitch) * 2.0) / 2.0
+        px1 = round(float(xs[ix_hi] + 0.5 * eff_pitch) * 2.0) / 2.0
+        py0 = round(float(ys[iy_lo] - 0.5 * eff_pitch) * 2.0) / 2.0
+        py1 = round(float(ys[iy_hi] + 0.5 * eff_pitch) * 2.0) / 2.0
         p_floor = round(float(np.median(z_target[cx_i, cy_i])) * 2.0) / 2.0
 
         # Detect retained islands inside the pocket bounding box
@@ -1139,17 +1448,17 @@ def recognize_part_from_stl(
                 or np.max(icy) == (iy_hi - iy_lo)
             ):
                 # Estimate corner fillet radius from corner triangle/arc area: A_corner = (1 - pi/4) r^2
-                c_area = float(len(icx)) * (pitch_mm * pitch_mm)
+                c_area = float(len(icx)) * (eff_pitch * eff_pitch)
                 r_est = math.sqrt(max(c_area / (1.0 - math.pi / 4.0), 0.0))
                 if r_est >= 0.75:
                     min_corner_r_mm = min(min_corner_r_mm, round(r_est * 2.0) / 2.0)
                 continue
-            if len(icx) * (pitch_mm * pitch_mm) < 6.0:
+            if len(icx) * (eff_pitch * eff_pitch) < 6.0:
                 continue
-            il_x0 = round(float(xs[ix_lo + int(np.min(icx))] - 0.5 * pitch_mm) * 2.0) / 2.0
-            il_x1 = round(float(xs[ix_lo + int(np.max(icx))] + 0.5 * pitch_mm) * 2.0) / 2.0
-            il_y0 = round(float(ys[iy_lo + int(np.min(icy))] - 0.5 * pitch_mm) * 2.0) / 2.0
-            il_y1 = round(float(ys[iy_lo + int(np.max(icy))] + 0.5 * pitch_mm) * 2.0) / 2.0
+            il_x0 = round(float(xs[ix_lo + int(np.min(icx))] - 0.5 * eff_pitch) * 2.0) / 2.0
+            il_x1 = round(float(xs[ix_lo + int(np.max(icx))] + 0.5 * eff_pitch) * 2.0) / 2.0
+            il_y0 = round(float(ys[iy_lo + int(np.min(icy))] - 0.5 * eff_pitch) * 2.0) / 2.0
+            il_y1 = round(float(ys[iy_lo + int(np.max(icy))] + 0.5 * eff_pitch) * 2.0) / 2.0
             islands_found.append(((il_x0, il_y0), (il_x1, il_y1)))
             gaps = [il_x0 - px0, px1 - il_x1, il_y0 - py0, py1 - il_y1]
             for g in gaps:
@@ -1172,27 +1481,94 @@ def recognize_part_from_stl(
     # Size stock height lz so EVERY tool (including drill-point breakthrough & OMP40-2 side-web probe)
     # maintains >= 0.050 in (1.27 mm; planned >= 1.60 mm) clearance above Kurt DX6 jaws & parallels!
     stl_low_candidates: List[float] = [float(part_min[2]), -3.6]
-    for hl in holes:
-        stl_low_candidates.append(float(hl.z_bottom_mm) - 0.34 * float(hl.diameter_mm))
-        stl_low_candidates.append(float(hl.z_top_mm) - 0.52 * float(hl.diameter_mm))
+    if has_raw_cad_surfaces:
+        for hs in op1_holes_g54:
+            stl_low_candidates.append(float(hs.z_bottom_mm) - 0.34 * min(float(hs.diameter_mm), 13.5))
+            stl_low_candidates.append(float(hs.z_top_mm) - min(1.5, 0.52 * float(hs.diameter_mm)))
+        for cs in op1_chamf_g54:
+            stl_low_candidates.append(float(cs.z_bottom_mm) - max(0.85, 0.55 * float(cs.width_mm)))
+        for hl in holes:
+            if not any(
+                math.hypot(hl.center_xy_mm[0] - hs.center_xy_mm[0], hl.center_xy_mm[1] - hs.center_xy_mm[1])
+                < 0.6 * max(float(hs.diameter_mm), float(hl.diameter_mm))
+                for hs in op1_holes_g54
+            ):
+                stl_low_candidates.append(float(hl.z_bottom_mm) - 0.34 * float(hl.diameter_mm))
+                stl_low_candidates.append(float(hl.z_top_mm) - 0.52 * float(hl.diameter_mm))
+    else:
+        for hl in holes:
+            stl_low_candidates.append(float(hl.z_bottom_mm) - 0.34 * float(hl.diameter_mm))
+            stl_low_candidates.append(float(hl.z_top_mm) - 0.52 * float(hl.diameter_mm))
     lowest_stl_tool_z = min(stl_low_candidates)
+    min_stl_carrier_hat = max(grip_z + PLAN_VISE_CLEARANCE_MM, 3.8 if (requires_op2_eff or force_op2) else 0.0)
     req_stl_lz = max(
-        part_h + top_margin + grip_z + PLAN_VISE_CLEARANCE_MM,
+        part_h + top_margin + min_stl_carrier_hat,
         grip_z - lowest_stl_tool_z + PLAN_VISE_CLEARANCE_MM,
     )
-    lz = math.ceil(req_stl_lz * 2.0 - 1e-9) / 2.0
+    dz_top = DEFAULT_STOCK_TOP_MARGIN_MM - top_margin
+    auto_lowest_stl_z = min(
+        [cand - dz_top if idx != 1 else -3.6 for idx, cand in enumerate(stl_low_candidates)]
+    )
+    auto_req_stl_lz = max(
+        part_h + DEFAULT_STOCK_TOP_MARGIN_MM + min_stl_carrier_hat,
+        grip_z - auto_lowest_stl_z + PLAN_VISE_CLEARANCE_MM,
+    )
+    auto_lz = math.ceil(auto_req_stl_lz * 2.0 - 1e-9) / 2.0
+    if custom_lz is not None:
+        lz = custom_lz
+        _check_custom_stock_fits_part(
+            lx=lx,
+            ly=ly,
+            lz=lz,
+            min_lx=span_x,
+            min_ly=span_y,
+            min_lz=req_stl_lz,
+            top_margin=top_margin,
+        )
+    else:
+        lz = math.ceil(req_stl_lz * 2.0 - 1e-9) / 2.0
     stock_min = (-0.5 * lx, -0.5 * ly, -lz)
     z_target = np.maximum(z_target, stock_min[2])
 
-    _, vise_jaws = select_kurt_dx6_workholding(
-        stock_min,
-        stock_max,
-        part_min_mm=part_min,
-        part_max_mm=part_max,
-        vise_grip_z_mm=grip_z,
-        top_face_depth_mm=top_margin,
-        has_op2=False,
-    )
+    if has_raw_cad_surfaces:
+        has_carrier_hat = float(part_min[2] - stock_min[2]) > 0.25
+        requires_op2_final = bool(requires_op2_eff or has_carrier_hat)
+        _, vise_jaws = select_kurt_dx6_workholding(
+            stock_min,
+            stock_max,
+            part_min_mm=part_min,
+            part_max_mm=part_max,
+            vise_grip_z_mm=grip_z,
+            top_face_depth_mm=top_margin,
+            has_op2=requires_op2_final,
+        )
+        z_op2_target, op2_holes_g55, op2_chamf_g55, op2_ff_g55 = _build_op2_g55_data(
+            brep_res,
+            shifted_tris,
+            through_cells,
+            shift,
+            stock_min,
+            stock_max,
+            part_min,
+            part_max,
+            extra_op2_shifted,
+            eff_pitch,
+        )
+    else:
+        requires_op2_final = False
+        z_op2_target = None
+        op2_holes_g55 = ()
+        op2_chamf_g55 = ()
+        op2_ff_g55 = ()
+        _, vise_jaws = select_kurt_dx6_workholding(
+            stock_min,
+            stock_max,
+            part_min_mm=part_min,
+            part_max_mm=part_max,
+            vise_grip_z_mm=grip_z,
+            top_face_depth_mm=top_margin,
+            has_op2=False,
+        )
 
     return RecognizedFeatures(
         stock_min_mm=stock_min,
@@ -1212,6 +1588,24 @@ def recognize_part_from_stl(
         xs_mm=xs,
         ys_mm=ys,
         z_target_grid_mm=z_target,
+        is_step_cad=False,
+        has_cad_brep_features=has_raw_cad_surfaces,
+        source_unit=brep_res.source_unit,
+        setup_axis_label=brep_res.setup_axis_label,
+        part_name=brep_res.part_name,
+        target_stl_bytes=target_stl_bytes,
+        brep_op1_holes=op1_holes_g54,
+        brep_op2_holes=op2_holes_g55,
+        brep_op1_chamfers=op1_chamf_g54,
+        brep_op2_chamfers=op2_chamf_g55,
+        brep_op1_freeform=op1_ff_g54,
+        brep_op2_freeform=op2_ff_g55,
+        requires_op2_flip=requires_op2_final,
+        op2_z_target_grid_mm=z_op2_target,
+        vise_grip_z_mm=grip_z,
+        auto_stock_dims_mm=(auto_lx, auto_ly, auto_lz),
+        min_stock_dims_mm=(round(span_x, 4), round(span_y, 4), round(req_stl_lz, 4)),
+        has_custom_stock=has_custom,
     )
 
 
@@ -1434,6 +1828,7 @@ def _plan_arbitrary_cad_operations(
     probing_config: Optional[ProbingConfig] = None,
     enable_chamfer: bool,
     enable_threading: bool,
+    drill_tolerance_mm: Optional[float] = None,
     warnings_out: List[str],
 ) -> List[PlannedOperationSpec]:
     """Multi-tool, crib-constrained, Op1/Op2 task planner for arbitrary STEP/STL CAD."""
@@ -1588,9 +1983,14 @@ def _plan_arbitrary_cad_operations(
         drill_groups: Dict[str, Tuple[CatalogToolRecord, List[BRepHoleFeature]]] = {}
         helical_bores: List[Tuple[Tuple[float, float], float, float, float]] = []
 
+        eff_drill_tol = 0.12 if drill_tolerance_mm is None else max(0.0, float(drill_tolerance_mm))
         for hl in brep_holes:
             h_depth = max(0.5, hl.z_top_mm - hl.z_bottom_mm)
-            matched_tool, strat = library.match_closest_available_drill_or_mill(hl.diameter_mm, h_depth)
+            matched_tool, strat = library.match_closest_available_drill_or_mill(
+                hl.diameter_mm,
+                h_depth,
+                drill_tol_mm=eff_drill_tol,
+            )
             if strat == "drill" and matched_tool is not None:
                 grp = drill_groups.get(matched_tool.tool_id)
                 if grp is None:
@@ -1599,6 +1999,18 @@ def _plan_arbitrary_cad_operations(
                     grp[1].append(hl)
             elif strat == "helical_bore" and matched_tool is not None:
                 helical_bores.append((hl.center_xy_mm, hl.diameter_mm, hl.z_top_mm, hl.z_bottom_mm))
+            elif strat == "unmatched_drill":
+                closest_d = library.find_closest_drill(hl.diameter_mm, h_depth)
+                if closest_d is not None:
+                    delta_d = abs(closest_d.diameter_mm - hl.diameter_mm)
+                    warnings_out.append(
+                        f"{wcs}: Skipped Ø{hl.diameter_mm:.3f} mm hole — closest drill is "
+                        f"{closest_d.nominal_label} (Ø{closest_d.diameter_mm:.3f} mm, Δ={delta_d:.4f} mm > tol {eff_drill_tol:.4f} mm)."
+                    )
+                else:
+                    warnings_out.append(
+                        f"{wcs}: Skipped Ø{hl.diameter_mm:.3f} mm hole (no fitting drill within tolerance {eff_drill_tol:.4f} mm)."
+                    )
             elif strat == "pilot_drill" and matched_tool is not None:
                 grp = drill_groups.get(matched_tool.tool_id)
                 if grp is None:
@@ -2033,7 +2445,8 @@ def _plan_arbitrary_cad_operations(
     _add_hole_and_chamfer_ops(1, "G54", op1_holes_in, features.brep_op1_chamfers, features.brep_op1_freeform)
 
     # ---------------- SETUP 2: G55 Soft-Jaw Flip (Carrier-Hat + Underside Features) ----------------
-    do_op2 = (setup_mode == "dual_op1_op2") or (setup_mode == "auto" and features.requires_op2_flip)
+    has_carrier_hat = float(features.part_min_mm[2] - features.stock_min_mm[2]) > 0.25
+    do_op2 = (setup_mode == "dual_op1_op2") or (setup_mode == "auto" and (features.requires_op2_flip or has_carrier_hat))
     if do_op2:
         if eff_probing.enabled and eff_probing.enable_spindle_wcs_probe and eff_probing.probe_after_flip:
             _add_probe_op(2, "G55")
@@ -2051,6 +2464,7 @@ def _plan_arbitrary_cad_operations(
             doc_mm=min(2.5, hat_depth),
             woc_mm=woc_h2,
         )
+        split_op2_face_finish = hat_depth > ROUGH_STOCK_TO_LEAVE_MM + 0.05
         ops.append(
             PlannedOperationSpec(
                 op_index=len(ops) + 1,
@@ -2065,18 +2479,61 @@ def _plan_arbitrary_cad_operations(
                 target_hex_mm=fs_h2.chip_thickness_mm,
                 doc_mm=min(2.5, hat_depth),
                 woc_mm=woc_h2,
-                notes=f"G55 Op2 soft-jaw carrier-hat facing (-{hat_depth:.2f} mm) with {hat_tool.nominal_label}",
+                notes=(
+                    f"G55 Op2 carrier-hat rough facing (-{hat_depth:.2f} mm, 0.010 in stock) with {hat_tool.nominal_label}"
+                    if split_op2_face_finish
+                    else f"G55 Op2 soft-jaw carrier-hat facing (-{hat_depth:.2f} mm) with {hat_tool.nominal_label}"
+                ),
                 setup_index=2,
                 work_offset="G55",
             )
         )
+        if split_op2_face_finish:
+            fin_face_tool = face_mill_op2 if face_mill_op2 is not None else t_rough
+            tnum_hf2, hld_hf2, asm_hf2 = _assign_tnum(fin_face_tool)
+            woc_hf2 = 0.45 * fin_face_tool.diameter_mm
+            doc_hf2 = min(ROUGH_STOCK_TO_LEAVE_MM, hat_depth)
+            fs_hf2 = compute_feeds_and_speeds(
+                stock_material_id=stock_material_id,
+                tool_material_id=_eff_tool_mat(fin_face_tool),
+                cutter=fin_face_tool.to_cutter_geometry(),
+                machine=mach,
+                doc_mm=max(0.2, doc_hf2),
+                woc_mm=woc_hf2,
+            )
+            ops.append(
+                PlannedOperationSpec(
+                    op_index=len(ops) + 1,
+                    op_id=f"s2_op{len(ops) + 1}_face_finish",
+                    op_kind="op2_face_finish",
+                    tool_number=tnum_hf2,
+                    tool_record=fin_face_tool,
+                    holder_spec=hld_hf2,
+                    tool_assembly=asm_hf2,
+                    spindle_rpm=fs_hf2.spindle_rpm,
+                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.90, 0.85 * fs_hf2.feed_mm_s),
+                    target_hex_mm=fs_hf2.chip_thickness_mm,
+                    doc_mm=doc_hf2,
+                    woc_mm=woc_hf2,
+                    notes=f"G55 Op2 back-side finishing pass (0.010 in -> 0.000 in at Z=-{hat_depth:.2f} mm) with {fin_face_tool.nominal_label}",
+                    setup_index=2,
+                    work_offset="G55",
+                )
+            )
 
         if features.op2_z_target_grid_mm is not None:
             z_op2_top = round(0.0 - hat_depth, 4)
-            # Exclude through-holes already drilled from Op1 when checking if Op2 has genuine underside pockets/steps
+            # Exclude Op1 & Op2 hole cylinders when checking if Op2 has genuine underside pockets/steps
+            gx_o2, gy_o2 = np.meshgrid(features.xs_mm, features.ys_mm, indexing="ij")
             op2_recess_cells = (features.op2_z_target_grid_mm < z_op2_top - 0.35) & (
                 features.op2_z_target_grid_mm > (-features.stock_min_mm[2] + features.part_max_mm[2]) + 0.35
             )
+            for h1 in op1_holes_in:
+                rh = 0.5 * max(h1.diameter_mm, h1.counterbore_diameter_mm or 0.0, h1.countersink_diameter_mm or 0.0) + 0.45
+                op2_recess_cells &= ((gx_o2 - h1.center_xy_mm[0]) ** 2 + (gy_o2 + h1.center_xy_mm[1]) ** 2) > (rh * rh)
+            for h2 in features.brep_op2_holes:
+                rh = 0.5 * max(h2.diameter_mm, h2.counterbore_diameter_mm or 0.0, h2.countersink_diameter_mm or 0.0) + 0.45
+                op2_recess_cells &= ((gx_o2 - h2.center_xy_mm[0]) ** 2 + (gy_o2 - h2.center_xy_mm[1]) ** 2) > (rh * rh)
             if int(np.sum(op2_recess_cells)) >= 12:
                 tnum_r2, hld_r2, asm_r2 = _assign_tnum(t_rough)
                 doc_r2 = min(10.0, 0.72 * t_rough.flute_length_mm, 1.05 * t_rough.diameter_mm)
@@ -2194,6 +2651,7 @@ def plan_tamp_operations(
     probing_config: Optional[ProbingConfig] = None,
     enable_chamfer: bool = True,
     enable_threading: bool = True,
+    drill_tolerance_mm: Optional[float] = None,
     warnings_out: Optional[List[str]] = None,
 ) -> List[PlannedOperationSpec]:
     """Task-level search selecting tools, operation sequence, and physics speeds/feeds."""
@@ -2214,6 +2672,8 @@ def plan_tamp_operations(
 
     use_arbitrary = (
         features.is_step_cad
+        or features.has_cad_brep_features
+        or features.has_custom_stock
         or library.has_custom_crib
         or unit_system is not None
         or allowed_tool_ids is not None
@@ -2234,6 +2694,7 @@ def plan_tamp_operations(
             probing_config=eff_probing,
             enable_chamfer=enable_chamfer,
             enable_threading=enable_threading,
+            drill_tolerance_mm=drill_tolerance_mm,
             warnings_out=w_list,
         )
 
@@ -2920,7 +3381,11 @@ def _serialize_multitool_variant_for_viewer(
             r_dexel = (
                 0.35 * r_cut
                 if op.tool_record.entity_type == "ball end mill"
-                else (0.28 * r_cut if op.op_kind in ("countersink", "chamfer_contour", "thread_mill") else r_cut)
+                else (
+                    min(r_cut, max(0.85, float(op.doc_mm) + 0.15))
+                    if op.op_kind == "spot_drill"
+                    else (0.28 * r_cut if op.op_kind in ("countersink", "chamfer_contour", "thread_mill") else r_cut)
+                )
             )
             _sweep_removes_or_updates_dexels(
                 xs, ys, z_active, x0_grid, y0_grid, pitch, r_dexel, z_min_stock, z_max_stock, pa, pb, mutate=True
@@ -3168,7 +3633,7 @@ def _audit_multitool_safety(
         is_sub_bore_op = op.op_kind in ("thread_mill", "countersink", "chamfer_contour")
         r_active_cone = (
             min(r_cut, max(0.85, float(op.doc_mm) + 0.15))
-            if (op.op_kind == "spot_drill" and features.is_step_cad)
+            if op.op_kind == "spot_drill"
             else r_cut
         )
 
@@ -3239,7 +3704,7 @@ def _audit_multitool_safety(
         "holder_collision": holder_collision,
         "rapid_collision": rapid_collision,
         "safety_pass": (
-            gouge_mm3 <= (1.5 if features.is_step_cad else 0.5)
+            gouge_mm3 <= (1.5 if (features.is_step_cad or features.has_cad_brep_features) else 0.5)
             and not vise_collision
             and not holder_collision
             and not rapid_collision
@@ -3312,6 +3777,127 @@ def _post_seq_all_dialects(
     }
 
 
+def inspect_unmatched_cad_drills(
+    cad_source: Union[str, Path, bytes],
+    *,
+    filename_hint: str = "",
+    unit_system: Optional[str] = None,
+    allowed_tool_ids: Optional[Sequence[str]] = None,
+    setup_mode: str = "auto",
+    exact_tol_mm: float = EXACT_DRILL_MATCH_TOL_MM,
+    library: StandardToolLibrary = DEFAULT_TOOL_LIBRARY,
+    custom_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
+    stock_top_margin_mm: float = 1.5,
+) -> Dict[str, Any]:
+    """Check whether drillable holes in ``cad_source`` match exact twist drills in the active Tool Crib."""
+    unit_filter = unit_system if unit_system in ("inches", "millimeters") else None
+    sub_lib = (
+        library.subset(unit_system=unit_filter, allowed_tool_ids=allowed_tool_ids)
+        if (unit_filter is not None or allowed_tool_ids is not None)
+        else library
+    )
+    if not any(t.entity_type == "drill" for t in sub_lib.tools):
+        return {
+            "has_unmatched": False,
+            "part_name": Path(str(filename_hint or "part")).stem,
+            "unmatched_holes": [],
+            "max_diff_mm": 0.0,
+            "suggested_tolerance_mm": 0.0,
+        }
+
+    features = load_cad_part(
+        cad_source,
+        filename_hint=filename_hint,
+        stock_top_margin_mm=stock_top_margin_mm,
+        custom_stock_dims_mm=custom_stock_dims_mm,
+        force_op2=(setup_mode == "dual_op1_op2"),
+    )
+    has_carrier_hat = float(features.part_min_mm[2] - features.stock_min_mm[2]) > 0.25
+    do_op2 = (setup_mode == "dual_op1_op2") or (setup_mode == "auto" and (features.requires_op2_flip or has_carrier_hat))
+
+    op1_holes_chk = features.brep_op1_holes or tuple(
+        BRepHoleFeature(
+            side="op1_top",
+            center_xy_mm=h.center_xy_mm,
+            diameter_mm=h.diameter_mm,
+            z_top_mm=h.z_top_mm,
+            z_bottom_mm=h.z_bottom_mm,
+            is_through=(h.z_bottom_mm <= features.part_min_mm[2] + 0.25),
+        )
+        for h in features.holes
+    )
+    holes_to_chk: List[BRepHoleFeature] = list(op1_holes_chk)
+    if do_op2:
+        holes_to_chk.extend(features.brep_op2_holes)
+
+    grouped: Dict[Tuple[float, str], Dict[str, Any]] = {}
+    max_diff = 0.0
+    for hl in holes_to_chk:
+        h_depth = max(0.5, hl.z_top_mm - hl.z_bottom_mm)
+        _, strat = sub_lib.match_closest_available_drill_or_mill(
+            hl.diameter_mm,
+            h_depth,
+            drill_tol_mm=exact_tol_mm,
+        )
+        if strat != "unmatched_drill":
+            continue
+        closest = sub_lib.find_closest_drill(hl.diameter_mm, h_depth)
+        if closest is None:
+            continue
+        diff_mm = abs(closest.diameter_mm - hl.diameter_mm)
+        max_diff = max(max_diff, diff_mm)
+        gkey = (round(hl.diameter_mm, 4), hl.side)
+        if gkey in grouped:
+            grouped[gkey]["count"] += 1
+        else:
+            grouped[gkey] = {
+                "diameter_mm": round(hl.diameter_mm, 4),
+                "diameter_in": round(hl.diameter_mm / INCH_MM, 5),
+                "count": 1,
+                "side": hl.side,
+                "closest_tool_id": closest.tool_id,
+                "closest_label": closest.nominal_label,
+                "closest_diameter_mm": round(closest.diameter_mm, 4),
+                "closest_diameter_in": round(closest.diameter_mm / INCH_MM, 5),
+                "diff_mm": round(diff_mm, 4),
+                "diff_in": round(diff_mm / INCH_MM, 5),
+            }
+
+    items = sorted(grouped.values(), key=lambda x: (x["diameter_mm"], x["side"]))
+    suggested = round(max(max_diff + 0.003, 0.0254), 4) if items else 0.0
+    return {
+        "has_unmatched": bool(items),
+        "part_name": features.part_name or Path(str(filename_hint or "part")).stem,
+        "unmatched_holes": items,
+        "max_diff_mm": round(max_diff, 4),
+        "suggested_tolerance_mm": suggested,
+    }
+
+
+def _mask_holes_in_heightfield(
+    z_grid: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    holes_xy_r_z: Sequence[Tuple[float, float, float, float]],
+) -> np.ndarray:
+    """Seal drillable hole cylinders flush with their surrounding face so 2.5D mills do not bore them."""
+    if not holes_xy_r_z:
+        return z_grid
+    out = z_grid.copy()
+    pitch = float(xs[1] - xs[0]) if len(xs) > 1 else 0.5
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    for cx, cy, r_mask, z_mouth in holes_xy_r_z:
+        r2 = (gx - float(cx)) ** 2 + (gy - float(cy)) ** 2
+        r_hole = max(0.2, float(r_mask) - 0.12)
+        ring = (r2 >= (r_hole + 0.10) ** 2) & (r2 <= (r_hole + max(0.9, 2.2 * pitch)) ** 2)
+        z_ring = float(np.median(z_grid[ring])) if np.any(ring) else float(z_mouth)
+        z_seal = min(float(z_mouth), z_ring)
+        in_h = r2 <= float(r_mask) ** 2
+        if np.any(in_h):
+            out[in_h] = np.maximum(out[in_h], z_seal)
+    return out
+
+
 def execute_tamp_pipeline(
     stl_source: Union[str, Path, bytes],
     *,
@@ -3335,6 +3921,9 @@ def execute_tamp_pipeline(
     enable_chamfer: bool = True,
     enable_threading: bool = True,
     output_units: Optional[str] = None,
+    custom_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
+    stock_top_margin_mm: float = 1.5,
+    drill_tolerance_mm: Optional[float] = None,
 ) -> TAMPMultiToolResult:
     """End-to-end STEP/STL CAD -> 6-axis B-Rep recognition -> Crib TAMP -> Persistent-IPW DiffCAM -> 6-dialect G-code."""
     t0 = time.perf_counter()
@@ -3353,7 +3942,13 @@ def execute_tamp_pipeline(
         )
     )
 
-    features = load_cad_part(stl_source, filename_hint=filename_hint)
+    features = load_cad_part(
+        stl_source,
+        filename_hint=filename_hint,
+        stock_top_margin_mm=stock_top_margin_mm,
+        custom_stock_dims_mm=custom_stock_dims_mm,
+        force_op2=(setup_mode == "dual_op1_op2"),
+    )
     ops_planned = plan_tamp_operations(
         features,
         library=library,
@@ -3369,11 +3964,14 @@ def execute_tamp_pipeline(
         probing_config=eff_probing,
         enable_chamfer=enable_chamfer,
         enable_threading=enable_threading,
+        drill_tolerance_mm=drill_tolerance_mm,
         warnings_out=warnings_list,
     )
 
     use_arbitrary = (
         features.is_step_cad
+        or features.has_cad_brep_features
+        or features.has_custom_stock
         or library.has_custom_crib
         or unit_filter is not None
         or allowed_tool_ids is not None
@@ -3418,9 +4016,90 @@ def execute_tamp_pipeline(
     )
     pitch = float(features.xs_mm[1] - features.xs_mm[0])
 
+    # Extract G54 / G55 triangle meshes for exact slice-projected contour finishing
+    tris_g54: Optional[np.ndarray] = None
+    tris_g55: Optional[np.ndarray] = None
+    if features.target_stl_bytes:
+        try:
+            tris_g54 = load_stl_mesh(features.target_stl_bytes).triangles_mm
+            tris_g55 = tris_g54.copy()
+            tris_g55[:, :, 1] = -tris_g54[:, :, 1]
+            tris_g55[:, :, 2] = float(features.stock_min_mm[2]) - tris_g54[:, :, 2]
+        except Exception:
+            tris_g54 = None
+            tris_g55 = None
+
+    # Build masked drillable hole cylinders so 2.5D milling & contour finishing never bore holes that twist drills cut
+    active_sub_lib = (
+        library.subset(unit_system=unit_filter, allowed_tool_ids=allowed_tool_ids)
+        if (unit_filter is not None or allowed_tool_ids is not None)
+        else library
+    )
+    avail_drills = [t for t in active_sub_lib.tools if t.entity_type == "drill"]
+    max_drill_d = max((t.diameter_mm for t in avail_drills), default=0.0)
+    eff_tol_mask = 0.12 if drill_tolerance_mm is None else max(0.0, float(drill_tolerance_mm))
+
+    masked_op1_holes: List[Tuple[float, float, float, float]] = []
+    if avail_drills:
+        op1_h_src = features.brep_op1_holes or tuple(
+            BRepHoleFeature(
+                side="op1_top",
+                center_xy_mm=h.center_xy_mm,
+                diameter_mm=h.diameter_mm,
+                z_top_mm=h.z_top_mm,
+                z_bottom_mm=h.z_bottom_mm,
+                is_through=(h.z_bottom_mm <= features.part_min_mm[2] + 0.25),
+            )
+            for h in features.holes
+        )
+        for hl in op1_h_src:
+            if hl.diameter_mm <= max_drill_d + max(eff_tol_mask, 0.25):
+                z_mouth_h = (
+                    float(hl.z_top_mm - hl.counterbore_depth_mm)
+                    if (hl.counterbore_diameter_mm and hl.counterbore_depth_mm and hl.counterbore_diameter_mm > hl.diameter_mm + 0.35)
+                    else float(hl.z_top_mm)
+                )
+                masked_op1_holes.append(
+                    (float(hl.center_xy_mm[0]), float(hl.center_xy_mm[1]), 0.5 * float(hl.diameter_mm) + 0.12, z_mouth_h)
+                )
+    for op_p in ops_planned:
+        if op_p.setup_index == 1 and op_p.op_kind == "peck_drill":
+            for hl in op_p.brep_holes_spec:
+                z_mouth_h = (
+                    float(hl.z_top_mm - hl.counterbore_depth_mm)
+                    if (hl.counterbore_diameter_mm and hl.counterbore_depth_mm and hl.counterbore_diameter_mm > hl.diameter_mm + 0.35)
+                    else float(hl.z_top_mm)
+                )
+                masked_op1_holes.append(
+                    (float(hl.center_xy_mm[0]), float(hl.center_xy_mm[1]), 0.5 * float(hl.diameter_mm) + 0.12, z_mouth_h)
+                )
+
+    masked_op2_holes: List[Tuple[float, float, float, float]] = []
+    if avail_drills:
+        for hl in features.brep_op2_holes:
+            if hl.diameter_mm <= max_drill_d + max(eff_tol_mask, 0.25):
+                z_mouth_h = (
+                    float(hl.z_top_mm - hl.counterbore_depth_mm)
+                    if (hl.counterbore_diameter_mm and hl.counterbore_depth_mm and hl.counterbore_diameter_mm > hl.diameter_mm + 0.35)
+                    else float(hl.z_top_mm)
+                )
+                masked_op2_holes.append(
+                    (float(hl.center_xy_mm[0]), float(hl.center_xy_mm[1]), 0.5 * float(hl.diameter_mm) + 0.12, z_mouth_h)
+                )
+        for hl in features.brep_op1_holes:
+            if hl.is_through and hl.diameter_mm <= max_drill_d + max(eff_tol_mask, 0.25):
+                masked_op2_holes.append(
+                    (float(hl.center_xy_mm[0]), -float(hl.center_xy_mm[1]), 0.5 * float(hl.diameter_mm) + 0.12, -carrier_hat_mm)
+                )
+
+    z_tgt_mill_op1 = _mask_holes_in_heightfield(features.z_target_grid_mm, features.xs_mm, features.ys_mm, masked_op1_holes)
+    z_tgt_mill_op2 = _mask_holes_in_heightfield(z_tgt_op2, features.xs_mm, features.ys_mm, masked_op2_holes)
+    has_op2_face_finish = any(o.op_kind == "op2_face_finish" for o in ops_planned)
+
     for op in ops_planned:
         z_active = z_ipw_op2 if op.setup_index >= 2 else z_ipw_op1
         z_tgt_active = z_tgt_op2 if op.setup_index >= 2 else features.z_target_grid_mm
+        z_tgt_mill = z_tgt_mill_op2 if op.setup_index >= 2 else z_tgt_mill_op1
         r_cut = float(op.tool_assembly.cutter_radius_mm)
 
         if op.op_kind == "wips_probe":
@@ -3512,7 +4191,7 @@ def execute_tamp_pipeline(
             is_spot = op.op_kind == "spot_drill"
             r_hole_sweep = (
                 min(r_cut, max(0.85, float(op.doc_mm) + 0.15))
-                if (is_spot and features.is_step_cad)
+                if is_spot
                 else r_cut
             )
             if op.brep_holes_spec:
@@ -3647,6 +4326,7 @@ def execute_tamp_pipeline(
         # Arbitrary-CAD milling & surfacing kernels (facing, 2.5D levelset, contour finish, 3D ball scallop, helical bore)
         if use_arbitrary or op.op_kind in (
             "op2_hat_facing",
+            "op2_face_finish",
             "levelset_rough",
             "levelset_rest_finish",
             "op2_levelset_rough",
@@ -3666,25 +4346,41 @@ def execute_tamp_pipeline(
                     else None
                 )
             )
-            if op.op_kind in ("facing", "op2_hat_facing"):
+            z_opt_tgt = z_tgt_active
+            if op.op_kind in ("facing", "op2_hat_facing", "op2_face_finish"):
                 z_face_tgt = (
                     -carrier_hat_mm
-                    if op.op_kind == "op2_hat_facing"
+                    if op.op_kind in ("op2_hat_facing", "op2_face_finish")
                     else (0.0 - float(features.top_face_depth_mm))
                 )
                 if jaw_ceil_active is not None:
                     z_face_tgt = max(z_face_tgt, jaw_ceil_active)
-                nom_p = build_facing_motion_plan(
-                    features.stock_min_mm,
-                    features.stock_max_mm,
-                    z_face_tgt,
-                    float(features.stock_max_mm[2]),
-                    r_cut,
-                    doc_mm=op.doc_mm,
-                    woc_mm=op.woc_mm,
-                    base_feed_mm_s=op.base_feed_mm_s,
-                    finish_allowance_mm=ROUGH_STOCK_TO_LEAVE_MM,
-                )
+                if op.op_kind == "op2_face_finish":
+                    nom_p = build_facing_motion_plan(
+                        features.stock_min_mm,
+                        features.stock_max_mm,
+                        z_face_tgt,
+                        min(float(features.stock_max_mm[2]), z_face_tgt + ROUGH_STOCK_TO_LEAVE_MM + 0.05),
+                        r_cut,
+                        doc_mm=op.doc_mm,
+                        woc_mm=op.woc_mm,
+                        base_feed_mm_s=op.base_feed_mm_s,
+                        finish_allowance_mm=0.0,
+                        finish_only=True,
+                    )
+                else:
+                    nom_p = build_facing_motion_plan(
+                        features.stock_min_mm,
+                        features.stock_max_mm,
+                        z_face_tgt,
+                        float(features.stock_max_mm[2]),
+                        r_cut,
+                        doc_mm=op.doc_mm,
+                        woc_mm=op.woc_mm,
+                        base_feed_mm_s=op.base_feed_mm_s,
+                        finish_allowance_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                        rough_only=(op.op_kind == "op2_hat_facing" and has_op2_face_finish),
+                    )
                 r_opt_dex = r_cut
             elif op.op_kind in (
                 "levelset_rough",
@@ -3697,14 +4393,15 @@ def execute_tamp_pipeline(
                     if op.setup_index >= 2
                     else (0.0 - float(features.top_face_depth_mm))
                 )
-                z_bot_lim = float(np.min(z_tgt_active)) if op.setup_index >= 2 else float(features.part_min_mm[2])
+                z_bot_lim = float(np.min(z_tgt_mill)) if op.setup_index >= 2 else float(features.part_min_mm[2])
                 if jaw_ceil_active is not None:
                     z_bot_lim = max(z_bot_lim, jaw_ceil_active)
                 is_rest_op = op.op_kind in ("levelset_rest_finish", "op2_levelset_rest_finish")
+                z_opt_tgt = z_tgt_mill
                 nom_p = build_levelset_clearing_motion_plan(
                     features.xs_mm,
                     features.ys_mm,
-                    z_tgt_active,
+                    z_tgt_mill,
                     z_active,
                     r_cut,
                     z_top_start_mm=z_top_st,
@@ -3723,7 +4420,7 @@ def execute_tamp_pipeline(
                     naive_override = build_levelset_clearing_motion_plan(
                         features.xs_mm,
                         features.ys_mm,
-                        z_tgt_active,
+                        z_tgt_mill,
                         z_unpruned,
                         r_cut,
                         z_top_start_mm=z_top_st,
@@ -3748,13 +4445,14 @@ def execute_tamp_pipeline(
                     if op.setup_index >= 2
                     else (0.0 - float(features.top_face_depth_mm))
                 )
-                z_bot_lim = float(np.min(z_tgt_active)) if op.setup_index >= 2 else float(features.part_min_mm[2])
+                z_bot_lim = float(np.min(z_tgt_mill)) if op.setup_index >= 2 else float(features.part_min_mm[2])
                 if jaw_ceil_active is not None:
                     z_bot_lim = max(z_bot_lim, jaw_ceil_active)
+                z_opt_tgt = z_tgt_mill
                 nom_p = build_contour_finishing_motion_plan(
                     features.xs_mm,
                     features.ys_mm,
-                    z_tgt_active,
+                    z_tgt_mill,
                     z_active,
                     r_cut,
                     z_top_start_mm=z_top_st,
@@ -3764,6 +4462,8 @@ def execute_tamp_pipeline(
                     base_feed_mm_s=op.base_feed_mm_s,
                     holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
                     holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
+                    mesh_triangles_mm=(tris_g55 if op.setup_index >= 2 else tris_g54),
+                    masked_holes_xy_r_z=(masked_op2_holes if op.setup_index >= 2 else masked_op1_holes),
                 )
                 r_opt_dex = r_cut
             elif op.op_kind == "3d_ball_scallop":
@@ -3804,13 +4504,19 @@ def execute_tamp_pipeline(
                 continue
 
             mrr_cap = max(350.0, 1.85 * float(op.doc_mm) * float(op.woc_mm) * float(op.base_feed_mm_s))
-            is_fin_op = op.op_kind in ("contour_finish", "op2_contour_finish", "3d_ball_scallop", "chamfer_contour")
+            is_fin_op = op.op_kind in (
+                "contour_finish",
+                "op2_contour_finish",
+                "op2_face_finish",
+                "3d_ball_scallop",
+                "chamfer_contour",
+            )
             naive_p, same_p, opt_p, xy_sh = optimize_arbitrary_cwe_plan(
                 nom_p,
                 features.xs_mm,
                 features.ys_mm,
                 z_active,
-                z_tgt_active,
+                z_opt_tgt,
                 features.stock_min_mm,
                 features.stock_max_mm,
                 cutter_radius_mm=r_opt_dex,
@@ -3855,12 +4561,21 @@ def execute_tamp_pipeline(
         naive_plan = retime_motion_plan_constant_speed(bundle.task, nom_sub, spec.base_feed_mm_s)
 
         is_rough_or_rest = op.op_kind in ("pocket_rough", "pocket_rest_finish", "pocket_adaptive")
+        is_locked_finishing = op.op_kind in (
+            "contour_finish",
+            "op2_contour_finish",
+            "op2_face_finish",
+            "exterior_contour",
+            "pocket_finish",
+        )
         res_opt = optimize_chipload_trajectory(
             bundle,
             spec=spec,
             num_iters=opt_iters_per_op,
+            lr_xy=0.0 if is_locked_finishing else 0.08,
             verify_posted=not is_rough_or_rest,
             initial_stock_z=z_ipw_op1,
+            lock_trajectory_geometry=is_locked_finishing,
         )
         opt_plan = res_opt.plan
         same_plan = retime_motion_plan_constant_speed(bundle.task, opt_plan, spec.base_feed_mm_s)
@@ -4018,7 +4733,12 @@ def execute_tamp_pipeline(
         round(features.part_max_mm[1] - features.part_min_mm[1], 2),
         round(features.part_max_mm[2] - features.part_min_mm[2], 2),
     )
-    n_holes = len(features.brep_op1_holes) + len(features.brep_op2_holes) if features.is_step_cad else len(features.holes)
+    has_brep_meta = bool(features.is_step_cad or features.has_cad_brep_features)
+    n_holes = (
+        len(features.brep_op1_holes) + len(features.brep_op2_holes)
+        if has_brep_meta
+        else len(features.holes)
+    )
     n_cb = sum(1 for h in (*features.brep_op1_holes, *features.brep_op2_holes) if h.counterbore_diameter_mm)
     n_cs = sum(1 for h in (*features.brep_op1_holes, *features.brep_op2_holes) if h.countersink_diameter_mm)
     n_th = sum(1 for h in (*features.brep_op1_holes, *features.brep_op2_holes) if h.thread_spec)
@@ -4035,7 +4755,7 @@ def execute_tamp_pipeline(
         feat_parts.append(f"{n_ch} chamfers")
     if n_ff:
         feat_parts.append(f"{n_ff} 3D B-spline regions")
-    if not features.is_step_cad and features.pockets:
+    if not has_brep_meta and features.pockets:
         feat_parts.insert(0, f"{len(features.pockets)} pockets")
 
     unit_lib_label = (
@@ -4056,6 +4776,17 @@ def execute_tamp_pipeline(
         has_op2=has_op2_exec,
     )
 
+    auto_dims = (
+        features.auto_stock_dims_mm
+        if any(d > 0.0 for d in features.auto_stock_dims_mm)
+        else stock_dims
+    )
+    min_dims = (
+        features.min_stock_dims_mm
+        if any(d > 0.0 for d in features.min_stock_dims_mm)
+        else part_dims
+    )
+
     setup_sheet_dict = build_setup_sheet(
         part_id=part_id,
         part_title=title,
@@ -4071,6 +4802,8 @@ def execute_tamp_pipeline(
         operations_table=operations_table,
         probing_config=eff_probing,
         output_units=unit_out_str,
+        auto_stock_dims_mm=auto_dims,
+        has_custom_stock=bool(features.has_custom_stock),
     )
 
     cad_metadata: Dict[str, Any] = {
@@ -4088,12 +4821,31 @@ def execute_tamp_pipeline(
         "min_vise_clearance_mm": float(audit["min_vise_clearance_mm"]),
         "min_vise_clearance_in": float(audit["min_vise_clearance_in"]),
         "part_dims_mm": list(part_dims),
-        "stock_dims_mm": [round(d, 2) for d in stock_dims],
+        "stock_mode": "custom" if features.has_custom_stock else "auto",
+        "has_custom_stock": bool(features.has_custom_stock),
+        "stock_dims_mm": [round(d, 4) for d in stock_dims],
+        "auto_stock_dims_mm": [round(d, 4) for d in auto_dims],
+        "min_stock_dims_mm": [round(d, 4) for d in min_dims],
+        "stock_top_margin_mm": round(float(features.top_face_depth_mm), 4),
+        "auto_stock_top_margin_mm": DEFAULT_STOCK_TOP_MARGIN_MM,
         "bbox_mm_str": f"{part_dims[0]:.1f} × {part_dims[1]:.1f} × {part_dims[2]:.1f} mm",
         "features_summary": ", ".join(feat_parts),
         "unit_library_label": unit_lib_label,
         "primary_dialect": primary_dialect,
         "warnings": list(warnings_list),
+        "plan_options": {
+            "unit_system": unit_system or "both",
+            "crib_mode": "selected_crib" if allowed_tool_ids is not None else "full_unit_library",
+            "allowed_tool_ids": list(allowed_tool_ids) if allowed_tool_ids is not None else None,
+            "setup_mode": setup_mode,
+            "probing_profile": eff_probing.profile_id,
+            "enable_probing": bool(eff_probing.enabled),
+            "enable_ots": bool(eff_probing.enable_tool_setter),
+            "enable_chamfer": bool(enable_chamfer),
+            "enable_threading": bool(enable_threading),
+            "opt_iters": int(opt_iters_per_op),
+            "drill_tolerance_mm": round(float(drill_tolerance_mm), 4) if drill_tolerance_mm is not None else None,
+        },
     }
 
     t_naive = float(v_naive["cycle_time_s"])
@@ -4289,6 +5041,7 @@ def export_tamp_result_to_viewer_bundle(
         "part_title": res.title,
         "source_cad_id": source_cad_id or pid,
         "can_replan": bool(can_replan),
+        "deletable": bool(split_name == "custom_cad"),
         "is_arbitrary_cad": True,
         "family": fam_str,
         "split": split_name,
@@ -4391,6 +5144,7 @@ def export_tamp_result_to_viewer_bundle(
         "split": split_name,
         "source_cad_id": source_cad_id or pid,
         "can_replan": bool(can_replan),
+        "deletable": bool(split_name == "custom_cad"),
         "nominal_cycle_time_s": res.naive_total_time_s,
         "ste_cycle_time_s": res.same_speed_total_time_s,
         "ste_gain_pct": res.same_speed_gain_pct,

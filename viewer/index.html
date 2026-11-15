@@ -28,6 +28,7 @@
         <div class="segmented-group">
           <button type="button" id="btn-open-upload" class="btn btn-primary">+ Upload / Machine CAD</button>
           <button type="button" id="btn-replan-current" class="btn btn-accent hidden" title="Re-plan current part with selected Tool Crib and Machining Options">Re-Plan w/ Crib</button>
+          <button type="button" id="btn-delete-current" class="btn btn-danger hidden" title="Delete this uploaded part and its generated toolpaths">Delete Part</button>
         </div>
       </div>
 
@@ -87,6 +88,23 @@
         <span class="field-label">Tool Material</span>
         <select id="tool-mat-select" class="select-input" aria-label="Select cutting tool substrate and coating"></select>
       </label>
+
+      <div id="bar-stock-group" class="field-group stock-bar-group">
+        <div class="stock-bar-label-row">
+          <span class="field-label">Stock (<span id="bar-stock-unit">mm</span>)</span>
+          <span id="bar-stock-badge" class="stock-mode-badge">Auto</span>
+          <span id="bar-stock-ref" class="stock-ref-inline">--</span>
+        </div>
+        <div class="stock-xyz-row">
+          <input id="bar-stock-x" class="stock-num-input" type="number" step="any" min="0.01" aria-label="Stock X dimension" />
+          <span class="stock-sep" aria-hidden="true">&times;</span>
+          <input id="bar-stock-y" class="stock-num-input" type="number" step="any" min="0.01" aria-label="Stock Y dimension" />
+          <span class="stock-sep" aria-hidden="true">&times;</span>
+          <input id="bar-stock-z" class="stock-num-input" type="number" step="any" min="0.01" aria-label="Stock Z dimension" />
+          <button id="btn-apply-stock" type="button" class="btn-compact" title="Re-plan toolpaths and simulation using these stock dimensions">Apply</button>
+          <button id="btn-reset-stock" type="button" class="btn-compact btn-subtle" title="Revert to automatic tight stock sizing">Auto</button>
+        </div>
+      </div>
     </div>
 
     <div id="physics-readout-strip" class="physics-readout-strip" aria-live="polite"></div>
@@ -297,6 +315,14 @@
           </label>
         </div>
 
+        <div id="uploaded-parts-box" class="uploaded-parts-box hidden" role="region" aria-label="Previously uploaded parts">
+          <div class="uploaded-parts-header">
+            <span class="field-label">Previously Uploaded Parts (<span id="uploaded-parts-count">0</span>)</span>
+            <span class="uploaded-parts-sub">Load into viewport or permanently delete from server</span>
+          </div>
+          <div id="uploaded-parts-list" class="uploaded-parts-list"></div>
+        </div>
+
         <div class="modal-grid">
           <label class="field-group" for="mach-part-title">
             <span class="field-label">Program / Part Title</span>
@@ -378,6 +404,38 @@
           </label>
         </div>
 
+        <div class="modal-stock-box">
+          <div class="modal-stock-header">
+            <span class="field-label">Workpiece Stock Size (<span id="mach-stock-unit-label">mm</span>)</span>
+            <div class="unit-toggle" role="group" aria-label="Stock sizing mode">
+              <button id="mach-stock-mode-auto" type="button" class="btn-compact active">Auto</button>
+              <button id="mach-stock-mode-custom" type="button" class="btn-compact">Custom</button>
+            </div>
+            <button id="btn-seed-modal-stock" type="button" class="btn-compact btn-subtle" title="Prefill custom fields with currently loaded part stock">Use Current</button>
+          </div>
+          <div id="mach-stock-auto-note" class="modal-stock-sub">
+            Automatically sizes a tight machinable billet around the CAD bounding box (+1.5 mm top facing allowance).
+          </div>
+          <div id="mach-stock-custom-fields" class="modal-stock-grid hidden">
+            <label class="field-group" for="mach-stock-x">
+              <span class="field-label">Stock X (<span class="mach-stock-u">mm</span>)</span>
+              <input id="mach-stock-x" class="select-input" type="number" step="any" min="0.01" placeholder="e.g. 101.6" />
+            </label>
+            <label class="field-group" for="mach-stock-y">
+              <span class="field-label">Stock Y (<span class="mach-stock-u">mm</span>)</span>
+              <input id="mach-stock-y" class="select-input" type="number" step="any" min="0.01" placeholder="e.g. 76.2" />
+            </label>
+            <label class="field-group" for="mach-stock-z">
+              <span class="field-label">Stock Z (<span class="mach-stock-u">mm</span>)</span>
+              <input id="mach-stock-z" class="select-input" type="number" step="any" min="0.01" placeholder="e.g. 25.4" />
+            </label>
+            <label class="field-group" for="mach-stock-top-z">
+              <span class="field-label">Top Face Margin (<span class="mach-stock-u">mm</span>)</span>
+              <input id="mach-stock-top-z" class="select-input" type="number" step="any" min="0" value="1.5" />
+            </label>
+          </div>
+        </div>
+
         <div class="modal-checks-row">
           <label class="toggle-pill"><input type="checkbox" id="chk-mach-probing" checked="checked"> <span>OMP40-2 WCS Probing (Step 1 + Flip Re-Probe)</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-mach-ots" checked="checked"> <span>OTS Auto Tool Setting (Length H + Rot. Dia D)</span></label>
@@ -392,6 +450,58 @@
       <div class="modal-footer">
         <button type="button" id="btn-cancel-upload" class="btn">Cancel</button>
         <button type="button" id="btn-run-machining" class="btn btn-primary">Plan Tools &amp; Optimize Trajectories</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="drill-tol-modal" class="modal-backdrop modal-backdrop-elevated hidden" role="dialog" aria-modal="true" aria-labelledby="drill-tol-title">
+    <div class="modal-card drill-tol-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="drill-tol-title" class="modal-title">Exact Drill Size Not Found — Specify Tolerance</h2>
+          <p class="modal-subtitle">One or more CAD holes do not match an exact drill size in the active Tool Crib. Enter an acceptable diameter tolerance to drill with the closest available twist drill.</p>
+        </div>
+        <button type="button" id="btn-close-drill-tol" class="btn btn-tiny" aria-label="Close drill tolerance dialog">&#10005;</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="drill-tol-hole-list" class="drill-tol-list"></div>
+        <div class="drill-tol-field-row">
+          <label class="field-group" for="drill-tol-input">
+            <span class="field-label">Max Drill Diameter Tolerance (<span id="drill-tol-unit-label">in</span>)</span>
+            <input id="drill-tol-input" class="select-input" type="number" step="any" min="0" value="0.0020" />
+          </label>
+        </div>
+        <div id="drill-tol-hint" class="modal-stock-sub"></div>
+        <div id="drill-tol-error" class="status-banner status-banner-error hidden" role="alert" aria-live="assertive"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-drill-tol" class="btn">Cancel</button>
+        <button type="button" id="btn-skip-unmatched-drills" class="btn">Exact Match Only (0 Tol)</button>
+        <button type="button" id="btn-confirm-drill-tol" class="btn btn-primary">Apply Tolerance &amp; Plan</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="delete-part-modal" class="modal-backdrop modal-backdrop-elevated hidden" role="dialog" aria-modal="true" aria-labelledby="delete-part-title">
+    <div class="modal-card delete-part-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="delete-part-title" class="modal-title">Delete Uploaded Part?</h2>
+          <p class="modal-subtitle">This permanently deletes the uploaded CAD part, simulated stock meshes, and CNC G-code packets from this workspace.</p>
+        </div>
+        <button type="button" id="btn-close-delete-part" class="btn btn-tiny" aria-label="Close delete confirmation dialog">&#10005;</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="delete-part-summary" class="delete-part-summary"></div>
+        <div id="delete-part-error" class="status-banner status-banner-error hidden" role="alert" aria-live="assertive"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-delete-part" class="btn">Cancel</button>
+        <button type="button" id="btn-execute-delete-part" class="btn btn-danger-solid">Delete Part</button>
       </div>
     </div>
   </div>

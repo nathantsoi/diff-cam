@@ -25,8 +25,19 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from cam.multi_dialect_post import SUPPORTED_MULTI_DIALECTS
-from cam.step_brep import load_step_brep
-from cam.tamp_planner import execute_tamp_pipeline, export_tamp_result_to_viewer_bundle
+from cam.step_brep import (
+    is_step_payload,
+    load_step_brep,
+    reconstruct_brep_from_mesh,
+    triangles_to_binary_stl_bytes,
+)
+from cam.tamp_planner import (
+    execute_tamp_pipeline,
+    export_tamp_result_to_viewer_bundle,
+    inspect_unmatched_cad_drills,
+    load_cad_part,
+    plan_tamp_operations,
+)
 from cam.tool_library import DEFAULT_TOOL_LIBRARY
 from scripts.serve_simulator import SlidingWindowRateLimiter, SimulatorHTTPServer
 
@@ -495,6 +506,93 @@ def test_interactive_upload_replan_and_csrf_security(tmp_path: Path) -> None:
             }
         )
         assert st_bad_u == 400
+
+        # 7. Re-plan with custom oversize billet via HTTP API (2.0 mm top margin) + validation checks
+        st_cust, res_cust = _post_machine(
+            {
+                "source_mode": "replan_case",
+                "case_id": new_cid,
+                "source_cad_id": case_entry["source_cad_id"],
+                "unit_system": "inches",
+                "output_units": "inch",
+                "crib_mode": "full_unit_library",
+                "stock_mode": "custom",
+                "stock_dims_mm": [139.7, 76.2, 31.75],
+                "stock_top_margin_mm": 2.0,
+                "opt_iters": 4,
+            }
+        )
+        assert st_cust == 200, res_cust
+        cust_case_url = res_cust["case_json_url"] if res_cust["case_json_url"].startswith("/") else f"/{res_cust['case_json_url']}"
+        c_cust = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            c_cust.request("GET", cust_case_url)
+            r_cc = c_cust.getresponse()
+            cust_doc = json.loads(r_cc.read().decode("utf-8"))
+            assert r_cc.status == 200
+            assert cust_doc["cad_metadata"]["has_custom_stock"] is True
+            assert cust_doc["cad_metadata"]["stock_mode"] == "custom"
+            assert cust_doc["cad_metadata"]["stock_dims_mm"] == pytest.approx([139.7, 76.2, 31.75], abs=1e-2)
+            assert cust_doc["cad_metadata"]["auto_stock_dims_mm"][0] < 139.7
+            assert cust_doc["setup_sheet"]["stock_dims_mm"] == pytest.approx([139.7, 76.2, 31.75], abs=1e-2)
+        finally:
+            c_cust.close()
+
+        # Reset back to auto stock
+        st_rst, res_rst = _post_machine(
+            {
+                "source_mode": "replan_case",
+                "case_id": new_cid,
+                "source_cad_id": case_entry["source_cad_id"],
+                "unit_system": "inches",
+                "stock_mode": "auto",
+                "opt_iters": 4,
+            }
+        )
+        assert st_rst == 200, res_rst
+        rst_case_url = res_rst["case_json_url"] if res_rst["case_json_url"].startswith("/") else f"/{res_rst['case_json_url']}"
+        c_rst = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            c_rst.request("GET", rst_case_url)
+            rst_doc = json.loads(c_rst.getresponse().read().decode("utf-8"))
+            assert rst_doc["cad_metadata"]["has_custom_stock"] is False
+            assert rst_doc["cad_metadata"]["stock_dims_mm"] == pytest.approx(
+                rst_doc["cad_metadata"]["auto_stock_dims_mm"], abs=1e-2
+            )
+        finally:
+            c_rst.close()
+
+        # Invalid stock payloads -> HTTP 400; undersized fitting part -> HTTP 422
+        for bad_stock_payload in (
+            {"stock_mode": "giant"},
+            {"stock_mode": "custom", "stock_dims_mm": [True, 50.0, 20.0]},
+            {"stock_mode": "custom", "stock_dims_mm": [50.0, 50.0]},
+            {"stock_mode": "custom", "stock_dims_mm": [500.0, 50.0, 20.0]},
+            {"stock_mode": "custom", "stock_dims_mm": [80.0, 60.0, 25.0], "stock_top_margin_mm": -1.0},
+        ):
+            p = {
+                "source_mode": "replan_case",
+                "case_id": new_cid,
+                "source_cad_id": case_entry["source_cad_id"],
+                "unit_system": "millimeters",
+            }
+            p.update(bad_stock_payload)
+            st_b, _ = _post_machine(p)
+            assert st_b == 400, f"expected 400 for {bad_stock_payload}, got {st_b}"
+
+        st_small, res_small = _post_machine(
+            {
+                "source_mode": "replan_case",
+                "case_id": new_cid,
+                "source_cad_id": case_entry["source_cad_id"],
+                "unit_system": "millimeters",
+                "stock_mode": "custom",
+                "stock_dims_mm": [10.0, 10.0, 5.0],
+                "opt_iters": 4,
+            }
+        )
+        assert st_small == 422, res_small
+        assert "smaller than" in res_small.get("error", "").lower()
     finally:
         srv.shutdown()
         srv.server_close()
@@ -546,3 +644,745 @@ def test_levelset_clearing_depth_first_stay_down_two_pockets() -> None:
     ]
     side_switches = sum(1 for a, b in zip(cut_sides, cut_sides[1:]) if a != b)
     assert side_switches == 1, f"expected 1 pocket-to-pocket transition (depth-first), got {side_switches}"
+
+
+def test_step_custom_stock_replanning_with_larger_billet() -> None:
+    # Verify real STEP geometry (Titan-M1) plans cleanly inside a larger custom bar billet (4.5" x 2.5" x 1.0")
+    res = execute_tamp_pipeline(
+        EXAMPLE_PARTS_DIR / "Titan-M1.step",
+        part_id="test-m1-custom-bar",
+        title="TITAN-1M Custom Bar",
+        unit_system="inches",
+        output_units="inch",
+        custom_stock_dims_mm=(114.3, 63.5, 25.4),
+        stock_top_margin_mm=2.0,
+        opt_iters_per_op=4,
+    )
+    assert res.safety_pass is True
+    assert res.gouge_volume_mm3 == pytest.approx(0.0, abs=1e-6)
+    assert res.min_vise_clearance_mm >= 1.27
+    assert res.cad_metadata["has_custom_stock"] is True
+    assert res.cad_metadata["stock_dims_mm"] == pytest.approx([114.3, 63.5, 25.4], abs=1e-2)
+    assert res.cad_metadata["auto_stock_dims_mm"][0] < 114.3
+    assert res.setup_sheet["has_custom_stock"] is True
+    assert res.setup_sheet["stock_dims_mm"] == pytest.approx([114.3, 63.5, 25.4], abs=1e-2)
+    assert res.setup_sheet["auto_stock_dims_mm"][0] < 114.3
+
+
+def test_no_false_threads_on_plain_holes_and_us_crib_complete_drills() -> None:
+    from cam.step_brep import _match_tap_drill
+
+    # 1. Plain unchamfered / uncounterbored through-holes without explicit STEP thread metadata must NOT match threads
+    for dia_mm in (3.208, 3.250, 4.20, 5.10, 6.35):
+        assert _match_tap_drill(dia_mm, "inch", is_through=True, has_lead_relief=False, has_explicit_thread=False) == (None, None, None)
+        assert _match_tap_drill(dia_mm, "mm", is_through=True, has_lead_relief=False, has_explicit_thread=False) == (None, None, None)
+
+    # Explicit STEP thread token or chamfered/lead-relieved tapped hole DOES match genuine threads
+    spec_unf, _, _ = _match_tap_drill(4.01, "inch", is_through=True, has_lead_relief=False, has_explicit_thread=True)
+    assert spec_unf == "#10-32 UNF"
+    spec_unc, _, _ = _match_tap_drill(3.80, "inch", is_through=True, has_lead_relief=False, has_explicit_thread=True)
+    assert spec_unc == "#10-24 UNC"
+    spec_lr, _, _ = _match_tap_drill(5.10, "inch", is_through=True, has_lead_relief=True, has_explicit_thread=False)
+    assert spec_lr == "1/4-20 UNC"
+
+    # Real Titan threads stay detected; quarantine custom part has 0 false threads if present on disk
+    m4 = load_step_brep(EXAMPLE_PARTS_DIR / "Titan-M4.step")
+    assert any(h.thread_spec for h in m4.op1_holes)
+    q_step = PROJECT_ROOT / "runs" / "pub-v2-20261110" / "uploads_quarantine" / "dd90c6a5961a4c08b3f13dfb972f7f6c.step"
+    if q_step.is_file():
+        q_res = load_step_brep(q_step)
+        assert len(q_res.op1_holes) == 4
+        assert not any(h.thread_spec for h in (*q_res.op1_holes, *q_res.op2_holes))
+
+    # 2. US Tool Crib preset enables all 48 fractional (1/64"..3/4"), 80 wire gauge (#1..#80), and 26 letter (A..Z) drills
+    us_ids = set(DEFAULT_TOOL_LIBRARY.get_starter_cribs()["us_haas_10t"]["tool_ids"])
+    for n in range(1, 49):
+        assert f"hole_in_drill_{n}_64" in us_ids
+    for g in range(1, 81):
+        assert f"hole_in_drill_num_{g:02d}" in us_ids
+    for code in range(ord("A"), ord("Z") + 1):
+        assert f"hole_in_drill_ltr_{chr(code)}" in us_ids
+
+
+def test_holes_drilled_not_bored_exact_contour_and_op2_back_finish() -> None:
+    import math
+    import numpy as np
+    from cam.arbitrary_cad_ops import _closest_pts_on_segs_2d, _slice_mesh_boundary_segments_2d
+    from cam.tamp_planner import (
+        HoleBlueprint,
+        PocketBlueprint,
+        PrismaticPartBlueprint,
+        build_stl_from_blueprint,
+        load_stl_mesh,
+    )
+
+    us_crib = list(DEFAULT_TOOL_LIBRARY.get_starter_cribs()["us_haas_10t"]["tool_ids"])
+    # Flange through-hole Ø3.175 (1/8") + pocket-floor hole Ø6.35 (1/4") + taller carrier-hat stock for Op2
+    bp = PrismaticPartBlueprint(
+        part_id="exact-fin-drill-op2",
+        title="Exact Finish + Drill Only + Op2 Back Finish",
+        outer_min_mm=(-22.0, -16.0, -9.0),
+        outer_max_mm=(22.0, 16.0, 0.0),
+        stock_top_margin_mm=1.0,
+        vise_grip_z_mm=2.0,
+        pockets=(
+            PocketBlueprint(min_xy_mm=(-10.0, -8.0), max_xy_mm=(14.0, 8.0), floor_z_mm=-4.0, corner_fillet_mm=2.5),
+        ),
+        holes=(
+            HoleBlueprint(center_xy_mm=(-16.0, 0.0), diameter_mm=3.175, z_top_mm=0.0, z_bottom_mm=-9.0),
+            HoleBlueprint(center_xy_mm=(2.0, 0.0), diameter_mm=6.35, z_top_mm=-4.0, z_bottom_mm=-9.0),
+        ),
+    )
+    stl_bytes = build_stl_from_blueprint(bp, pitch_mm=0.25)
+
+    res = execute_tamp_pipeline(
+        stl_bytes,
+        part_id="exact-fin-drill-op2",
+        title="Exact Finish + Drill Only + Op2 Back Finish",
+        unit_system="inches",
+        output_units="inch",
+        allowed_tool_ids=us_crib,
+        setup_mode="auto",
+        custom_stock_dims_mm=(44.0, 32.0, 20.0),
+        stock_top_margin_mm=1.0,
+        opt_iters_per_op=6,
+    )
+    assert res.safety_pass is True
+    assert res.gouge_volume_mm3 == pytest.approx(0.0, abs=1e-6)
+
+    # Drillable holes use spot + peck_drill, NEVER helical_bore
+    assert not any(op.op_kind == "helical_bore" for op in res.operations)
+    peck_ops = [op for op in res.operations if op.op_kind == "peck_drill"]
+    assert sum(len(op.brep_holes_spec) for op in peck_ops) == 2
+
+    # 2.5D milling & contour_finish never enter the sealed flange hole cylinder (-16.0, 0.0)
+    milling_kinds = {"levelset_rough", "levelset_rest_finish", "contour_finish"}
+    opt_segs = res.viewer_variants["chipload_ste"]["segments"]
+    same_segs = res.viewer_variants["shac_chipload"]["segments"]
+    for seg in opt_segs:
+        if seg.get("op_kind") in milling_kinds and seg.get("kind") != "rapid":
+            for pt in (seg["start"], seg["end"]):
+                if math.hypot(pt[0] - (-16.0), pt[1] - 0.0) < 0.5 * 3.175 + 0.15:
+                    assert pt[2] >= -0.35
+
+    # Op2 setup is enabled in auto mode for carrier hat, including rough facing + dedicated op2_face_finish
+    assert any(op.setup_index == 2 and op.op_kind == "op2_hat_facing" for op in res.operations)
+    assert any(op.setup_index == 2 and op.op_kind == "op2_face_finish" for op in res.operations)
+    assert any(op.op_kind == "contour_finish" for op in res.operations)
+
+    # Finishing ops have 0 XY shift and identical segment geometry between same-speed and chipload-opt
+    fin_kinds = {"contour_finish", "op2_face_finish"}
+    for m in res.per_op_metrics:
+        if m["op_kind"] in fin_kinds:
+            assert m["max_xy_shift_mm"] == 0.0
+            assert m["opt_chipload_time_s"] <= m["same_speed_time_s"] + 1e-6
+
+    opt_fin = [s for s in opt_segs if s.get("op_kind") in fin_kinds]
+    same_fin = [s for s in same_segs if s.get("op_kind") in fin_kinds]
+    assert len(opt_fin) == len(same_fin) and len(opt_fin) > 10
+    for s_o, s_s in zip(opt_fin, same_fin):
+        assert s_o["start"] == pytest.approx(s_s["start"], abs=1e-6)
+        assert s_o["end"] == pytest.approx(s_s["end"], abs=1e-6)
+
+    # Exact pocket-wall contour verification against true shifted CAD triangles at wall cut elevation (z = -5.0 mm)
+    assert res.features.target_stl_bytes is not None
+    tris = load_stl_mesh(res.features.target_stl_bytes).triangles_mm
+    slice_segs = _slice_mesh_boundary_segments_2d(
+        tris,
+        -5.0 + 0.015,
+        [(2.0, 0.0, 0.5 * 6.5 + 0.12, -5.0)],
+        -5.0,
+    )
+    cf_op = next(op for op in res.operations if op.op_kind == "contour_finish")
+    r_cut_cf = float(cf_op.tool_assembly.cutter_radius_mm)
+    wall_verts = []
+    for s in opt_segs:
+        if s.get("op_kind") == "contour_finish" and s.get("kind") != "rapid":
+            if abs(s["start"][2] - (-5.0)) <= 1e-3 and abs(s["end"][2] - (-5.0)) <= 1e-3:
+                for pt in (s["start"], s["end"]):
+                    if -12.0 <= pt[0] <= 16.0 and -10.0 <= pt[1] <= 10.0:
+                        wall_verts.append([pt[0], pt[1]])
+    assert len(wall_verts) >= 20
+    _, d_wall = _closest_pts_on_segs_2d(np.asarray(wall_verts, dtype=np.float64), slice_segs)
+    on_wall = np.abs(d_wall - r_cut_cf) <= 0.01
+    assert int(np.sum(on_wall)) >= 20
+    assert float(np.max(np.abs(d_wall[on_wall] - r_cut_cf))) <= 0.002
+
+
+def test_http_drill_tolerance_prompt_and_ui_modal_security(tmp_path: Path) -> None:
+    import re
+    from cam.tamp_planner import (
+        HoleBlueprint,
+        PocketBlueprint,
+        PrismaticPartBlueprint,
+        build_stl_from_blueprint,
+    )
+
+    us_crib = list(DEFAULT_TOOL_LIBRARY.get_starter_cribs()["us_haas_10t"]["tool_ids"])
+    # Ø5.00 mm hole lies between #9 (4.9784 mm) and #8 (5.0546 mm): diff = 0.0216 mm > 0.0127 mm exact tol
+    bp = PrismaticPartBlueprint(
+        part_id="http-drill-tol-00",
+        title="Drill Tol HTTP Test",
+        outer_min_mm=(-20.0, -15.0, -8.0),
+        outer_max_mm=(20.0, 15.0, 0.0),
+        stock_top_margin_mm=1.0,
+        vise_grip_z_mm=2.0,
+        pockets=(PocketBlueprint(min_xy_mm=(-11.0, -8.0), max_xy_mm=(11.0, 8.0), floor_z_mm=-3.0, corner_fillet_mm=2.5),),
+        holes=(HoleBlueprint(center_xy_mm=(0.0, 0.0), diameter_mm=5.0, z_top_mm=-3.0, z_bottom_mm=-8.0),),
+    )
+    stl_b64 = base64.b64encode(build_stl_from_blueprint(bp, pitch_mm=0.25)).decode("ascii")
+
+    srv, port, _thread = _start_test_server(tmp_path)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        conn.request("GET", "/api/session")
+        r_sess = conn.getresponse()
+        sess = json.loads(r_sess.read().decode("utf-8"))
+        assert r_sess.status == 200
+        cookie_hdr = r_sess.getheader("Set-Cookie") or ""
+        jar = http.cookies.SimpleCookie()
+        jar.load(cookie_hdr)
+        sid_cookie = f"diffcam_sid={jar['diffcam_sid'].value}"
+        csrf = sess["csrf_token"]
+        headers = {
+            "Content-Type": "application/json",
+            "Cookie": sid_cookie,
+            "X-CSRF-Token": csrf,
+        }
+
+        base_req = {
+            "source_mode": "upload",
+            "filename": "drill_tol_part.stl",
+            "cad_base64": stl_b64,
+            "part_title": "Drill Tol HTTP Test",
+            "unit_system": "inches",
+            "output_units": "inch",
+            "crib_mode": "selected_crib",
+            "allowed_tool_ids": us_crib,
+            "setup_mode": "auto",
+            "opt_iters": 4,
+            "prompt_drill_tolerance": True,
+        }
+
+        # 1. Upload with prompt_drill_tolerance=True triggers interactive drill tolerance prompt
+        conn.request("POST", "/api/machine-part", body=json.dumps(base_req).encode("utf-8"), headers=headers)
+        r_prompt = conn.getresponse()
+        d_prompt = json.loads(r_prompt.read().decode("utf-8"))
+        assert r_prompt.status == 200
+        assert d_prompt["ok"] is False
+        assert d_prompt["needs_drill_tolerance"] is True
+        src_cad_id = d_prompt["source_cad_id"]
+        assert src_cad_id.startswith("cad-")
+        assert len(d_prompt["unmatched_holes"]) == 1
+        assert d_prompt["unmatched_holes"][0]["diameter_mm"] == pytest.approx(5.0, abs=1e-2)
+
+        # 2. Invalid tolerance/flag values are rejected with 400 Bad Request
+        for bad_patch in (
+            {"drill_tolerance_mm": True},
+            {"drill_tolerance_mm": -0.05},
+            {"drill_tolerance_mm": 6.0},
+            {"drill_tolerance_mm": "bad"},
+            {"prompt_drill_tolerance": "yes"},
+        ):
+            bad_req = dict(base_req, **bad_patch)
+            conn.request("POST", "/api/machine-part", body=json.dumps(bad_req).encode("utf-8"), headers=headers)
+            r_bad = conn.getresponse()
+            _ = r_bad.read()
+            assert r_bad.status == 400
+
+        # 3. Replan using returned source_cad_id (even with empty case_id) & drill_tolerance_mm=0.05 succeeds
+        replan_req = dict(
+            base_req,
+            source_mode="replan_case",
+            source_cad_id=src_cad_id,
+            case_id="",
+            cad_base64="",
+            prompt_drill_tolerance=False,
+            drill_tolerance_mm=0.05,
+        )
+        conn.request("POST", "/api/machine-part", body=json.dumps(replan_req).encode("utf-8"), headers=headers)
+        r_ok = conn.getresponse()
+        d_ok = json.loads(r_ok.read().decode("utf-8"))
+        assert r_ok.status == 200
+        assert d_ok["ok"] is True
+
+        conn.request("GET", d_ok["case_json_url"])
+        r_case = conn.getresponse()
+        case_data = json.loads(r_case.read().decode("utf-8"))
+        assert r_case.status == 200
+        op_kinds = [op["op_kind"] for op in case_data["operations_table"]]
+        assert "peck_drill" in op_kinds
+        assert "helical_bore" not in op_kinds
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. Frontend XSS / unsafe sink scan + presence of #drill-tol-modal & Op2 Back Finish label
+    html_txt = (PROJECT_ROOT / "viewer" / "index.html").read_text(encoding="utf-8")
+    css_txt = (PROJECT_ROOT / "viewer" / "styles.css").read_text(encoding="utf-8")
+    app_txt = (PROJECT_ROOT / "viewer" / "app.js").read_text(encoding="utf-8")
+    assert 'id="drill-tol-modal"' in html_txt
+    assert ".drill-tol-list" in css_txt
+    assert "openDrillToleranceModal" in app_txt
+    assert "confirmDrillToleranceModal" in app_txt
+    assert 'op2_face_finish: "Op2 Back Finish"' in app_txt
+    for forbidden_pat in (
+        r"\binnerHTML\b",
+        r"\bouterHTML\b",
+        r"\binsertAdjacentHTML\b",
+        r"\bdocument\.write\b",
+        r"\bwindow\.prompt\b",
+        r"\bwindow\.alert\b",
+        r"\bwindow\.confirm\b",
+        r"\blocalStorage\b",
+        r"\bsessionStorage\b",
+        r"\.style\.",
+    ):
+        assert not re.search(forbidden_pat, html_txt), f"Forbidden sink {forbidden_pat} found in viewer/index.html"
+    # Strip single-line comments before scanning JS for forbidden sinks (ignoring header security note)
+    app_code_only = "\n".join(ln for ln in app_txt.splitlines() if not ln.lstrip().startswith("//"))
+    for forbidden_pat in (
+        r"\binnerHTML\b",
+        r"\bouterHTML\b",
+        r"\binsertAdjacentHTML\b",
+        r"\bdocument\.write\b",
+        r"\bwindow\.prompt\b",
+        r"\bwindow\.alert\b",
+        r"\bwindow\.confirm\b",
+        r"\blocalStorage\b",
+        r"\bsessionStorage\b",
+        r"\.style\.",
+    ):
+        assert not re.search(forbidden_pat, app_code_only), f"Forbidden sink {forbidden_pat} found in viewer/app.js"
+    assert not re.search(r"\bstyle\s*=|\bon[a-z]+\s*=", html_txt, flags=re.IGNORECASE)
+
+
+def test_titan_m1_step_watertight_symmetric_x_walls_no_diagonal_cut() -> None:
+    import numpy as np
+
+    step_path = EXAMPLE_PARTS_DIR / "Titan-M1.step"
+    m1 = load_step_brep(step_path)
+
+    # 1. Verify 2-manifold watertightness (0 boundary edges across all faces)
+    verts = m1.oriented_triangles_mm.reshape(-1, 3)
+    q = np.round(verts * 100.0).astype(np.int64)
+    _, inv = np.unique(q, axis=0, return_inverse=True)
+    fv = inv.reshape(-1, 3)
+    maxv = int(np.max(inv)) + 1
+    ea = np.concatenate([fv[:, 0], fv[:, 1], fv[:, 2]])
+    eb = np.concatenate([fv[:, 1], fv[:, 2], fv[:, 0]])
+    ek = np.minimum(ea, eb) * np.int64(maxv) + np.maximum(ea, eb)
+    _, edge_counts = np.unique(ek, return_counts=True)
+    assert int(np.sum(edge_counts != 2)) == 0
+
+    # 2. Verify full planar triangulation area of top (#1117) and bottom (#1116) faces
+    f1117 = next(f for f in m1.faces if f.face_id == 1117)
+    f1116 = next(f for f in m1.faces if f.face_id == 1116)
+    assert f1117.area_mm2 == pytest.approx(2179.79, abs=1.0)
+    assert f1116.area_mm2 == pytest.approx(4880.27, abs=1.0)
+
+    # 3. Verify symmetric -X and +X rim heights in G54 target heightfield
+    feats = load_cad_part(step_path)
+    ym = (feats.ys_mm >= -15.0) & (feats.ys_mm <= 15.0)
+    neg_xm = (feats.xs_mm >= -50.0) & (feats.xs_mm <= -46.5)
+    pos_xm = (feats.xs_mm >= 46.5) & (feats.xs_mm <= 50.0)
+    z_neg = feats.z_target_grid_mm[np.ix_(neg_xm, ym)]
+    z_pos = feats.z_target_grid_mm[np.ix_(pos_xm, ym)]
+    assert float(np.max(z_pos)) == pytest.approx(-1.5, abs=0.05)
+    assert float(np.min(z_pos)) == pytest.approx(-1.5, abs=0.05)
+    assert float(np.mean(z_pos)) == pytest.approx(float(np.mean(z_neg)), abs=0.25)
+
+    # 4. Verify end-to-end machining never cuts diagonally through the +X solid rim wall
+    res = execute_tamp_pipeline(step_path, part_id="test-m1-xwall", opt_iters_per_op=4)
+    assert res.safety_pass is True
+    assert res.gouge_volume_mm3 == 0.0
+    segs = res.viewer_variants["chipload_ste"]["segments"]
+    t_vals = np.linspace(0.0, 1.0, 25)
+    for seg in segs:
+        if seg.get("setup_index") != 1 or seg.get("kind") != "feed":
+            continue
+        if seg.get("op_kind") not in ("levelset_rough", "contour_finish"):
+            continue
+        p0 = np.asarray(seg["start"], dtype=np.float64)
+        p1 = np.asarray(seg["end"], dtype=np.float64)
+        r_tool = float(seg["tool_radius_mm"])
+        pts = p0[None, :] + t_vals[:, None] * (p1 - p0)[None, :]
+        # Solid +X web spans X in [43.5, 50.4] over Y in [-10, 10] with top at Z = -1.5 mm
+        cuts_pos_x_web = (
+            (pts[:, 2] < -1.65)
+            & (pts[:, 1] >= -10.0)
+            & (pts[:, 1] <= 10.0)
+            & (pts[:, 0] - r_tool + 0.20 < 50.4)
+            & (pts[:, 0] + r_tool - 0.20 > 43.5)
+        )
+        assert not np.any(cuts_pos_x_web), f"Segment overlaps +X wall: {seg}"
+
+
+def test_stl_import_feature_recognition_parity_with_step_and_http_upload(tmp_path: Path) -> None:
+    import numpy as np
+
+    # Security checks on malformed mesh inputs
+    with pytest.raises(ValueError):
+        reconstruct_brep_from_mesh(np.zeros((0, 3, 3), dtype=np.float64))
+    with pytest.raises(ValueError):
+        bad_tris = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, float("nan"), 0.0]]], dtype=np.float64)
+        reconstruct_brep_from_mesh(bad_tris)
+
+    m1_step = load_step_brep(EXAMPLE_PARTS_DIR / "Titan-M1.step", auto_orient=True)
+    m4_step = load_step_brep(EXAMPLE_PARTS_DIR / "Titan-M4.step", auto_orient=True)
+    m9_step = load_step_brep(EXAMPLE_PARTS_DIR / "Titan-M9.step", auto_orient=True)
+
+    m1_stl_bytes = m1_step.stl_bytes
+    m4_stl_bytes = m4_step.stl_bytes
+    m9_stl_bytes = m9_step.stl_bytes
+    assert not is_step_payload(m1_stl_bytes[:2048])
+
+    # 1. Titan-M1 STL parity: exact holes, c-bores, c-sinks, #2-56 UNC threads, units, Op2 flip
+    f_step = load_cad_part(EXAMPLE_PARTS_DIR / "Titan-M1.step")
+    f_stl = load_cad_part(m1_stl_bytes, filename_hint="Titan-M1.stl")
+    assert f_stl.is_step_cad is False
+    assert f_stl.has_cad_brep_features is True
+    assert f_stl.source_unit == "inch"
+    assert f_stl.requires_op2_flip is True
+    assert len(f_stl.brep_op1_holes) == len(f_step.brep_op1_holes) == 7
+    assert sum(1 for h in f_stl.brep_op1_holes if h.counterbore_diameter_mm) == 7
+    assert sum(1 for h in f_stl.brep_op1_holes if h.countersink_diameter_mm) == 7
+    assert sum(1 for h in f_stl.brep_op1_holes if h.thread_spec == "#2-56 UNC") == 7
+    diams_step = sorted(h.diameter_mm for h in f_step.brep_op1_holes)
+    diams_stl = sorted(h.diameter_mm for h in f_stl.brep_op1_holes)
+    for ds, dl in zip(diams_step, diams_stl):
+        assert abs(ds - dl) < 0.02
+
+    # Unquantized 2.057 mm holes are properly flagged against a metric crib
+    drill_chk = inspect_unmatched_cad_drills(m1_stl_bytes, filename_hint="Titan-M1.stl", unit_system="millimeters")
+    assert drill_chk["has_unmatched"] is True
+
+    # 2. Rotated Y-up STL auto-orients into +Z setup
+    rot_z_to_y = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], dtype=np.float64)
+    yup_stl = triangles_to_binary_stl_bytes(m1_step.oriented_triangles_mm @ rot_z_to_y.T)
+    f_yup = load_cad_part(yup_stl, filename_hint="Titan-M1_yup.stl", auto_orient=True)
+    assert f_yup.setup_axis_label == "+Y->+Z"
+    assert len(f_yup.brep_op1_holes) == 7
+
+    # 3. Titan-M4 STL chamfers + Op2 + Titan-M9 STL 3D B-spline freeform
+    f_m4_stl = load_cad_part(m4_stl_bytes, filename_hint="Titan-M4.stl")
+    assert len(f_m4_stl.brep_op1_chamfers) == 6
+    assert len(f_m4_stl.brep_op2_chamfers) == 3
+    assert f_m4_stl.requires_op2_flip is True
+    m4_ops = plan_tamp_operations(f_m4_stl)
+    m4_op_kinds = [op.op_kind for op in m4_ops]
+    assert "chamfer_contour" in m4_op_kinds
+    assert "thread_mill" in m4_op_kinds
+    assert any(op.op_kind == "chamfer_contour" and op.setup_index == 2 for op in m4_ops)
+
+    f_m9_stl = load_cad_part(m9_stl_bytes, filename_hint="Titan-M9.stl")
+    assert len(f_m9_stl.brep_op1_freeform) >= 1
+    assert len(f_m9_stl.brep_op1_holes) == 5
+    assert "3d_ball_scallop" in [op.op_kind for op in plan_tamp_operations(f_m9_stl)]
+
+    # 4. Loopback 127.0.0.1 HTTP /api/machine-part upload on Titan-M1.stl
+    srv, port, _thread = _start_test_server(tmp_path)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        conn.request("GET", "/api/session")
+        r_sess = conn.getresponse()
+        sess = json.loads(r_sess.read().decode("utf-8"))
+        assert r_sess.status == 200
+        cookie_hdr = r_sess.getheader("Set-Cookie") or ""
+        jar = http.cookies.SimpleCookie()
+        jar.load(cookie_hdr)
+        sid_cookie = f"diffcam_sid={jar['diffcam_sid'].value}"
+        headers = {
+            "Content-Type": "application/json",
+            "Cookie": sid_cookie,
+            "X-CSRF-Token": sess["csrf_token"],
+        }
+        upload_req = {
+            "source_mode": "upload",
+            "filename": "Titan-M1.stl",
+            "cad_base64": base64.b64encode(m1_stl_bytes).decode("ascii"),
+            "part_title": "Titan-M1 STL Upload",
+            "unit_system": "inches",
+            "output_units": "inch",
+            "crib_mode": "all_unit",
+            "setup_mode": "auto",
+            "opt_iters": 3,
+            "prompt_drill_tolerance": False,
+        }
+        conn.request("POST", "/api/machine-part", body=json.dumps(upload_req).encode("utf-8"), headers=headers)
+        r_up = conn.getresponse()
+        d_up = json.loads(r_up.read().decode("utf-8"))
+        assert r_up.status == 200
+        assert d_up["ok"] is True
+
+        conn.request("GET", d_up["case_json_url"])
+        r_case = conn.getresponse()
+        case_data = json.loads(r_case.read().decode("utf-8"))
+        assert r_case.status == 200
+        op_kinds = [op["op_kind"] for op in case_data["operations_table"]]
+        step_op_kinds = [op.op_kind for op in plan_tamp_operations(f_step, unit_system="inches")]
+        assert op_kinds == step_op_kinds
+        for expected_op in (
+            "levelset_rough",
+            "contour_finish",
+            "helical_bore",
+            "countersink",
+            "op2_hat_facing",
+            "op2_face_finish",
+        ):
+            assert expected_op in op_kinds
+        feats_sum = case_data["cad_metadata"]["features_summary"]
+        assert "c-bores" in feats_sum
+        assert "c-sinks" in feats_sum
+        assert "threads" in feats_sum
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_delete_uploaded_part_lifecycle_persistence_and_security(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    m1_stl_bytes = load_step_brep(EXAMPLE_PARTS_DIR / "Titan-M1.step", auto_orient=True).stl_bytes
+
+    def _post_json(port: int, path: str, payload: Dict, cookie: str, csrf: str, *, headers_override: Dict[str, str] | None = None) -> Tuple[int, Dict]:
+        hdrs = {
+            "Content-Type": "application/json",
+            "Cookie": cookie,
+            "X-CSRF-Token": csrf,
+            "Origin": f"http://127.0.0.1:{port}",
+        }
+        if headers_override:
+            hdrs.update(headers_override)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            conn.request("POST", path, body=json.dumps(payload).encode("utf-8"), headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            data = json.loads(raw) if raw.strip() else {}
+            return resp.status, data
+        finally:
+            conn.close()
+
+    srv, port, _th = _start_test_server(tmp_path)
+    run_dir = srv.run_dir
+    try:
+        cookie_hdr, csrf_tok, _ = _get_session_and_csrf(port)
+
+        # 1. HTTP method allow-list checks for /api/delete-part
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            for verb in ("GET", "DELETE"):
+                conn.request(verb, "/api/delete-part")
+                r_m = conn.getresponse()
+                r_m.read()
+                assert r_m.status == 405
+                assert r_m.getheader("Allow") == "POST"
+        finally:
+            conn.close()
+
+        # 2. CSRF, Origin, Sec-Fetch-Site, traversal, built-in protection, and 404 checks
+        st_no_csrf, _ = _post_json(port, "/api/delete-part", {"case_id": "custom-missing-9999"}, cookie_hdr, "")
+        assert st_no_csrf == 403
+        st_bad_csrf, _ = _post_json(port, "/api/delete-part", {"case_id": "custom-missing-9999"}, cookie_hdr, "f" * 64)
+        assert st_bad_csrf == 403
+        st_bad_orig, _ = _post_json(
+            port,
+            "/api/delete-part",
+            {"case_id": "custom-missing-9999"},
+            cookie_hdr,
+            csrf_tok,
+            headers_override={"Origin": "https://evil.example"},
+        )
+        assert st_bad_orig == 403
+        st_cross_fetch, _ = _post_json(
+            port,
+            "/api/delete-part",
+            {"case_id": "custom-missing-9999"},
+            cookie_hdr,
+            csrf_tok,
+            headers_override={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert st_cross_fetch == 403
+
+        for bad_cid in ("", "../etc/passwd", "custom-../../bad"):
+            st_bad_id, _ = _post_json(port, "/api/delete-part", {"case_id": bad_cid}, cookie_hdr, csrf_tok)
+            assert st_bad_id == 400
+
+        for builtin_cid in ("titan-m1", "pocket-test-00"):
+            st_builtin, _ = _post_json(port, "/api/delete-part", {"case_id": builtin_cid}, cookie_hdr, csrf_tok)
+            assert st_builtin == 403
+
+        st_missing, _ = _post_json(port, "/api/delete-part", {"case_id": "custom-missing-9999"}, cookie_hdr, csrf_tok)
+        assert st_missing == 404
+
+        # 3. Upload STL part -> verify artifacts, manifest sync, and private quarantine index
+        st_up, res_up = _post_json(
+            port,
+            "/api/machine-part",
+            {
+                "source_mode": "upload",
+                "filename": "Titan-M1.stl",
+                "cad_base64": base64.b64encode(m1_stl_bytes).decode("ascii"),
+                "part_title": "Delete Test STL",
+                "unit_system": "inches",
+                "output_units": "inch",
+                "crib_mode": "all_unit",
+                "opt_iters": 3,
+                "prompt_drill_tolerance": False,
+            },
+            cookie_hdr,
+            csrf_tok,
+        )
+        assert st_up == 200, res_up
+        entry = res_up["case_entry"]
+        cid = entry["case_id"]
+        src_cad_id = entry["source_cad_id"]
+        assert entry["deletable"] is True
+
+        q_files = list(srv.quarantine_root.iterdir())
+        assert len(q_files) == 1
+        assert srv.quarantine_index_path.is_file()
+        assert srv.quarantine_index_path.parent == srv.run_dir
+        assert stat.S_IMODE(os.stat(srv.quarantine_index_path).st_mode) == 0o600
+
+        conn_q = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn_q.request("GET", "/.quarantine_index.json")
+            r_idx = conn_q.getresponse()
+            r_idx.read()
+            assert r_idx.status in (403, 404)
+        finally:
+            conn_q.close()
+
+        case_json = srv.sim_data_root / "cases" / f"{cid}.json"
+        meshes_dir = srv.sim_data_root / "meshes"
+        manifest_file = srv.sim_data_root / "manifest.json"
+        assert case_json.is_file()
+        assert len(list(meshes_dir.glob(f"{cid}_*.stl"))) == 4
+        assert len(list(srv.haas_root.glob(f"O*_{cid}*.nc"))) >= 1
+        assert any(c["case_id"] == cid for c in json.loads(manifest_file.read_text(encoding="utf-8"))["cases"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. Restart server on the same run_dir -> confirm persistence, replan via restored index, then full delete
+    srv2 = SimulatorHTTPServer(
+        ("127.0.0.1", 0),
+        viewer_root=PROJECT_ROOT / "viewer",
+        run_dir=run_dir,
+        rate_limiter=SlidingWindowRateLimiter(max_requests=500, window_s=10.0),
+        compute_rate_limiter=SlidingWindowRateLimiter(max_requests=50, window_s=60.0),
+        example_parts_dir=EXAMPLE_PARTS_DIR,
+    )
+    port2 = int(srv2.server_address[1])
+    th2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+    th2.start()
+    try:
+        cookie2, csrf2, sess2 = _get_session_and_csrf(port2)
+        assert any(c["case_id"] == cid and c.get("deletable") is True for c in sess2["dynamic_cases"])
+
+        # Re-plan across server restart to prove .quarantine_index.json restored source CAD mapping
+        st_re, res_re = _post_json(
+            port2,
+            "/api/machine-part",
+            {
+                "source_mode": "replan_case",
+                "case_id": cid,
+                "source_cad_id": src_cad_id,
+                "unit_system": "inches",
+                "output_units": "inch",
+                "crib_mode": "all_unit",
+                "opt_iters": 3,
+                "prompt_drill_tolerance": False,
+            },
+            cookie2,
+            csrf2,
+        )
+        assert st_re == 200, res_re
+        assert len(list(srv2.haas_root.glob(f"O*_{cid}*.nc"))) >= 2
+
+        st_del, res_del = _post_json(port2, "/api/delete-part", {"case_id": cid}, cookie2, csrf2)
+        assert st_del == 200, res_del
+        assert res_del["ok"] is True
+        assert res_del["deleted_case_id"] == cid
+        assert res_del["dynamic_cases"] == []
+
+        assert not (srv2.sim_data_root / "cases" / f"{cid}.json").exists()
+        assert list((srv2.sim_data_root / "meshes").glob(f"{cid}_*.stl")) == []
+        assert list(srv2.haas_root.glob(f"O*_{cid}*.nc")) == []
+        assert list(srv2.quarantine_root.iterdir()) == []
+        manifest_after = json.loads((srv2.sim_data_root / "manifest.json").read_text(encoding="utf-8"))
+        assert not any(c["case_id"] == cid for c in manifest_after["cases"])
+
+        conn_chk = http.client.HTTPConnection("127.0.0.1", port2, timeout=10)
+        try:
+            conn_chk.request("GET", f"/data/cases/{cid}.json")
+            r_gone = conn_chk.getresponse()
+            r_gone.read()
+            assert r_gone.status == 404
+        finally:
+            conn_chk.close()
+
+        # 5. External example CAD safety: deleting custom case from source_mode='example' must NOT unlink Titan-M1.step
+        ex_step = EXAMPLE_PARTS_DIR / "Titan-M1.step"
+        assert ex_step.is_file()
+        st_ex, res_ex = _post_json(
+            port2,
+            "/api/machine-part",
+            {
+                "source_mode": "example",
+                "example_id": "titan-m1",
+                "part_title": "Temp Example Plan",
+                "unit_system": "inches",
+                "output_units": "inch",
+                "crib_mode": "all_unit",
+                "opt_iters": 3,
+                "prompt_drill_tolerance": False,
+            },
+            cookie2,
+            csrf2,
+        )
+        assert st_ex == 200, res_ex
+        ex_cid = res_ex["case_entry"]["case_id"]
+        st_del_ex, res_del_ex = _post_json(port2, "/api/delete-part", {"case_id": ex_cid}, cookie2, csrf2)
+        assert st_del_ex == 200, res_del_ex
+        assert ex_step.is_file()
+        assert not (srv2.sim_data_root / "cases" / f"{ex_cid}.json").exists()
+        assert list((srv2.sim_data_root / "meshes").glob(f"{ex_cid}_*.stl")) == []
+        assert list(srv2.haas_root.glob(f"O*_{ex_cid}*.nc")) == []
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+    # 6. Viewer DOM elements & JS helper unit check
+    html_txt = (PROJECT_ROOT / "viewer" / "index.html").read_text(encoding="utf-8")
+    for req_id in ('id="btn-delete-current"', 'id="uploaded-parts-box"', 'id="delete-part-modal"'):
+        assert req_id in html_txt
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        app_js = str((PROJECT_ROOT / "viewer" / "app.js").resolve())
+        proc = subprocess.run(
+            [
+                node_bin,
+                "-e",
+                (
+                    f"const assert = require('assert');\n"
+                    f"const app = require({json.dumps(app_js)});\n"
+                    f"assert.strictEqual(app.isDeletableCustomCase({{ case_id: 'custom-part-1234' }}), true);\n"
+                    f"assert.strictEqual(app.isDeletableCustomCase({{ case_id: 'titan-m1' }}), false);\n"
+                    f"assert.strictEqual(app.isDeletableCustomCase({{ case_id: 'custom-part-1234', deletable: false }}), false);\n"
+                ),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
+
+
+

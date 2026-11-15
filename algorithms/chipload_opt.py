@@ -1609,6 +1609,7 @@ def optimize_chipload_trajectory(
     verify_posted: bool = True,
     initial_stock_z: Optional[np.ndarray] = None,
     initial_theta: Optional[np.ndarray] = None,
+    lock_trajectory_geometry: bool = False,
 ) -> ChiploadOptResult:
     """Run ``DiffCAM-Chipload`` 1st-order STE-Adam joint CWE + Chipload trajectory optimization."""
     t0 = time.perf_counter()
@@ -1648,8 +1649,10 @@ def optimize_chipload_trajectory(
     v_adam = np.zeros_like(theta)
     beta1, beta2, eps_a = 0.9, 0.999, 1e-8
     lr_vec = np.empty_like(theta)
-    lr_vec[: model.num_xy_params] = lr_xy
+    lr_vec[: model.num_xy_params] = 0.0 if lock_trajectory_geometry else lr_xy
     lr_vec[model.num_xy_params :] = lr_feed
+    if lock_trajectory_geometry:
+        theta[: model.num_xy_params] = 0.0
 
     best_theta = theta.copy()
     best_score = float("inf")
@@ -1690,19 +1693,32 @@ def optimize_chipload_trajectory(
         coolant=True,
     )
 
-    for xy_scale in (1.0, 0.75, 0.50, 0.25, 0.0):
+    xy_scales = (0.0,) if lock_trajectory_geometry else (1.0, 0.75, 0.50, 0.25, 0.0)
+    sc_modes = ("none",) if lock_trajectory_geometry else ("rapid_bridge", "g1_chord", "none")
+    if lock_trajectory_geometry:
+        best_theta[: model.num_xy_params] = 0.0
+
+    for xy_scale in xy_scales:
         raw_plan = model.to_motion_plan(
             best_theta, xy_scale_override=xy_scale, provenance="diffcam:chipload_ste"
         )
         if not verify_posted:
-            chosen_plan = shortcut_verified_air_detours(
-                bundle, raw_plan, model.spec, mode="rapid_bridge", initial_stock_z=initial_stock_z
-            )
-            chosen_shortcut = "rapid_bridge"
+            if lock_trajectory_geometry:
+                chosen_plan = raw_plan
+                chosen_shortcut = "none"
+            else:
+                chosen_plan = shortcut_verified_air_detours(
+                    bundle, raw_plan, model.spec, mode="rapid_bridge", initial_stock_z=initial_stock_z
+                )
+                chosen_shortcut = "rapid_bridge"
             break
-        for sc_mode in ("rapid_bridge", "g1_chord", "none"):
-            cand_plan = shortcut_verified_air_detours(
-                bundle, raw_plan, model.spec, mode=sc_mode, initial_stock_z=initial_stock_z
+        for sc_mode in sc_modes:
+            cand_plan = (
+                raw_plan
+                if sc_mode == "none"
+                else shortcut_verified_air_detours(
+                    bundle, raw_plan, model.spec, mode=sc_mode, initial_stock_z=initial_stock_z
+                )
             )
             nc_str = post_motion_plan(cand_plan, bundle.task, dialect=C.Dialect.HAAS, config=m_cfg)
             rep = evaluate_posted_gcode(

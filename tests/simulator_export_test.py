@@ -455,6 +455,37 @@ const gMm = app.synthesizeClientGcode(dualCase, variant, "haas_ngc", "mm", {});
 assert(gMm.text.includes("G21") && !gMm.text.includes("G20"), "mm client G-code must emit G21");
 assert(gMm.text.includes("G187 P2 E0.05"), "mm Haas smoothing must emit E0.05");
 assert(gMm.text.includes("X45.000"), "45.0 mm coordinate must remain X45.000 in mm mode");
+
+// 5. Stock sizing & unit input helpers
+const stockInfoAuto = app.resolveCaseStockInfo(
+  {
+    stock_min_mm: [-50, -25, -20],
+    stock_max_mm: [50, 25, 1.5],
+    cad_metadata: {
+      has_custom_stock: true,
+      stock_mode: "custom",
+      stock_dims_mm: [120, 70, 25],
+      auto_stock_dims_mm: [104, 54, 22],
+      part_dims_mm: [100, 50, 20],
+      stock_top_margin_mm: 2.0,
+    },
+  },
+  null
+);
+assert.strictEqual(stockInfoAuto.hasCustomStock, true);
+assert.deepStrictEqual(stockInfoAuto.stockDimsMm, [120, 70, 25]);
+assert.deepStrictEqual(stockInfoAuto.autoStockDimsMm, [104, 54, 22]);
+assert.deepStrictEqual(stockInfoAuto.partDimsMm, [100, 50, 20]);
+assert.strictEqual(stockInfoAuto.topMarginMm, 2.0);
+assert.strictEqual(app.formatStockInputValue(25.4, "inch"), "1.000");
+assert.strictEqual(app.formatStockInputValue(100.0, "mm"), "100.00");
+const parsedIn = app.parseStockInputsToMm("4.000", "2.000", "1.000", "inch");
+assert.strictEqual(parsedIn.ok, true);
+assert.deepStrictEqual(parsedIn.dimsMm, [101.6, 50.8, 25.4]);
+const parsedBad = app.parseStockInputsToMm("-5", "20", "10", "mm");
+assert.strictEqual(parsedBad.ok, false);
+const parsedOver = app.parseStockInputsToMm("500", "50", "20", "mm");
+assert.strictEqual(parsedOver.ok, false);
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],

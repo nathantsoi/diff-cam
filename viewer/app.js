@@ -44,6 +44,136 @@
     return val.toFixed(dMm) + " mm";
   }
 
+  const MIN_STOCK_XY_MM = 4.0;
+  const MAX_STOCK_XY_MM = 386.0;
+  const MIN_STOCK_Z_MM = 3.0;
+  const MAX_STOCK_Z_MM = 200.0;
+  const MAX_STOCK_TOP_MARGIN_MM = 50.0;
+
+  function resolveCaseStockInfo(caseData, variant) {
+    const sheet =
+      (variant && variant.setup_sheet) ||
+      (caseData && caseData.setup_sheet) ||
+      null;
+    const cadMeta = (caseData && caseData.cad_metadata) || null;
+
+    let activeDims = [0, 0, 0];
+    if (sheet && Array.isArray(sheet.stock_dims_mm) && sheet.stock_dims_mm.length === 3) {
+      activeDims = sheet.stock_dims_mm.map((v) => Number(v || 0));
+    } else if (cadMeta && Array.isArray(cadMeta.stock_dims_mm) && cadMeta.stock_dims_mm.length === 3) {
+      activeDims = cadMeta.stock_dims_mm.map((v) => Number(v || 0));
+    } else if (
+      caseData &&
+      Array.isArray(caseData.stock_min_mm) &&
+      Array.isArray(caseData.stock_max_mm) &&
+      caseData.stock_min_mm.length === 3 &&
+      caseData.stock_max_mm.length === 3
+    ) {
+      activeDims = [
+        Number(caseData.stock_max_mm[0]) - Number(caseData.stock_min_mm[0]),
+        Number(caseData.stock_max_mm[1]) - Number(caseData.stock_min_mm[1]),
+        Number(caseData.stock_max_mm[2]) - Number(caseData.stock_min_mm[2]),
+      ];
+    }
+
+    let autoDims = activeDims.slice();
+    if (cadMeta && Array.isArray(cadMeta.auto_stock_dims_mm) && cadMeta.auto_stock_dims_mm.length === 3) {
+      autoDims = cadMeta.auto_stock_dims_mm.map((v) => Number(v || 0));
+    } else if (sheet && Array.isArray(sheet.auto_stock_dims_mm) && sheet.auto_stock_dims_mm.length === 3) {
+      autoDims = sheet.auto_stock_dims_mm.map((v) => Number(v || 0));
+    }
+
+    let partDims = [0, 0, 0];
+    if (sheet && Array.isArray(sheet.part_dims_mm) && sheet.part_dims_mm.length === 3) {
+      partDims = sheet.part_dims_mm.map((v) => Number(v || 0));
+    } else if (cadMeta && Array.isArray(cadMeta.part_dims_mm) && cadMeta.part_dims_mm.length === 3) {
+      partDims = cadMeta.part_dims_mm.map((v) => Number(v || 0));
+    } else if (caseData && Array.isArray(caseData.part_dims_mm) && caseData.part_dims_mm.length === 3) {
+      partDims = caseData.part_dims_mm.map((v) => Number(v || 0));
+    }
+
+    let minDims = partDims.slice();
+    if (cadMeta && Array.isArray(cadMeta.min_stock_dims_mm) && cadMeta.min_stock_dims_mm.length === 3) {
+      minDims = cadMeta.min_stock_dims_mm.map((v) => Number(v || 0));
+    }
+
+    const hasCustomStock = Boolean(
+      (cadMeta && cadMeta.has_custom_stock) ||
+        (sheet && sheet.has_custom_stock) ||
+        (cadMeta && cadMeta.stock_mode === "custom")
+    );
+    const topMarginMm =
+      cadMeta && Number.isFinite(Number(cadMeta.stock_top_margin_mm))
+        ? Number(cadMeta.stock_top_margin_mm)
+        : 1.5;
+
+    return {
+      stockDimsMm: activeDims.map((v) => Math.round(v * 1000) / 1000),
+      autoStockDimsMm: autoDims.map((v) => Math.round(v * 1000) / 1000),
+      minStockDimsMm: minDims.map((v) => Math.round(v * 1000) / 1000),
+      partDimsMm: partDims.map((v) => Math.round(v * 1000) / 1000),
+      hasCustomStock,
+      stockMode: hasCustomStock ? "custom" : "auto",
+      topMarginMm: Math.round(topMarginMm * 1000) / 1000,
+    };
+  }
+
+  function formatStockInputValue(mmVal, units) {
+    const val = Number(mmVal);
+    if (!Number.isFinite(val)) return "";
+    if (normalizeDisplayUnits(units) === "inch") {
+      return (val / INCH_MM).toFixed(3);
+    }
+    return val.toFixed(2);
+  }
+
+  function parseStockInputsToMm(rawX, rawY, rawZ, units) {
+    const isIn = normalizeDisplayUnits(units) === "inch";
+    const scale = isIn ? INCH_MM : 1.0;
+    const rawVals = [rawX, rawY, rawZ];
+    const labels = ["X", "Y", "Z"];
+    const mmVals = [];
+    for (let i = 0; i < 3; i++) {
+      const txt = String(rawVals[i] !== undefined && rawVals[i] !== null ? rawVals[i] : "").trim();
+      if (!txt) {
+        return { ok: false, error: "Enter valid numeric stock dimensions for X, Y, and Z." };
+      }
+      const n = Number(txt);
+      if (!Number.isFinite(n) || n <= 0) {
+        return { ok: false, error: "Stock " + labels[i] + " must be a positive number." };
+      }
+      mmVals.push(Math.round(n * scale * 1000) / 1000);
+    }
+    if (
+      mmVals[0] < MIN_STOCK_XY_MM ||
+      mmVals[0] > MAX_STOCK_XY_MM ||
+      mmVals[1] < MIN_STOCK_XY_MM ||
+      mmVals[1] > MAX_STOCK_XY_MM
+    ) {
+      return {
+        ok: false,
+        error:
+          "Stock X/Y must be between " +
+          formatLength(MIN_STOCK_XY_MM, units, 1, 3) +
+          " and " +
+          formatLength(MAX_STOCK_XY_MM, units, 1, 2) +
+          " (Kurt DX6 jaw limit).",
+      };
+    }
+    if (mmVals[2] < MIN_STOCK_Z_MM || mmVals[2] > MAX_STOCK_Z_MM) {
+      return {
+        ok: false,
+        error:
+          "Stock Z height must be between " +
+          formatLength(MIN_STOCK_Z_MM, units, 1, 3) +
+          " and " +
+          formatLength(MAX_STOCK_Z_MM, units, 1, 2) +
+          ".",
+      };
+    }
+    return { ok: true, dimsMm: mmVals };
+  }
+
   function formatFeedRate(mmS, units) {
     const val = Number(mmS || 0);
     if (normalizeDisplayUnits(units) === "inch") {
@@ -2126,6 +2256,7 @@
       chamfer_contour: "Chamfer",
       thread_mill: "Thread",
       op2_hat_facing: "Op2 Hat Face",
+      op2_face_finish: "Op2 Back Finish",
       op2_adaptive_pocket: "Op2 Pocket",
       op2_levelset_rough: "Op2 Rough",
       op2_levelset_rest_finish: "Op2 Rest",
@@ -3864,6 +3995,15 @@
     pendingUploadFile: null,
     pendingUploadBase64: "",
     machiningBusy: false,
+    draftStockDimsMm: [100.0, 50.0, 20.0],
+    draftStockTopMarginMm: 1.5,
+    draftStockDirty: false,
+    uploadStockMode: "auto",
+    uploadModalUnitSnapshot: "mm",
+    pendingDrillTolContext: null,
+    uploadedCases: [],
+    pendingDeleteTarget: null,
+    deleteBusy: false,
 
     // Layout & Fair / Optimal-Chipload Physics Policy State
     layoutMode: "single", // "single" | "sbs"
@@ -4088,7 +4228,9 @@
     state.gcodeProgramCache = null;
     state.lastHighlightedLine = -1;
     syncUnitButtonsUi();
+    convertModalStockInputsUnit(state.displayUnits);
     if (!state.currentCase) return;
+    syncPostProcessStockUi(false);
     renderPhysicsReadoutStrip();
     refreshHudLegend();
     updateScrubberAndDro();
@@ -5782,8 +5924,9 @@
       const cz = 0.5 * (caseData.stock_min_mm[2] + caseData.stock_max_mm[2]);
       state.cam.target = [cx, cy, cz];
       state.cam.distance = defaultCamDistance(caseData);
+      syncPostProcessStockUi(true);
 
-      // Show Re-Plan w/ Crib button when interactive server is active and part has CAD source
+      // Show Re-Plan w/ Crib and Delete Part buttons when interactive server is active
       const replanBtn = document.getElementById("btn-replan-current");
       if (replanBtn) {
         const canReplan = Boolean(
@@ -5793,6 +5936,8 @@
         if (canReplan) replanBtn.classList.remove("hidden");
         else replanBtn.classList.add("hidden");
       }
+      syncDeleteButtonUi();
+      renderUploadedPartsList();
 
       // Auto-switch Path Color to Tool Number when loading a multi-tool TAMP / STEP part if user was on default
       if (
@@ -6192,7 +6337,7 @@
     // 2. Starter Crib Presets + Select All / Clear
     const presetRow = el("div", { className: "crib-preset-row" });
     const presetDefs = [
-      { id: "us_haas_10t", short: "US Shop 12T" },
+      { id: "us_haas_10t", short: "US Shop + All Drills" },
       { id: "us_minimal_4t", short: "US Min 4T" },
       { id: "metric_haas_10t", short: "Metric Shop 13T" },
       { id: "metric_minimal_4t", short: "Metric Min 4T" },
@@ -6832,6 +6977,113 @@
     const sDims = sheet.stock_dims_mm || [0, 0, 0];
     const uSheet = normalizeDisplayUnits(state.displayUnits);
     const isInSheet = uSheet === "inch";
+    const stockInfo = resolveCaseStockInfo(state.currentCase, state.currentVariant);
+    const fmtDimsTrip = (dims) =>
+      dims.map((d) => (isInSheet ? (Number(d || 0) / INCH_MM).toFixed(3) : Number(d || 0).toFixed(2))).join(" × ") +
+      (isInSheet ? " in" : " mm");
+
+    const sheetStockX = el("input", {
+      type: "number",
+      step: "any",
+      min: "0.01",
+      className: "stock-num-input",
+      "aria-label": "Setup sheet stock X",
+      value: formatStockInputValue(state.draftStockDimsMm[0], uSheet),
+    });
+    const sheetStockY = el("input", {
+      type: "number",
+      step: "any",
+      min: "0.01",
+      className: "stock-num-input",
+      "aria-label": "Setup sheet stock Y",
+      value: formatStockInputValue(state.draftStockDimsMm[1], uSheet),
+    });
+    const sheetStockZ = el("input", {
+      type: "number",
+      step: "any",
+      min: "0.01",
+      className: "stock-num-input",
+      "aria-label": "Setup sheet stock Z",
+      value: formatStockInputValue(state.draftStockDimsMm[2], uSheet),
+    });
+    const syncSheetDraft = () => {
+      const parsed = parseStockInputsToMm(sheetStockX.value, sheetStockY.value, sheetStockZ.value, uSheet);
+      if (parsed.ok) {
+        state.draftStockDimsMm = parsed.dimsMm;
+        state.draftStockDirty = true;
+        const bx = document.getElementById("bar-stock-x");
+        const by = document.getElementById("bar-stock-y");
+        const bz = document.getElementById("bar-stock-z");
+        if (bx) bx.value = sheetStockX.value;
+        if (by) by.value = sheetStockY.value;
+        if (bz) bz.value = sheetStockZ.value;
+      }
+    };
+    sheetStockX.addEventListener("input", syncSheetDraft);
+    sheetStockY.addEventListener("input", syncSheetDraft);
+    sheetStockZ.addEventListener("input", syncSheetDraft);
+
+    const sheetApplyBtn = el("button", {
+      type: "button",
+      className: "btn-compact",
+      text: "Apply Stock & Re-Plan",
+      disabled: !state.serverInteractive || state.machiningBusy,
+    });
+    sheetApplyBtn.addEventListener("click", () => {
+      const parsed = parseStockInputsToMm(sheetStockX.value, sheetStockY.value, sheetStockZ.value, uSheet);
+      if (!parsed.ok) {
+        showError(parsed.error);
+        return;
+      }
+      triggerApplyAdjustedStock(parsed.dimsMm);
+    });
+    const sheetResetBtn = el("button", {
+      type: "button",
+      className: "btn-compact btn-subtle",
+      text: "Reset to Auto",
+      disabled: !state.serverInteractive || state.machiningBusy || (!stockInfo.hasCustomStock && !state.draftStockDirty),
+    });
+    sheetResetBtn.addEventListener("click", () => triggerResetAutoStock());
+
+    container.appendChild(
+      el("div", { className: "setup-stock-card" }, [
+        el("div", { className: "setup-card-header" }, [
+          el("div", { className: "setup-card-title", text: "Workpiece Stock & Starting Billet Reference" }),
+          el("span", {
+            className: "stock-mode-badge" + (stockInfo.hasCustomStock ? " stock-mode-custom" : ""),
+            text: stockInfo.hasCustomStock ? "Custom Billet" : "Auto Billet",
+          }),
+        ]),
+        el("div", { className: "setup-stock-summary-grid" }, [
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Active Stock (X × Y × Z)" }),
+            el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.stockDimsMm) }),
+          ]),
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Auto Starting Stock" }),
+            el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.autoStockDimsMm) }),
+          ]),
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Finished Part Envelope" }),
+            el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.partDimsMm) }),
+          ]),
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Top Face Allowance" }),
+            el("div", { className: "setup-meta-val mono", text: formatLength(stockInfo.topMarginMm, uSheet, 2, 3) }),
+          ]),
+        ]),
+        el("div", { className: "setup-stock-edit-row" }, [
+          el("span", { className: "field-label", text: "Adjust (" + (isInSheet ? "in" : "mm") + "):" }),
+          sheetStockX,
+          el("span", { className: "stock-sep", text: "×" }),
+          sheetStockY,
+          el("span", { className: "stock-sep", text: "×" }),
+          sheetStockZ,
+          sheetApplyBtn,
+          sheetResetBtn,
+        ]),
+      ])
+    );
 
     const copySheetBtn = el("button", {
       type: "button",
@@ -7801,6 +8053,14 @@
 
   function ingestToolCatalog(toolCat) {
     if (!toolCat || !Array.isArray(toolCat.tools)) return;
+    const prevUsIds =
+      state.starterCribs && state.starterCribs.us_haas_10t && Array.isArray(state.starterCribs.us_haas_10t.tool_ids)
+        ? state.starterCribs.us_haas_10t.tool_ids
+        : null;
+    const matchesPrevUsDefault =
+      prevUsIds !== null &&
+      state.selectedToolIds.size === prevUsIds.length &&
+      prevUsIds.every((id) => state.selectedToolIds.has(id));
     state.toolCatalog = toolCat;
     state.toolLibrary = toolCat.tools;
     state.toolLibraryById = new Map();
@@ -7810,7 +8070,7 @@
     if (toolCat.starter_cribs) {
       state.starterCribs = toolCat.starter_cribs;
     }
-    if (state.selectedToolIds.size === 0) {
+    if (state.selectedToolIds.size === 0 || matchesPrevUsDefault) {
       const defCrib =
         (state.starterCribs && state.starterCribs.us_haas_10t && state.starterCribs.us_haas_10t.tool_ids) ||
         toolCat.tools
@@ -7880,6 +8140,236 @@
     select.insertBefore(newOpt, select.firstChild);
   }
 
+  function isDeletableCustomCase(caseObj) {
+    if (!caseObj || typeof caseObj !== "object") return false;
+    const cid = String(caseObj.case_id || "");
+    if (!cid.startsWith("custom-")) return false;
+    if (caseObj.deletable === false) return false;
+    return true;
+  }
+
+  function upsertUploadedCaseState(caseEntry) {
+    if (!isDeletableCustomCase(caseEntry)) return;
+    const cid = String(caseEntry.case_id);
+    const idx = state.uploadedCases.findIndex((c) => c && c.case_id === cid);
+    if (idx >= 0) {
+      state.uploadedCases[idx] = Object.assign({}, state.uploadedCases[idx], caseEntry);
+    } else {
+      state.uploadedCases.unshift(Object.assign({}, caseEntry));
+    }
+  }
+
+  function removeCaseFromDropdown(caseId) {
+    const select = document.getElementById("case-select");
+    if (!select) return;
+    const expectedUrl = "/data/cases/" + caseId + ".json";
+    for (const opt of Array.from(select.options)) {
+      const optUrl = String(opt.value || "").split("?")[0];
+      if (opt.getAttribute("data-cid") === caseId || optUrl === expectedUrl) {
+        opt.remove();
+      }
+    }
+  }
+
+  function syncDeleteButtonUi() {
+    const delBtn = document.getElementById("btn-delete-current");
+    if (!delBtn) return;
+    const canDelete = Boolean(state.serverInteractive && isDeletableCustomCase(state.currentCase));
+    delBtn.classList.toggle("hidden", !canDelete);
+    delBtn.disabled = Boolean(state.machiningBusy || state.deleteBusy);
+  }
+
+  function renderUploadedPartsList() {
+    const box = document.getElementById("uploaded-parts-box");
+    const listEl = document.getElementById("uploaded-parts-list");
+    const countEl = document.getElementById("uploaded-parts-count");
+    if (!box || !listEl) return;
+
+    const visibleItems = state.serverInteractive ? state.uploadedCases.filter(isDeletableCustomCase) : [];
+    if (countEl) countEl.textContent = String(visibleItems.length);
+    if (visibleItems.length === 0) {
+      listEl.replaceChildren();
+      box.classList.add("hidden");
+      return;
+    }
+
+    const activeId = state.currentCase ? String(state.currentCase.case_id || "") : "";
+    const rows = [];
+    for (const entry of visibleItems) {
+      const cid = String(entry.case_id);
+      const title = String(entry.part_title || cid);
+      const fam = String(entry.family || "Custom CAD");
+      const caseUrl = String(entry.case_json_url || ("/data/cases/" + cid + ".json"));
+
+      const titleChildren = [el("span", { className: "uploaded-part-title", text: title })];
+      if (activeId === cid) {
+        titleChildren.push(el("span", { className: "uploaded-part-active-badge", text: "Active" }));
+      }
+      const infoEl = el("div", { className: "uploaded-part-info" }, [
+        el("div", { className: "uploaded-part-title-row" }, titleChildren),
+        el("div", { className: "uploaded-part-meta", text: cid + " · " + fam }),
+      ]);
+
+      const loadBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Load" });
+      loadBtn.disabled = Boolean(state.deleteBusy);
+      loadBtn.addEventListener("click", () => {
+        const select = document.getElementById("case-select");
+        if (select) select.value = caseUrl;
+        closeUploadModal();
+        loadCase(caseUrl + "?v=" + Date.now(), "chipload_ste");
+      });
+
+      const delBtn = el("button", { type: "button", className: "btn btn-tiny btn-danger", text: "Delete" });
+      delBtn.disabled = Boolean(state.machiningBusy || state.deleteBusy);
+      delBtn.addEventListener("click", () => {
+        openDeletePartModal(entry);
+      });
+
+      rows.push(
+        el("div", { className: "uploaded-part-row" }, [
+          infoEl,
+          el("div", { className: "uploaded-part-actions" }, [loadBtn, delBtn]),
+        ])
+      );
+    }
+
+    listEl.replaceChildren(...rows);
+    box.classList.remove("hidden");
+  }
+
+  function setDeletePartError(msg) {
+    const errBox = document.getElementById("delete-part-error");
+    if (!errBox) return;
+    if (!msg) {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+      return;
+    }
+    errBox.textContent = String(msg);
+    errBox.classList.remove("hidden");
+  }
+
+  function openDeletePartModal(targetCase) {
+    if (!isDeletableCustomCase(targetCase)) return;
+    const modal = document.getElementById("delete-part-modal");
+    const summaryEl = document.getElementById("delete-part-summary");
+    if (!modal || !summaryEl) return;
+
+    const cid = String(targetCase.case_id);
+    const title = String(targetCase.part_title || cid);
+    state.pendingDeleteTarget = { case_id: cid, part_title: title };
+    summaryEl.textContent = title + " (" + cid + ")";
+    setDeletePartError("");
+    modal.classList.remove("hidden");
+    const execBtn = document.getElementById("btn-execute-delete-part");
+    if (execBtn) execBtn.focus();
+  }
+
+  function closeDeletePartModal() {
+    if (state.deleteBusy) return;
+    const modal = document.getElementById("delete-part-modal");
+    if (modal) modal.classList.add("hidden");
+    setDeletePartError("");
+    state.pendingDeleteTarget = null;
+  }
+
+  async function executeDeletePartModal() {
+    if (state.deleteBusy || !state.pendingDeleteTarget) return;
+    if (!state.serverInteractive || !state.csrfToken) {
+      setDeletePartError("Live part deletion requires scripts/serve_simulator.py (active session token not detected).");
+      return;
+    }
+
+    const targetId = String(state.pendingDeleteTarget.case_id || "");
+    if (!targetId.startsWith("custom-")) {
+      setDeletePartError("Only uploaded custom CAD parts can be deleted.");
+      return;
+    }
+
+    const execBtn = document.getElementById("btn-execute-delete-part");
+    const cancelBtn = document.getElementById("btn-cancel-delete-part");
+    const closeBtn = document.getElementById("btn-close-delete-part");
+    state.deleteBusy = true;
+    setDeletePartError("");
+    if (execBtn) {
+      execBtn.disabled = true;
+      execBtn.textContent = "Deleting…";
+    }
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (closeBtn) closeBtn.disabled = true;
+    syncDeleteButtonUi();
+    renderUploadedPartsList();
+
+    try {
+      const resp = await fetch("/api/delete-part", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "X-CSRF-Token": state.csrfToken,
+        },
+        credentials: "same-origin",
+        body: JSON.stringify({ case_id: targetId }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || ("Delete failed (HTTP " + resp.status + ")."));
+      }
+
+      if (Array.isArray(data.dynamic_cases)) {
+        state.uploadedCases = data.dynamic_cases.filter(isDeletableCustomCase).reverse();
+      } else {
+        state.uploadedCases = state.uploadedCases.filter((c) => c && c.case_id !== targetId);
+      }
+      if (state.manifest && Array.isArray(state.manifest.cases)) {
+        state.manifest.cases = state.manifest.cases.filter((c) => c && c.case_id !== targetId);
+      }
+      removeCaseFromDropdown(targetId);
+      for (const cacheKey of Array.from(state.stlCache.keys())) {
+        if (String(cacheKey).indexOf(targetId) >= 0) {
+          state.stlCache.delete(cacheKey);
+        }
+      }
+
+      const deletedActive = Boolean(state.currentCase && state.currentCase.case_id === targetId);
+      state.deleteBusy = false;
+      closeDeletePartModal();
+      renderUploadedPartsList();
+
+      if (deletedActive) {
+        const select = document.getElementById("case-select");
+        const remainingOpts = select ? Array.from(select.options) : [];
+        const fallbackOpt =
+          remainingOpts.find((opt) => opt.getAttribute("data-cid") === "titan-m1") ||
+          remainingOpts[0] ||
+          null;
+        if (fallbackOpt) {
+          select.value = fallbackOpt.value;
+          await loadCase(fallbackOpt.value, "chipload_ste");
+        } else {
+          state.currentCase = null;
+          state.currentCaseUrl = "";
+          state.currentVariant = null;
+          syncDeleteButtonUi();
+        }
+      } else {
+        syncDeleteButtonUi();
+      }
+    } catch (err) {
+      setDeletePartError(err.message || "Unable to delete uploaded part.");
+    } finally {
+      state.deleteBusy = false;
+      if (execBtn) {
+        execBtn.disabled = false;
+        execBtn.textContent = "Delete Part";
+      }
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
+      syncDeleteButtonUi();
+      renderUploadedPartsList();
+    }
+  }
+
   async function probeInteractiveServer() {
     try {
       const resp = await fetch("/api/session", {
@@ -7900,13 +8390,21 @@
         state.exampleParts = sess.example_parts;
       }
       populateExamplePartsSelect();
+      const seeded = Array.isArray(state.manifest && state.manifest.cases)
+        ? state.manifest.cases.filter(isDeletableCustomCase)
+        : [];
+      state.uploadedCases = seeded.slice();
       if (Array.isArray(sess.dynamic_cases)) {
         for (const dc of sess.dynamic_cases) {
           upsertCaseOptionInDropdown(dc);
+          upsertUploadedCaseState(dc);
         }
       }
+      syncDeleteButtonUi();
+      renderUploadedPartsList();
     } catch (_err) {
       populateExamplePartsSelect();
+      syncDeleteButtonUi();
     }
   }
 
@@ -7924,6 +8422,141 @@
     box.textContent = msg;
   }
 
+  function syncModalStockUnitLabels() {
+    const sel = document.getElementById("mach-output-units");
+    const u = normalizeDisplayUnits(sel ? sel.value : state.displayUnits);
+    const lbl = document.getElementById("mach-stock-unit-label");
+    if (lbl) lbl.textContent = u === "inch" ? "in" : "mm";
+    for (const sp of Array.from(document.querySelectorAll(".mach-stock-u"))) {
+      sp.textContent = u === "inch" ? "in" : "mm";
+    }
+  }
+
+  function convertModalStockInputsUnit(newUnits) {
+    const nextU = normalizeDisplayUnits(newUnits);
+    const prevU = normalizeDisplayUnits(state.uploadModalUnitSnapshot || "mm");
+    if (nextU !== prevU) {
+      const fromScale = prevU === "inch" ? INCH_MM : 1.0;
+      for (const id of ["mach-stock-x", "mach-stock-y", "mach-stock-z", "mach-stock-top-z"]) {
+        const inp = document.getElementById(id);
+        if (!inp) continue;
+        const txt = String(inp.value || "").trim();
+        if (!txt) continue;
+        const n = Number(txt);
+        if (Number.isFinite(n) && n >= 0) {
+          inp.value = formatStockInputValue(n * fromScale, nextU);
+        }
+      }
+      state.uploadModalUnitSnapshot = nextU;
+    }
+    syncModalStockUnitLabels();
+  }
+
+  function setUploadStockMode(mode) {
+    state.uploadStockMode = mode === "custom" ? "custom" : "auto";
+    const bAuto = document.getElementById("mach-stock-mode-auto");
+    const bCust = document.getElementById("mach-stock-mode-custom");
+    const note = document.getElementById("mach-stock-auto-note");
+    const grid = document.getElementById("mach-stock-custom-fields");
+    const isCustom = state.uploadStockMode === "custom";
+    if (bAuto) bAuto.classList.toggle("active", !isCustom);
+    if (bCust) bCust.classList.toggle("active", isCustom);
+    if (note) note.classList.toggle("hidden", isCustom);
+    if (grid) grid.classList.toggle("hidden", !isCustom);
+    if (isCustom && state.currentCase) {
+      const xEl = document.getElementById("mach-stock-x");
+      const yEl = document.getElementById("mach-stock-y");
+      const zEl = document.getElementById("mach-stock-z");
+      if (xEl && yEl && zEl && !xEl.value && !yEl.value && !zEl.value) {
+        seedModalStockFromCurrentCase();
+      }
+    }
+  }
+
+  function seedModalStockFromCurrentCase() {
+    const sel = document.getElementById("mach-output-units");
+    const u = normalizeDisplayUnits(sel ? sel.value : state.displayUnits);
+    state.uploadModalUnitSnapshot = u;
+    const info = state.currentCase
+      ? resolveCaseStockInfo(state.currentCase, state.currentVariant)
+      : { stockDimsMm: state.draftStockDimsMm.slice(), topMarginMm: state.draftStockTopMarginMm };
+    const xEl = document.getElementById("mach-stock-x");
+    const yEl = document.getElementById("mach-stock-y");
+    const zEl = document.getElementById("mach-stock-z");
+    const tEl = document.getElementById("mach-stock-top-z");
+    if (xEl) xEl.value = formatStockInputValue(info.stockDimsMm[0], u);
+    if (yEl) yEl.value = formatStockInputValue(info.stockDimsMm[1], u);
+    if (zEl) zEl.value = formatStockInputValue(info.stockDimsMm[2], u);
+    if (tEl) tEl.value = formatStockInputValue(info.topMarginMm, u);
+    syncModalStockUnitLabels();
+    if (state.uploadStockMode !== "custom") {
+      setUploadStockMode("custom");
+    }
+  }
+
+  function commitPhysicsBarStockInputs() {
+    const bx = document.getElementById("bar-stock-x");
+    const by = document.getElementById("bar-stock-y");
+    const bz = document.getElementById("bar-stock-z");
+    if (!bx || !by || !bz) return;
+    const parsed = parseStockInputsToMm(bx.value, by.value, bz.value, state.displayUnits);
+    if (parsed.ok) {
+      state.draftStockDimsMm = parsed.dimsMm;
+      state.draftStockDirty = true;
+    }
+    const rstBtn = document.getElementById("btn-reset-stock");
+    if (rstBtn && state.currentCase) {
+      const info = resolveCaseStockInfo(state.currentCase, state.currentVariant);
+      rstBtn.disabled = !state.serverInteractive || state.machiningBusy || (!info.hasCustomStock && !state.draftStockDirty);
+    }
+  }
+
+  function syncPostProcessStockUi(resetDraftFromCase) {
+    if (!state.currentCase) return;
+    const info = resolveCaseStockInfo(state.currentCase, state.currentVariant);
+    if (resetDraftFromCase || !state.draftStockDirty) {
+      state.draftStockDimsMm = [info.stockDimsMm[0], info.stockDimsMm[1], info.stockDimsMm[2]];
+      state.draftStockTopMarginMm = info.topMarginMm;
+      state.draftStockDirty = false;
+    }
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const isIn = u === "inch";
+    const unitEl = document.getElementById("bar-stock-unit");
+    if (unitEl) unitEl.textContent = isIn ? "in" : "mm";
+
+    const badgeEl = document.getElementById("bar-stock-badge");
+    if (badgeEl) {
+      badgeEl.textContent = info.hasCustomStock ? "Custom" : "Auto";
+      badgeEl.classList.toggle("stock-mode-custom", info.hasCustomStock);
+    }
+
+    const refEl = document.getElementById("bar-stock-ref");
+    if (refEl) {
+      const fmtCompact = (dims) =>
+        dims.map((d) => (isIn ? (Number(d || 0) / INCH_MM).toFixed(3) : Number(d || 0).toFixed(1))).join("×");
+      refEl.textContent = "Auto " + fmtCompact(info.autoStockDimsMm) + " · Part " + fmtCompact(info.partDimsMm);
+    }
+
+    const bx = document.getElementById("bar-stock-x");
+    const by = document.getElementById("bar-stock-y");
+    const bz = document.getElementById("bar-stock-z");
+    if (bx) bx.value = formatStockInputValue(state.draftStockDimsMm[0], u);
+    if (by) by.value = formatStockInputValue(state.draftStockDimsMm[1], u);
+    if (bz) bz.value = formatStockInputValue(state.draftStockDimsMm[2], u);
+
+    const applyBtn = document.getElementById("btn-apply-stock");
+    const resetBtn = document.getElementById("btn-reset-stock");
+    if (applyBtn) {
+      applyBtn.disabled = !state.serverInteractive || state.machiningBusy;
+      applyBtn.title = state.serverInteractive
+        ? "Re-plan toolpaths and simulation using these stock dimensions"
+        : "Live stock re-planning requires scripts/serve_simulator.py";
+    }
+    if (resetBtn) {
+      resetBtn.disabled = !state.serverInteractive || state.machiningBusy || (!info.hasCustomStock && !state.draftStockDirty);
+    }
+  }
+
   function openUploadModal() {
     const modal = document.getElementById("upload-modal");
     if (!modal) return;
@@ -7932,19 +8565,146 @@
     const machUnit = document.getElementById("mach-unit-system");
     if (machUnit) machUnit.value = state.unitSystem;
     const machOutUnits = document.getElementById("mach-output-units");
-    if (machOutUnits) machOutUnits.value = normalizeDisplayUnits(state.displayUnits);
+    const modalU = normalizeDisplayUnits(state.displayUnits);
+    if (machOutUnits) machOutUnits.value = modalU;
+    state.uploadModalUnitSnapshot = modalU;
     const machStock = document.getElementById("mach-stock-mat");
     if (machStock) machStock.value = state.stockMaterialId;
     const machTool = document.getElementById("mach-tool-mat");
     if (machTool) machTool.value = state.toolMaterialId;
     const machDial = document.getElementById("mach-dialect");
     if (machDial) machDial.value = state.gcodeDialect;
+    const topZEl = document.getElementById("mach-stock-top-z");
+    if (topZEl) topZEl.value = formatStockInputValue(1.5, modalU);
+    syncModalStockUnitLabels();
+    setUploadStockMode("auto");
+    renderUploadedPartsList();
     modal.classList.remove("hidden");
   }
 
   function closeUploadModal() {
     const modal = document.getElementById("upload-modal");
     if (modal) modal.classList.add("hidden");
+  }
+
+  function closeDrillToleranceModal() {
+    const modal = document.getElementById("drill-tol-modal");
+    if (modal) modal.classList.add("hidden");
+    const errBox = document.getElementById("drill-tol-error");
+    if (errBox) {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+    state.pendingDrillTolContext = null;
+  }
+
+  function setDrillTolError(msg) {
+    const errBox = document.getElementById("drill-tol-error");
+    if (!errBox) return;
+    if (!msg) {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+      return;
+    }
+    errBox.textContent = String(msg);
+    errBox.classList.remove("hidden");
+  }
+
+  function openDrillToleranceModal(respData, origPayload, fromModal) {
+    const modal = document.getElementById("drill-tol-modal");
+    const listEl = document.getElementById("drill-tol-hole-list");
+    const unitLbl = document.getElementById("drill-tol-unit-label");
+    const inp = document.getElementById("drill-tol-input");
+    const hintEl = document.getElementById("drill-tol-hint");
+    if (!modal || !listEl || !inp) return;
+
+    const outUnits = normalizeDisplayUnits((origPayload && origPayload.output_units) || state.displayUnits);
+    state.pendingDrillTolContext = {
+      respData: respData || {},
+      payload: origPayload || {},
+      fromModal: Boolean(fromModal),
+      outUnits,
+    };
+
+    const rows = [];
+    const unmatched = Array.isArray(respData && respData.unmatched_holes) ? respData.unmatched_holes : [];
+    for (const h of unmatched) {
+      const wo = h.work_offset || (String(h.side || "").indexOf("op2") >= 0 ? "G55" : "G54");
+      const badge = el("span", {
+        className: "drill-tol-badge",
+        text: wo + " · " + String(h.count || 1) + "x",
+      });
+      const holeEl = el("span", {
+        className: "drill-tol-hole",
+        text: "CAD Hole Ø " + formatLength(h.diameter_mm, outUnits, 3, 4),
+      });
+      const closestId = h.closest_tool_id || h.closest_drill_id;
+      const closestLbl = h.closest_label || h.closest_drill_label || closestId;
+      const closestDia = h.closest_diameter_mm !== undefined ? h.closest_diameter_mm : h.closest_drill_mm;
+      const nearText = closestId
+        ? "Closest: " +
+          String(closestLbl) +
+          " (Ø " +
+          formatLength(closestDia, outUnits, 3, 4) +
+          ", Δ = " +
+          formatLength(h.diff_mm, outUnits, 3, 4) +
+          ")"
+        : "No twist drill in active Tool Crib";
+      const nearEl = el("span", { className: "drill-tol-closest", text: nearText });
+      rows.push(el("div", { className: "drill-tol-row" }, [badge, holeEl, nearEl]));
+    }
+    listEl.replaceChildren(...rows);
+
+    if (unitLbl) unitLbl.textContent = outUnits === "inch" ? "in" : "mm";
+    const maxDiffMm = Number((respData && (respData.max_diff_mm || respData.suggested_tolerance_mm)) || 0.05);
+    const sugMm = Number((respData && respData.suggested_tolerance_mm) || maxDiffMm || 0.05);
+    inp.value = outUnits === "inch" ? (sugMm / INCH_MM).toFixed(4) : sugMm.toFixed(3);
+    if (hintEl) {
+      hintEl.textContent =
+        "Suggested minimum tolerance to match all listed holes: " +
+        formatLength(maxDiffMm, outUnits, 3, 4) +
+        " (default exact match: ±" +
+        formatLength(0.0127, outUnits, 4, 4) +
+        "). Enter 0 to skip unmatched holes.";
+    }
+    setDrillTolError("");
+    modal.classList.remove("hidden");
+    inp.focus();
+    inp.select();
+  }
+
+  function confirmDrillToleranceModal(forceZeroTol) {
+    const ctx = state.pendingDrillTolContext;
+    if (!ctx) {
+      closeDrillToleranceModal();
+      return;
+    }
+    let tolMm = 0.0;
+    if (!forceZeroTol) {
+      const inp = document.getElementById("drill-tol-input");
+      const raw = inp ? Number(String(inp.value || "").trim()) : NaN;
+      if (!Number.isFinite(raw) || raw < 0) {
+        setDrillTolError("Enter a valid non-negative numeric tolerance.");
+        return;
+      }
+      tolMm = Math.round(raw * (ctx.outUnits === "inch" ? INCH_MM : 1.0) * 10000) / 10000;
+      if (tolMm > 5.0) {
+        setDrillTolError("Drill diameter tolerance cannot exceed " + formatLength(5.0, ctx.outUnits, 2, 4) + ".");
+        return;
+      }
+    }
+    const nextPayload = Object.assign({}, ctx.payload, {
+      drill_tolerance_mm: tolMm,
+      prompt_drill_tolerance: false,
+    });
+    if (nextPayload.source_mode === "upload" && ctx.respData && ctx.respData.source_cad_id) {
+      nextPayload.source_mode = "replan_case";
+      nextPayload.source_cad_id = ctx.respData.source_cad_id;
+      nextPayload.cad_base64 = "";
+    }
+    const fromModal = ctx.fromModal;
+    closeDrillToleranceModal();
+    submitMachiningRequest(nextPayload, fromModal);
   }
 
   function setUploadSourceMode(mode) {
@@ -8015,6 +8775,9 @@
     state.machiningBusy = true;
     const runBtn = document.getElementById("btn-run-machining");
     const replanTopBtn = document.getElementById("btn-replan-current");
+    const applyStockBtn = document.getElementById("btn-apply-stock");
+    const resetStockBtn = document.getElementById("btn-reset-stock");
+    syncDeleteButtonUi();
     if (runBtn) {
       runBtn.disabled = true;
       runBtn.textContent = "Planning & Optimizing…";
@@ -8023,6 +8786,8 @@
       replanTopBtn.disabled = true;
       replanTopBtn.textContent = "Re-Planning…";
     }
+    if (applyStockBtn) applyStockBtn.disabled = true;
+    if (resetStockBtn) resetStockBtn.disabled = true;
     if (fromModal) {
       setUploadModalStatus(
         "Running 6-Axis B-Rep Feature Extraction → Tool Crib TAMP → Persistent-IPW DiffCAM CWE Optimization…",
@@ -8044,6 +8809,13 @@
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         throw new Error(data.error || ("Machining planner returned HTTP " + resp.status));
+      }
+      if (data && data.needs_drill_tolerance) {
+        if (fromModal) {
+          setUploadModalStatus("Exact drill size not found — enter drill tolerance to continue.", false);
+        }
+        openDrillToleranceModal(data, payload, fromModal);
+        return;
       }
 
       if (payload.stock_material_id) {
@@ -8071,6 +8843,7 @@
 
       if (data.case_entry) {
         upsertCaseOptionInDropdown(data.case_entry);
+        upsertUploadedCaseState(data.case_entry);
         const caseSel = document.getElementById("case-select");
         if (caseSel) caseSel.value = data.case_entry.case_json_url;
       }
@@ -8095,20 +8868,24 @@
         replanTopBtn.disabled = false;
         replanTopBtn.textContent = "Re-Plan w/ Crib";
       }
+      syncPostProcessStockUi(false);
+      syncDeleteButtonUi();
+      renderUploadedPartsList();
     }
   }
 
-  function triggerReplanCurrentPart() {
-    if (!state.currentCase) return;
+  function buildReplanPayloadForCurrentCase(stockOverrides) {
+    if (!state.currentCase) return null;
     const cribList = Array.from(state.selectedToolIds);
     if (cribList.length === 0) {
       showError("Select at least one cutting tool in the Tool Crib tab before re-planning.");
-      return;
+      return null;
     }
     const cid = String(state.currentCase.case_id || "");
     const profEl = document.getElementById("mach-probing-profile");
     const otsEl = document.getElementById("chk-mach-ots");
     const prbEl = document.getElementById("chk-mach-probing");
+    const stockInfo = resolveCaseStockInfo(state.currentCase, state.currentVariant);
     const payload = {
       source_mode: "replan_case",
       case_id: cid,
@@ -8128,8 +8905,60 @@
       enable_ots: otsEl ? Boolean(otsEl.checked) : true,
       enable_chamfer: true,
       enable_threading: true,
+      stock_mode: stockInfo.hasCustomStock ? "custom" : "auto",
+      stock_top_margin_mm: stockInfo.topMarginMm,
+      prompt_drill_tolerance: true,
     };
-    submitMachiningRequest(payload, false);
+    if (stockInfo.hasCustomStock) {
+      payload.stock_dims_mm = stockInfo.stockDimsMm.slice();
+    }
+    if (stockOverrides) {
+      Object.assign(payload, stockOverrides);
+    }
+    return payload;
+  }
+
+  function triggerReplanCurrentPart() {
+    const payload = buildReplanPayloadForCurrentCase(null);
+    if (payload) submitMachiningRequest(payload, false);
+  }
+
+  function triggerApplyAdjustedStock(dimsOverrideMm) {
+    let dimsMm = dimsOverrideMm;
+    if (!dimsMm) {
+      const bx = document.getElementById("bar-stock-x");
+      const by = document.getElementById("bar-stock-y");
+      const bz = document.getElementById("bar-stock-z");
+      const parsed = parseStockInputsToMm(
+        bx ? bx.value : "",
+        by ? by.value : "",
+        bz ? bz.value : "",
+        state.displayUnits
+      );
+      if (!parsed.ok) {
+        showError(parsed.error);
+        return;
+      }
+      dimsMm = parsed.dimsMm;
+    }
+    state.draftStockDimsMm = dimsMm.slice();
+    state.draftStockDirty = true;
+    const payload = buildReplanPayloadForCurrentCase({
+      stock_mode: "custom",
+      stock_dims_mm: dimsMm,
+      stock_top_margin_mm: state.draftStockTopMarginMm,
+    });
+    if (payload) submitMachiningRequest(payload, false);
+  }
+
+  function triggerResetAutoStock() {
+    state.draftStockDirty = false;
+    const payload = buildReplanPayloadForCurrentCase({
+      stock_mode: "auto",
+      stock_dims_mm: null,
+      stock_top_margin_mm: 1.5,
+    });
+    if (payload) submitMachiningRequest(payload, false);
   }
 
   function bindEvents(canvas) {
@@ -8410,6 +9239,14 @@
     if (btnCancelUpload) btnCancelUpload.addEventListener("click", closeUploadModal);
     const btnReplanTop = document.getElementById("btn-replan-current");
     if (btnReplanTop) btnReplanTop.addEventListener("click", triggerReplanCurrentPart);
+    const btnDeleteTop = document.getElementById("btn-delete-current");
+    if (btnDeleteTop) {
+      btnDeleteTop.addEventListener("click", () => {
+        if (state.currentCase && isDeletableCustomCase(state.currentCase)) {
+          openDeletePartModal(state.currentCase);
+        }
+      });
+    }
 
     const srcUpBtn = document.getElementById("src-mode-upload");
     if (srcUpBtn) srcUpBtn.addEventListener("click", () => setUploadSourceMode("upload"));
@@ -8468,6 +9305,39 @@
       });
     }
 
+    const btnMachModeAuto = document.getElementById("mach-stock-mode-auto");
+    if (btnMachModeAuto) {
+      btnMachModeAuto.addEventListener("click", () => setUploadStockMode("auto"));
+    }
+    const btnMachModeCustom = document.getElementById("mach-stock-mode-custom");
+    if (btnMachModeCustom) {
+      btnMachModeCustom.addEventListener("click", () => setUploadStockMode("custom"));
+    }
+    const btnSeedModalStock = document.getElementById("btn-seed-modal-stock");
+    if (btnSeedModalStock) {
+      btnSeedModalStock.addEventListener("click", () => seedModalStockFromCurrentCase());
+    }
+    for (const sId of ["bar-stock-x", "bar-stock-y", "bar-stock-z"]) {
+      const elInp = document.getElementById(sId);
+      if (elInp) {
+        elInp.addEventListener("input", commitPhysicsBarStockInputs);
+        elInp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            triggerApplyAdjustedStock(null);
+          }
+        });
+      }
+    }
+    const btnApplyStock = document.getElementById("btn-apply-stock");
+    if (btnApplyStock) {
+      btnApplyStock.addEventListener("click", () => triggerApplyAdjustedStock(null));
+    }
+    const btnResetStock = document.getElementById("btn-reset-stock");
+    if (btnResetStock) {
+      btnResetStock.addEventListener("click", () => triggerResetAutoStock());
+    }
+
     const btnRunMachining = document.getElementById("btn-run-machining");
     if (btnRunMachining) {
       btnRunMachining.addEventListener("click", () => {
@@ -8482,6 +9352,43 @@
           setUploadModalStatus("Please choose a .step, .stp, or .stl file first (or switch to Example Parts).", true);
           return;
         }
+        const modalOutUnits = normalizeDisplayUnits(
+          document.getElementById("mach-output-units")
+            ? document.getElementById("mach-output-units").value
+            : state.displayUnits
+        );
+        let stockDimsPayload = null;
+        let topMarginMm = 1.5;
+        if (state.uploadStockMode === "custom") {
+          const sxEl = document.getElementById("mach-stock-x");
+          const syEl = document.getElementById("mach-stock-y");
+          const szEl = document.getElementById("mach-stock-z");
+          const stEl = document.getElementById("mach-stock-top-z");
+          const parsedStock = parseStockInputsToMm(
+            sxEl ? sxEl.value : "",
+            syEl ? syEl.value : "",
+            szEl ? szEl.value : "",
+            modalOutUnits
+          );
+          if (!parsedStock.ok) {
+            setUploadModalStatus(parsedStock.error, true);
+            return;
+          }
+          stockDimsPayload = parsedStock.dimsMm;
+          const rawMargin = stEl ? Number(String(stEl.value || "").trim()) : 1.5;
+          if (!Number.isFinite(rawMargin) || rawMargin < 0) {
+            setUploadModalStatus("Top Face Margin must be a finite number >= 0.", true);
+            return;
+          }
+          topMarginMm = Math.round(rawMargin * (modalOutUnits === "inch" ? INCH_MM : 1.0) * 1000) / 1000;
+          if (topMarginMm > MAX_STOCK_TOP_MARGIN_MM) {
+            setUploadModalStatus(
+              "Top Face Margin cannot exceed " + formatLength(MAX_STOCK_TOP_MARGIN_MM, modalOutUnits, 1, 2) + ".",
+              true
+            );
+            return;
+          }
+        }
         const exSel = document.getElementById("example-part-select");
         const payload = {
           source_mode: state.uploadSourceMode,
@@ -8490,9 +9397,7 @@
           example_id: state.uploadSourceMode === "example" && exSel ? exSel.value : "",
           part_title: document.getElementById("mach-part-title").value.trim(),
           unit_system: unitSys,
-          output_units: document.getElementById("mach-output-units")
-            ? document.getElementById("mach-output-units").value
-            : normalizeDisplayUnits(state.displayUnits),
+          output_units: modalOutUnits,
           crib_mode: cribMode,
           allowed_tool_ids: allowedIds,
           setup_mode: document.getElementById("mach-setup-mode").value,
@@ -8509,10 +9414,56 @@
             : true,
           enable_chamfer: document.getElementById("chk-mach-chamfer").checked,
           enable_threading: document.getElementById("chk-mach-thread").checked,
+          stock_mode: state.uploadStockMode,
+          stock_dims_mm: stockDimsPayload,
+          stock_top_margin_mm: topMarginMm,
+          prompt_drill_tolerance: true,
         };
         submitMachiningRequest(payload, true);
       });
     }
+
+    const btnCloseDrillTol = document.getElementById("btn-close-drill-tol");
+    if (btnCloseDrillTol) btnCloseDrillTol.addEventListener("click", closeDrillToleranceModal);
+    const btnCancelDrillTol = document.getElementById("btn-cancel-drill-tol");
+    if (btnCancelDrillTol) btnCancelDrillTol.addEventListener("click", closeDrillToleranceModal);
+    const btnSkipDrillTol = document.getElementById("btn-skip-unmatched-drills");
+    if (btnSkipDrillTol) {
+      btnSkipDrillTol.addEventListener("click", () => confirmDrillToleranceModal(true));
+    }
+    const btnConfirmDrillTol = document.getElementById("btn-confirm-drill-tol");
+    if (btnConfirmDrillTol) {
+      btnConfirmDrillTol.addEventListener("click", () => confirmDrillToleranceModal(false));
+    }
+    const drillTolInput = document.getElementById("drill-tol-input");
+    if (drillTolInput) {
+      drillTolInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          confirmDrillToleranceModal(false);
+        }
+      });
+    }
+    const btnCloseDeletePart = document.getElementById("btn-close-delete-part");
+    if (btnCloseDeletePart) btnCloseDeletePart.addEventListener("click", closeDeletePartModal);
+    const btnCancelDeletePart = document.getElementById("btn-cancel-delete-part");
+    if (btnCancelDeletePart) btnCancelDeletePart.addEventListener("click", closeDeletePartModal);
+    const btnExecuteDeletePart = document.getElementById("btn-execute-delete-part");
+    if (btnExecuteDeletePart) btnExecuteDeletePart.addEventListener("click", executeDeletePartModal);
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const delModal = document.getElementById("delete-part-modal");
+        if (delModal && !delModal.classList.contains("hidden")) {
+          closeDeletePartModal();
+          return;
+        }
+        const dtModal = document.getElementById("drill-tol-modal");
+        if (dtModal && !dtModal.classList.contains("hidden")) {
+          closeDrillToleranceModal();
+        }
+      }
+    });
   }
 
   // --- Bootstrap ---
@@ -8608,6 +9559,10 @@
       formatMrr,
       formatShortOpKind,
       synthesizeClientGcode,
+      resolveCaseStockInfo,
+      formatStockInputValue,
+      parseStockInputsToMm,
+      isDeletableCustomCase,
     };
   }
 
