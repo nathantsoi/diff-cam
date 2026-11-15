@@ -486,6 +486,56 @@ const parsedBad = app.parseStockInputsToMm("-5", "20", "10", "mm");
 assert.strictEqual(parsedBad.ok, false);
 const parsedOver = app.parseStockInputsToMm("500", "50", "20", "mm");
 assert.strictEqual(parsedOver.ok, false);
+
+// 6. Companion 6061-T6 soft-jaw (G56) fallback synthesis, probing beacons, vise mesh, G-code & delete guard
+const sjOwner = Object.assign({}, dualCase, {
+  case_id: "titan-dual",
+  part_title: "Titan Dual",
+  has_op2_exec: true,
+  part_min_mm: [-50, -25, -20],
+  part_max_mm: [50, 25, 0],
+  stock_min_mm: [-52, -27, -21],
+  stock_max_mm: [52, 27, 1],
+  variants: [variant],
+});
+assert.strictEqual(app.caseHasCompanionSoftJaws(sjOwner), true);
+assert.strictEqual(
+  app.caseHasCompanionSoftJaws({
+    case_id: "single-op",
+    has_op2_exec: false,
+    setup_sheet: { setups: [{ work_offset: "G54" }] },
+    variants: [{ id: "v", plan: { segments: [{ setup_index: 1, work_offset: "G54" }] } }],
+  }),
+  false
+);
+const sjFallback = app.buildFallbackSoftJawCase(sjOwner);
+assert(sjFallback && sjFallback.is_soft_jaw_fixture === true);
+assert.strictEqual(app.caseHasCompanionSoftJaws(sjFallback), false);
+assert.strictEqual(sjFallback.case_id, "titan-dual__softjaws");
+assert.strictEqual(sjFallback.cad_metadata.work_offset, "G56");
+assert(sjFallback.cad_metadata.spacer_gap_mm >= 19.05);
+assert.strictEqual(sjFallback.cad_metadata.dogbone_count, 4);
+assert(sjFallback.inline_target_mesh && sjFallback.inline_target_mesh.positions.length > 0);
+assert.strictEqual(
+  sjFallback.inline_target_mesh.positions.length,
+  sjFallback.inline_target_mesh.normals.length
+);
+const sjVise = app.buildKurtDx6ViseMesh(sjFallback, 1);
+assert(sjVise.vertexCount > 0);
+for (let i = 0; i < sjVise.positions.length; i++) {
+  assert(Number.isFinite(sjVise.positions[i]), "non-finite vertex in soft-jaw vise mesh");
+}
+const sjProbePts = app.buildProbeTouchMarkersMesh(sjFallback, 1);
+assert.strictEqual(sjProbePts.touchPoints.length, 5);
+const sjTouchIds = sjProbePts.touchPoints.map((p) => p.id);
+assert(sjTouchIds.includes("GAP_NEG") && sjTouchIds.includes("GAP_POS"));
+const sjGcode = app.synthesizeClientGcode(sjFallback, sjFallback.variants[0], "haas_ngc", "mm", {});
+assert(sjGcode.text.includes("G56"), "Soft-jaw client G-code must emit G56");
+assert(sjGcode.text.includes("S3."), "Soft-jaw client G-code must probe G56 via S3.");
+assert(sjGcode.text.includes("P9812"), "Soft-jaw client G-code must probe preload gap with G65 P9812");
+assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x__softjaws" }), false);
+assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x", is_soft_jaw_fixture: true }), false);
+assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x" }), true);
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],
@@ -494,6 +544,21 @@ assert.strictEqual(parsedOver.ok, false);
         check=False,
     )
     assert proc.returncode == 0, f"Node JS helper test failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
+    viewer_dir = Path(__file__).resolve().parents[1] / "viewer"
+    html = (viewer_dir / "index.html").read_text(encoding="utf-8")
+    for required_id in (
+        "dl-softjaws-nc",
+        "fixture-mode-group",
+        "btn-mode-part",
+        "btn-mode-softjaws",
+    ):
+        assert f'id="{required_id}"' in html, f"Missing {required_id} in viewer/index.html"
+    css = (viewer_dir / "styles.css").read_text(encoding="utf-8").lower()
+    assert "expression(" not in css
+    assert "javascript:" not in css
 
 
 def test_loopback_server_security_headers_method_allowlist_and_traversal(

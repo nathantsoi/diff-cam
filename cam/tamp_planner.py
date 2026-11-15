@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from scipy.ndimage import binary_fill_holes, distance_transform_edt, label as nd_label, map_coordinates
 
 from algorithms.chipload_opt import (
     ChiploadSpec,
@@ -69,6 +70,7 @@ from cam.arbitrary_cad_ops import (
     build_thread_mill_motion_plan,
     build_wips_probe_motion_plan,
     optimize_arbitrary_cwe_plan,
+    trace_iso_contours_2d,
 )
 from cam.feeds_and_speeds import (
     INCH_MM,
@@ -88,6 +90,8 @@ from cam.probing import (
     ToolSettingInput,
     build_ots_tool_setting_motion_plan,
     build_setup_sheet,
+    build_soft_jaw_setup_sheet,
+    build_soft_jaw_wcs_probe_motion_plan,
     build_wcs_probe_motion_plan,
     classify_ots_tool_mode,
     compute_ots_table_position_mm,
@@ -249,20 +253,62 @@ def heightfield_to_watertight_stl_bytes(
     pitch_y = float(ys[1] - ys[0]) if ny > 1 else 0.25
     x_edges = np.concatenate([xs - 0.5 * pitch_x, [xs[-1] + 0.5 * pitch_x]])
     y_edges = np.concatenate([ys - 0.5 * pitch_y, [ys[-1] + 0.5 * pitch_y]])
-    solid = np.ones((nx, ny), dtype=bool) if through_mask is None else (~through_mask)
+    solid_raw = np.ones((nx, ny), dtype=bool) if through_mask is None else (~through_mask)
+    zb = float(z_bottom)
+    active = solid_raw & (z_top_grid > zb + 1e-6)
+    z_eff = np.where(active, z_top_grid.astype(np.float64), zb)
+
+    corner_zs: List[List[List[float]]] = [[[] for _ in range(ny + 1)] for _ in range(nx + 1)]
+    for vx in range(nx + 1):
+        for vy in range(ny + 1):
+            vals = [zb]
+            for cx in (vx - 1, vx):
+                if 0 <= cx < nx:
+                    for cy in (vy - 1, vy):
+                        if 0 <= cy < ny and active[cx, cy]:
+                            vals.append(float(z_eff[cx, cy]))
+            vals.sort()
+            uniq = [vals[0]]
+            for z in vals[1:]:
+                if z - uniq[-1] > 1e-6:
+                    uniq.append(z)
+            corner_zs[vx][vy] = uniq
 
     tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
-    zb = float(z_bottom)
+
+    def _emit_wall(
+        p0_xy: Tuple[float, float],
+        p1_xy: Tuple[float, float],
+        vx0: int,
+        vy0: int,
+        vx1: int,
+        vy1: int,
+        z_lo: float,
+        z_hi: float,
+    ) -> None:
+        ls = [z_lo] + [z for z in corner_zs[vx0][vy0] if z_lo + 1e-6 < z < z_hi - 1e-6] + [z_hi]
+        rs = [z_lo] + [z for z in corner_zs[vx1][vy1] if z_lo + 1e-6 < z < z_hi - 1e-6] + [z_hi]
+        i = 0
+        j = 0
+        m = len(ls) - 1
+        k = len(rs) - 1
+        x0_, y0_ = p0_xy
+        x1_, y1_ = p1_xy
+        while i < m or j < k:
+            if i < m and (j == k or ls[i + 1] <= rs[j + 1]):
+                tris.append(((x0_, y0_, ls[i]), (x1_, y1_, rs[j]), (x0_, y0_, ls[i + 1])))
+                i += 1
+            else:
+                tris.append(((x0_, y0_, ls[i]), (x1_, y1_, rs[j]), (x1_, y1_, rs[j + 1])))
+                j += 1
 
     for ix in range(nx):
         x0, x1 = float(x_edges[ix]), float(x_edges[ix + 1])
         for iy in range(ny):
-            if not solid[ix, iy]:
+            if not active[ix, iy]:
                 continue
             y0, y1 = float(y_edges[iy]), float(y_edges[iy + 1])
-            zt = float(z_top_grid[ix, iy])
-            if zt <= zb + 1e-6:
-                continue
+            zt = float(z_eff[ix, iy])
             # Top (+Z) & Bottom (-Z) quads
             tris.append(((x0, y0, zt), (x1, y0, zt), (x1, y1, zt)))
             tris.append(((x0, y0, zt), (x1, y1, zt), (x0, y1, zt)))
@@ -270,25 +316,25 @@ def heightfield_to_watertight_stl_bytes(
             tris.append(((x0, y0, zb), (x0, y1, zb), (x1, y1, zb)))
 
             # -X side wall
-            z_nb = zb if (ix == 0 or not solid[ix - 1, iy]) else float(z_top_grid[ix - 1, iy])
+            z_nb = zb if (ix == 0 or not active[ix - 1, iy]) else float(z_eff[ix - 1, iy])
             if zt > z_nb + 1e-6:
-                tris.append(((x0, y0, z_nb), (x0, y0, zt), (x0, y1, zt)))
-                tris.append(((x0, y0, z_nb), (x0, y1, zt), (x0, y1, z_nb)))
+                _emit_wall((x0, y1), (x0, y0), ix, iy + 1, ix, iy, z_nb, zt)
             # +X side wall
-            z_nb = zb if (ix == nx - 1 or not solid[ix + 1, iy]) else float(z_top_grid[ix + 1, iy])
+            z_nb = zb if (ix == nx - 1 or not active[ix + 1, iy]) else float(z_eff[ix + 1, iy])
             if zt > z_nb + 1e-6:
-                tris.append(((x1, y0, z_nb), (x1, y1, zt), (x1, y0, zt)))
-                tris.append(((x1, y0, z_nb), (x1, y1, z_nb), (x1, y1, zt)))
+                _emit_wall((x1, y0), (x1, y1), ix + 1, iy, ix + 1, iy + 1, z_nb, zt)
             # -Y side wall
-            z_nb = zb if (iy == 0 or not solid[ix, iy - 1]) else float(z_top_grid[ix, iy - 1])
+            z_nb = zb if (iy == 0 or not active[ix, iy - 1]) else float(z_eff[ix, iy - 1])
             if zt > z_nb + 1e-6:
-                tris.append(((x0, y0, z_nb), (x1, y0, zt), (x0, y0, zt)))
-                tris.append(((x0, y0, z_nb), (x1, y0, z_nb), (x1, y0, zt)))
+                _emit_wall((x0, y0), (x1, y0), ix, iy, ix + 1, iy, z_nb, zt)
             # +Y side wall
-            z_nb = zb if (iy == ny - 1 or not solid[ix, iy + 1]) else float(z_top_grid[ix, iy + 1])
+            z_nb = zb if (iy == ny - 1 or not active[ix, iy + 1]) else float(z_eff[ix, iy + 1])
             if zt > z_nb + 1e-6:
-                tris.append(((x0, y1, z_nb), (x0, y1, zt), (x1, y1, zt)))
-                tris.append(((x0, y1, z_nb), (x1, y1, zt), (x1, y1, z_nb)))
+                _emit_wall((x1, y1), (x0, y1), ix + 1, iy + 1, ix, iy + 1, z_nb, zt)
+
+    header = b"DiffCAM Clean-Room MIT TAMP Binary STL".ljust(80, b"\x00")
+    if not tris:
+        return header + struct.pack("<I", 0)
 
     arr = np.asarray(tris, dtype=np.float32)
     v0, v1, v2 = arr[:, 0], arr[:, 1], arr[:, 2]
@@ -300,7 +346,6 @@ def heightfield_to_watertight_stl_bytes(
     out = np.zeros(len(arr), dtype=dt)
     out["normal"] = nrm
     out["verts"] = arr
-    header = b"DiffCAM Clean-Room MIT TAMP Binary STL".ljust(80, b"\x00")
     return header + struct.pack("<I", len(arr)) + out.tobytes()
 
 
@@ -373,6 +418,15 @@ KURT_DX6_MAX_OPENING_REV_MM = 386.0    # 15.20 in (reversed exterior jaws)
 KURT_DX6_BED_HEIGHT_MM = 73.025        # 2.875 in (table to precision slide ways)
 KURT_DX6_BODY_LENGTH_MM = 429.26       # 16.90 in (overall cast ductile-iron body)
 KURT_DX6_PARALLEL_THICKNESS_MM = 3.175 # 0.125 in (precision ground steel parallels)
+KURT_DX6_BOLT_SPACING_MM = 98.425      # 3.875 in center-to-center 1/2"-13 SHCS jaw bolts (U = +-49.2125 mm)
+KURT_DX6_BOLT_CBORE_RADIUS_MM = 9.5    # 0.374 in SHCS head counterbore clearance radius
+KURT_DX6_BOLT_SAFE_Z_MM = -13.5        # Maximum Z (G56 top = 0) of recessed 1/2"-13 SHCS heads
+KURT_DX6_SPACER_HEIGHT_MM = 25.4       # 1.000 in preload spacer height standing on vise bed (-44.45 -> -19.05 mm)
+STANDARD_SOFT_JAW_SPACERS_MM: Tuple[float, ...] = (
+    12.7, 15.875, 16.0, 19.05, 20.0, 25.0, 25.4, 30.0, 31.75, 38.1, 40.0, 44.45,
+    50.0, 50.8, 60.0, 63.5, 70.0, 76.2, 80.0, 88.9, 90.0, 100.0, 101.6, 114.3,
+    120.0, 127.0, 140.0, 152.4, 160.0, 177.8, 180.0, 203.2, 228.6,
+)
 
 MIN_CUSTOM_STOCK_XY_MM: float = 4.0
 MAX_CUSTOM_STOCK_XY_MM: float = KURT_DX6_MAX_OPENING_REV_MM
@@ -681,6 +735,10 @@ class RecognizedFeatures:
     auto_stock_dims_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     min_stock_dims_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     has_custom_stock: bool = False
+    stock_mask_2d: Optional[np.ndarray] = None
+    stock_boxes_mm: Tuple[Tuple[Tuple[float, float, float], Tuple[float, float, float]], ...] = ()
+    spacer_box_mm: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = None
+    is_soft_jaw_fixture: bool = False
 
 
 def rasterize_stl_top_heightfield(
@@ -1681,6 +1739,7 @@ class TAMPMultiToolResult:
     min_vise_clearance_mm: float = 0.0
     output_units: str = "mm"
     gcode_by_units: Dict[str, Dict[str, Dict[str, Any]]] = field(default_factory=dict)
+    soft_jaw_result: Optional[TAMPMultiToolResult] = None
 
 
 def _inject_ots_tool_setting_ops(
@@ -3232,7 +3291,10 @@ def _serialize_multitool_variant_for_viewer(
     nx, ny = len(xs), len(ys)
     x0_grid, y0_grid, z_min_stock = features.stock_min_mm
     z_max_stock = features.stock_max_mm[2]
-    z_stock_op1 = np.full((nx, ny), float(z_max_stock), dtype=np.float64)
+    if features.stock_mask_2d is not None:
+        z_stock_op1 = np.where(features.stock_mask_2d, float(z_max_stock), float(z_min_stock))
+    else:
+        z_stock_op1 = np.full((nx, ny), float(z_max_stock), dtype=np.float64)
     z_stock_op2 = np.full((nx, ny), float(z_max_stock), dtype=np.float64)
 
     primary_lines: List[int] = []
@@ -3501,7 +3563,10 @@ def _audit_multitool_safety(
     nx, ny = len(xs), len(ys)
     x0_grid, y0_grid, z_min_stock = features.stock_min_mm
     z_max_stock = features.stock_max_mm[2]
-    z_stock_op1 = np.full((nx, ny), float(z_max_stock), dtype=np.float64)
+    if features.stock_mask_2d is not None:
+        z_stock_op1 = np.where(features.stock_mask_2d, float(z_max_stock), float(z_min_stock))
+    else:
+        z_stock_op1 = np.full((nx, ny), float(z_max_stock), dtype=np.float64)
     z_stock_op2 = np.full((nx, ny), float(z_max_stock), dtype=np.float64)
 
     rapid_collision = False
@@ -3723,6 +3788,8 @@ def _post_seq_all_dialects(
     jaw_top_s1_mm: Optional[float] = None,
     jaw_top_s2_mm: Optional[float] = None,
     stock_min_z_mm: Optional[float] = None,
+    soft_jaw_spacer_gap_mm: Optional[float] = None,
+    soft_jaw_clamp_axis: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Compile a multi-tool operation sequence across all 6 controller dialects for viewer + shop."""
     sp_depth = probing_config.spindle_probe.side_touch_depth_mm if probing_config is not None else 3.5
@@ -3763,6 +3830,8 @@ def _post_seq_all_dialects(
         enable_probing=bool(probing_config.enabled) if probing_config is not None else False,
         probing_config=probing_config,
         stock_dims_mm=stock_dims_mm,
+        soft_jaw_spacer_gap_mm=soft_jaw_spacer_gap_mm,
+        soft_jaw_clamp_axis=soft_jaw_clamp_axis,
     )
     return {
         dial: {
@@ -3896,6 +3965,1116 @@ def _mask_holes_in_heightfield(
         if np.any(in_h):
             out[in_h] = np.maximum(out[in_h], z_seal)
     return out
+
+
+@dataclass(frozen=True)
+class SoftJawCavitySpec:
+    """Geometric & fixture specification for preloaded Kurt DX6 6061-T6 soft jaws."""
+
+    clamp_axis: str
+    jaw_width_mm: float
+    jaw_height_mm: float
+    jaw_thickness_mm: float
+    spacer_gap_mm: float
+    spacer_top_z_mm: float
+    seat_z_mm: float
+    bite_per_jaw_mm: float
+    clearance_per_side_mm: float
+    dogbone_centers_xy_mm: Tuple[Tuple[float, float], ...]
+    dogbone_radius_mm: float
+    xs_mm: np.ndarray
+    ys_mm: np.ndarray
+    jaw_mask_2d: np.ndarray
+    pocket_mask_2d: np.ndarray
+    z_target_cut_mm: np.ndarray
+    z_ipw_init_mm: np.ndarray
+    stock_boxes_mm: Tuple[Tuple[Tuple[float, float, float], Tuple[float, float, float]], ...]
+    spacer_box_mm: Tuple[Tuple[float, float, float], Tuple[float, float, float]]
+
+
+def _select_soft_jaw_spacer_gap_mm(
+    part_v_span_mm: float,
+    clearance_per_side_mm: float = 0.025,
+) -> float:
+    """Pick a standard precision parallel/spacer width so soft-jaw bite fits in [3.5, 11.5] mm."""
+    span_eff = float(part_v_span_mm) + 2.0 * float(clearance_per_side_mm)
+    valid = [
+        g for g in STANDARD_SOFT_JAW_SPACERS_MM if 3.5 <= 0.5 * (span_eff - g) <= 11.5
+    ]
+    if valid:
+        return float(min(valid, key=lambda g: abs(0.5 * (span_eff - g) - 7.5)))
+    if span_eff < 19.7:
+        return 12.7
+    if span_eff > 251.6:
+        return float(min(KURT_DX6_MAX_OPENING_STD_MM, round(span_eff - 15.0, 2)))
+    return float(min(STANDARD_SOFT_JAW_SPACERS_MM, key=lambda g: abs(0.5 * (span_eff - g) - 7.5)))
+
+
+def _segment_dist_to_point_2d(
+    pa: Tuple[float, float], pb: Tuple[float, float], qc: Tuple[float, float]
+) -> float:
+    vx, vy = pb[0] - pa[0], pb[1] - pa[1]
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-12:
+        return math.hypot(qc[0] - pa[0], qc[1] - pa[1])
+    t = max(0.0, min(1.0, ((qc[0] - pa[0]) * vx + (qc[1] - pa[1]) * vy) / l2))
+    return math.hypot(qc[0] - (pa[0] + t * vx), qc[1] - (pa[1] + t * vy))
+
+
+def synthesize_soft_jaw_cavity_geometry(
+    features: RecognizedFeatures,
+    workholding_spec: Dict[str, Any],
+    *,
+    finishing_radius_mm: float,
+    clearance_per_side_mm: float = 0.025,
+    pitch_mm: float = 0.5,
+) -> SoftJawCavitySpec:
+    """Extract flipped Op2 contour footprint, preload spacer gap, and sharp-corner dogbones."""
+    s2_wh = (workholding_spec.get("setups") or {}).get("2") or {}
+    clamp_axis = (
+        "X"
+        if str(s2_wh.get("clamping_axis") or workholding_spec.get("clamping_axis") or "Y").strip().upper() == "X"
+        else "Y"
+    )
+
+    sz0 = float(features.stock_min_mm[2])
+    sz1 = float(features.stock_max_mm[2])
+    z_flip_sum = sz0 + sz1
+    jaw_top_op2 = float(s2_wh.get("jaw_top_z_mm", -3.2))
+    z_g54_jaw_top = z_flip_sum - jaw_top_op2
+
+    non_through = features.z_target_grid_mm > (sz0 + 1e-3)
+    raw_op1 = non_through & (features.z_target_grid_mm >= z_g54_jaw_top - 0.20)
+    if int(np.count_nonzero(raw_op1)) < 16:
+        raw_op1 = non_through
+
+    # Flip 180 deg around X -> y_g55 = -y_g54 (flip column order along Y)
+    fp_g55 = raw_op1[:, ::-1]
+    fp_filled = binary_fill_holes(fp_g55)
+    ys_g55 = -features.ys_mm[::-1]
+
+    if int(np.count_nonzero(fp_filled)) >= 4:
+        occ_x, occ_y = np.where(fp_filled)
+        part_xmin = float(features.xs_mm[int(np.min(occ_x))])
+        part_xmax = float(features.xs_mm[int(np.max(occ_x))])
+        part_ymin = float(ys_g55[int(np.min(occ_y))])
+        part_ymax = float(ys_g55[int(np.max(occ_y))])
+    else:
+        pmin, pmax = features.part_min_mm, features.part_max_mm
+        part_xmin, part_xmax = float(pmin[0]), float(pmax[0])
+        part_ymin, part_ymax = -float(pmax[1]), -float(pmin[1])
+        gx_f, gy_f = np.meshgrid(features.xs_mm, ys_g55, indexing="ij")
+        fp_filled = (gx_f >= part_xmin) & (gx_f <= part_xmax) & (gy_f >= part_ymin) & (gy_f <= part_ymax)
+
+    cx_fp = 0.5 * (part_xmin + part_xmax)
+    cy_fp = 0.5 * (part_ymin + part_ymax)
+    part_x_span = max(8.0, part_xmax - part_xmin)
+    part_y_span = max(8.0, part_ymax - part_ymin)
+    part_v_span = part_x_span if clamp_axis == "X" else part_y_span
+    part_u_span = part_y_span if clamp_axis == "X" else part_x_span
+
+    spacer_gap_mm = _select_soft_jaw_spacer_gap_mm(part_v_span, clearance_per_side_mm)
+    bite_per_jaw_mm = round(max(1.5, 0.5 * (part_v_span + 2.0 * clearance_per_side_mm - spacer_gap_mm)), 3)
+
+    jaw_w = float(KURT_DX6_JAW_WIDTH_MM)
+    jaw_h = float(KURT_DX6_JAW_HEIGHT_MM)
+    jaw_t = float(KURT_DX6_SOFT_JAW_THICKNESS_MM)
+    half_gap = 0.5 * spacer_gap_mm
+    half_u = 0.5 * jaw_w
+
+    desired_bite_z = float(s2_wh.get("grip_z_mm", 4.5))
+    pocket_depth_mm = round(min(11.5, max(3.5, desired_bite_z)), 3)
+    seat_z_mm = round(-pocket_depth_mm, 3)
+    spacer_top_z_mm = round(-jaw_h + KURT_DX6_SPACER_HEIGHT_MM, 3)  # -19.05 mm
+
+    border_pad_mm = 3.5
+    p_step = float(pitch_mm)
+    x_lim = (half_gap + jaw_t + border_pad_mm) if clamp_axis == "X" else (half_u + border_pad_mm)
+    y_lim = (half_u + border_pad_mm) if clamp_axis == "X" else (half_gap + jaw_t + border_pad_mm)
+    nx_half = int(math.ceil(x_lim / p_step))
+    ny_half = int(math.ceil(y_lim / p_step))
+    xs_sj = np.arange(-nx_half, nx_half + 1, dtype=np.float64) * p_step
+    ys_sj = np.arange(-ny_half, ny_half + 1, dtype=np.float64) * p_step
+
+    gx, gy = np.meshgrid(xs_sj, ys_sj, indexing="ij")
+    u_grid, v_grid = (gy, gx) if clamp_axis == "X" else (gx, gy)
+    jaw_mask_2d = (
+        (np.abs(u_grid) <= half_u + 1e-6)
+        & (
+            ((v_grid >= -(half_gap + jaw_t) - 1e-6) & (v_grid <= -half_gap + 1e-6))
+            | ((v_grid >= half_gap - 1e-6) & (v_grid <= (half_gap + jaw_t) + 1e-6))
+        )
+    )
+
+    # Resample centered Op2 part footprint onto uniform G56 soft-jaw grid
+    dx_src = float(features.xs_mm[1] - features.xs_mm[0]) if len(features.xs_mm) > 1 else p_step
+    dy_src = float(ys_g55[1] - ys_g55[0]) if len(ys_g55) > 1 else p_step
+    idx_x = (gx + cx_fp - float(features.xs_mm[0])) / dx_src
+    idx_y = (gy + cy_fp - float(ys_g55[0])) / dy_src
+    fp_interp = map_coordinates(fp_filled.astype(np.float64), [idx_x, idx_y], order=1, mode="constant", cval=0.0)
+    fp_grid = fp_interp >= 0.5
+
+    if np.any(fp_grid) and np.any(~fp_grid):
+        sdf_fp = 0.5 * p_step * (distance_transform_edt(~fp_grid) - distance_transform_edt(fp_grid))
+        pocket_base = sdf_fp <= float(clearance_per_side_mm)
+    else:
+        pocket_base = fp_grid.copy()
+
+    # Connect opposing fixed/movable jaw pockets seamlessly across the central preload air gap
+    half_u_cov = min(half_u + border_pad_mm, 0.5 * part_u_span + clearance_per_side_mm)
+    gap_bridge = (np.abs(u_grid) <= half_u_cov + 0.1) & (np.abs(v_grid) <= half_gap + 0.35)
+    pocket_base = pocket_base | gap_bridge
+
+    # If part is wider than 6.000 in jaws along U, open pocket cleanly past +/-U blank ends
+    if part_u_span + 2.0 * clearance_per_side_mm >= jaw_w - 0.2:
+        open_u_ends = (np.abs(u_grid) >= half_u - 0.5) & (
+            np.abs(v_grid) <= 0.5 * part_v_span + clearance_per_side_mm
+        )
+        pocket_base = pocket_base | open_u_ends
+
+    # Clip pocket inside safe backing thickness (preserve >= 6.0 mm rear aluminum wall per jaw)
+    max_v_cut = half_gap + jaw_t - 6.0
+    pocket_base = pocket_base & (np.abs(v_grid) <= max_v_cut + 1e-6)
+    if part_u_span + 2.0 * clearance_per_side_mm < jaw_w - 0.2:
+        pocket_base = pocket_base & (np.abs(u_grid) <= half_u + 1e-6)
+
+    # Corner dogbone reliefs where finishing cutter radius cannot reach sharp part corners
+    r_fin = max(1.0, float(finishing_radius_mm))
+    jaw_wall = jaw_mask_2d & (~pocket_base)
+    if np.any(jaw_wall):
+        reachable_centers = (distance_transform_edt(~jaw_wall) * p_step) >= (r_fin - 0.08)
+    else:
+        reachable_centers = np.ones_like(jaw_mask_2d, dtype=bool)
+    d_to_reach_mm, nearest_idx = distance_transform_edt(~reachable_centers, return_indices=True)
+    d_to_reach_mm = d_to_reach_mm * p_step
+    covered = d_to_reach_mm <= (r_fin + 0.12)
+    unreached_corners = (pocket_base & jaw_mask_2d) & (~covered)
+
+    r_dog = round(r_fin + 0.25, 3)
+    dogbone_centers: List[Tuple[float, float]] = []
+    pocket_with_dogbones = pocket_base.copy()
+    if np.any(unreached_corners):
+        lbl, n_comp = nd_label(unreached_corners)
+        for comp_i in range(1, int(n_comp) + 1):
+            comp_mask = lbl == comp_i
+            max_d = float(np.max(d_to_reach_mm[comp_mask]))
+            if max_d < r_fin + 0.22:
+                continue
+            cand_ix, cand_iy = np.where(comp_mask)
+            best_k = int(np.argmax(d_to_reach_mm[cand_ix, cand_iy]))
+            ix_c, iy_c = int(cand_ix[best_k]), int(cand_iy[best_k])
+            ix_r, iy_r = int(nearest_idx[0, ix_c, iy_c]), int(nearest_idx[1, ix_c, iy_c])
+            xc, yc = float(xs_sj[ix_c]), float(ys_sj[iy_c])
+            xr, yr = float(xs_sj[ix_r]), float(ys_sj[iy_r])
+            dx_c, dy_c = xc - xr, yc - yr
+            d_norm = math.hypot(dx_c, dy_c)
+            if d_norm <= 1e-6:
+                continue
+            ux_c, uy_c = dx_c / d_norm, dy_c / d_norm
+            cdx = round(xc - ux_c * (r_dog - 0.30), 3)
+            cdy = round(yc - uy_c * (r_dog - 0.30), 3)
+            v_dog = cdx if clamp_axis == "X" else cdy
+            u_dog = cdy if clamp_axis == "X" else cdx
+            if abs(v_dog) + r_dog > max_v_cut + 0.2 or abs(u_dog) + r_dog > half_u + 0.2:
+                continue
+            if any(math.hypot(cdx - ex, cdy - ey) < 0.8 * r_dog for ex, ey in dogbone_centers):
+                continue
+            disk_dog = ((gx - cdx) ** 2 + (gy - cdy) ** 2) <= (r_dog * r_dog)
+            pocket_with_dogbones |= disk_dog & (np.abs(v_grid) <= max_v_cut) & (np.abs(u_grid) <= half_u)
+            dogbone_centers.append((cdx, cdy))
+
+    z_target_cut_mm = np.where(pocket_with_dogbones, float(seat_z_mm), 0.0)
+    z_ipw_init_mm = np.where(jaw_mask_2d, 0.0, -jaw_h)
+
+    u_sp = round(min(50.0, 0.32 * jaw_w), 3)
+    if clamp_axis == "X":
+        stock_boxes = (
+            ((round(-(half_gap + jaw_t), 4), round(-half_u, 4), -jaw_h), (round(-half_gap, 4), round(half_u, 4), 0.0)),
+            ((round(half_gap, 4), round(-half_u, 4), -jaw_h), (round(half_gap + jaw_t, 4), round(half_u, 4), 0.0)),
+        )
+        spacer_box = ((round(-half_gap, 4), -u_sp, -jaw_h), (round(half_gap, 4), u_sp, spacer_top_z_mm))
+    else:
+        stock_boxes = (
+            ((round(-half_u, 4), round(-(half_gap + jaw_t), 4), -jaw_h), (round(half_u, 4), round(-half_gap, 4), 0.0)),
+            ((round(-half_u, 4), round(half_gap, 4), -jaw_h), (round(half_u, 4), round(half_gap + jaw_t, 4), 0.0)),
+        )
+        spacer_box = ((-u_sp, round(-half_gap, 4), -jaw_h), (u_sp, round(half_gap, 4), spacer_top_z_mm))
+
+    return SoftJawCavitySpec(
+        clamp_axis=clamp_axis,
+        jaw_width_mm=jaw_w,
+        jaw_height_mm=jaw_h,
+        jaw_thickness_mm=jaw_t,
+        spacer_gap_mm=spacer_gap_mm,
+        spacer_top_z_mm=spacer_top_z_mm,
+        seat_z_mm=seat_z_mm,
+        bite_per_jaw_mm=bite_per_jaw_mm,
+        clearance_per_side_mm=float(clearance_per_side_mm),
+        dogbone_centers_xy_mm=tuple(dogbone_centers),
+        dogbone_radius_mm=r_dog,
+        xs_mm=xs_sj,
+        ys_mm=ys_sj,
+        jaw_mask_2d=jaw_mask_2d,
+        pocket_mask_2d=pocket_with_dogbones,
+        z_target_cut_mm=z_target_cut_mm,
+        z_ipw_init_mm=z_ipw_init_mm,
+        stock_boxes_mm=stock_boxes,
+        spacer_box_mm=spacer_box,
+    )
+
+
+def _audit_soft_jaw_safety(
+    cavity: SoftJawCavitySpec,
+    features_sj: RecognizedFeatures,
+    ops_and_plans: Sequence[Tuple[PlannedOperationSpec, C.MotionPlan]],
+) -> Dict[str, Any]:
+    """Verify rapid, holder, gouge, 1/2"-13 SHCS bolt, and preload-spacer clearances on G56 soft jaws."""
+    xs = features_sj.xs_mm
+    ys = features_sj.ys_mm
+    pitch = float(xs[1] - xs[0])
+    cell_area = pitch * pitch
+    nx, ny = len(xs), len(ys)
+    x0_grid, y0_grid, z_min_stock = features_sj.stock_min_mm
+    z_max_stock = features_sj.stock_max_mm[2]
+    z_stock = cavity.z_ipw_init_mm.copy()
+
+    rapid_collision = False
+    holder_collision = False
+    vise_collision = False
+    min_vise_clear = float("inf")
+    min_clear_req = MIN_VISE_TOOL_CLEARANCE_MM - 1e-3
+
+    # Preload spacer AABB +Kurt DX6 carrier floor below jaw_height (-44.45 mm)
+    sp_min, sp_max = cavity.spacer_box_mm
+    v_half_gap = 0.5 * cavity.spacer_gap_mm
+    u_bolt = 0.5 * KURT_DX6_BOLT_SPACING_MM
+    v_bolt_mid = v_half_gap + 0.5 * cavity.jaw_thickness_mm
+    bolt_centers_uv = (
+        (-u_bolt, -v_bolt_mid),
+        (u_bolt, -v_bolt_mid),
+        (-u_bolt, v_bolt_mid),
+        (u_bolt, v_bolt_mid),
+    )
+    bolt_centers_xy = [
+        ((vb, ub) if cavity.clamp_axis == "X" else (ub, vb))
+        for ub, vb in bolt_centers_uv
+    ]
+
+    for op, plan in ops_and_plans:
+        r_cut = float(op.tool_assembly.cutter_radius_mm)
+        r_hld = float(op.tool_assembly.holder_radius_mm)
+        h_bot = float(op.tool_assembly.holder_bottom_mm)
+        is_metrology = op.op_kind in ("wips_probe", "ots_tool_set") or op.tool_record.entity_type == "probe"
+
+        for seg in plan.segments:
+            pa, pb = seg.start_mm, seg.end_mm
+            z_low = min(pa[2], pb[2])
+
+            # Check vertical clearance above vise bed carrier (-44.45 mm)
+            bed_clr = z_low - (-cavity.jaw_height_mm)
+            min_vise_clear = min(min_vise_clear, bed_clr)
+            if bed_clr < min_clear_req:
+                vise_collision = True
+
+            # Check preload spacer AABB clearance
+            n_steps = max(2, min(48, int(math.ceil(math.dist(pa, pb) / 2.5)) + 1))
+            for k_s in range(n_steps):
+                al = k_s / float(n_steps - 1)
+                px = pa[0] + al * (pb[0] - pa[0])
+                py = pa[1] + al * (pb[1] - pa[1])
+                pz = pa[2] + al * (pb[2] - pa[2])
+                dx_sp = max(sp_min[0] - px, 0.0, px - sp_max[0])
+                dy_sp = max(sp_min[1] - py, 0.0, py - sp_max[1])
+                d_horiz = math.hypot(dx_sp, dy_sp)
+                clr_sp = math.hypot(max(0.0, d_horiz - r_cut), max(0.0, pz - sp_max[2]))
+                if pz < sp_max[2] and d_horiz < r_cut:
+                    clr_sp = -min(r_cut - d_horiz, sp_max[2] - pz)
+                min_vise_clear = min(min_vise_clear, clr_sp)
+                if clr_sp < min_clear_req:
+                    vise_collision = True
+
+            if is_metrology:
+                continue
+
+            # Check 1/2"-13 SHCS recessed bolt counterbore clearance
+            if z_low <= KURT_DX6_BOLT_SAFE_Z_MM + MIN_VISE_TOOL_CLEARANCE_MM:
+                for bxy in bolt_centers_xy:
+                    d_bolt = _segment_dist_to_point_2d((pa[0], pa[1]), (pb[0], pb[1]), bxy)
+                    clr_b = max(0.0, d_bolt - (r_cut + KURT_DX6_BOLT_CBORE_RADIUS_MM))
+                    dz_b = max(0.0, z_low - KURT_DX6_BOLT_SAFE_Z_MM)
+                    clr_3d = math.hypot(clr_b, dz_b)
+                    min_vise_clear = min(min_vise_clear, clr_3d)
+                    if clr_3d < min_clear_req and (d_bolt < r_cut + KURT_DX6_BOLT_CBORE_RADIUS_MM + min_clear_req):
+                        vise_collision = True
+
+            if seg.kind == C.SegmentKind.RAPID:
+                if op.op_kind == "chamfer_contour":
+                    if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) > 1e-4 and min(pa[2], pb[2]) < z_max_stock + 0.2:
+                        rapid_collision = True
+                else:
+                    rap_vol = _sweep_removes_or_updates_dexels(
+                        xs, ys, z_stock, x0_grid, y0_grid, pitch, max(0.20, r_cut - 0.08),
+                        z_min_stock, z_max_stock, (pa[0], pa[1], pa[2] + 0.08), (pb[0], pb[1], pb[2] + 0.08),
+                        mutate=False,
+                    )
+                    if rap_vol > max(0.08, 0.4 * cell_area):
+                        rapid_collision = True
+            else:
+                z_hld_tip = z_low + h_bot
+                if z_hld_tip <= z_max_stock:
+                    ix0 = max(0, int(math.floor((min(pa[0], pb[0]) - r_hld - x0_grid) / pitch)))
+                    ix1 = min(nx, int(math.ceil((max(pa[0], pb[0]) + r_hld - x0_grid) / pitch)) + 1)
+                    iy0 = max(0, int(math.floor((min(pa[1], pb[1]) - r_hld - y0_grid) / pitch)))
+                    iy1 = min(ny, int(math.ceil((max(pa[1], pb[1]) + r_hld - y0_grid) / pitch)) + 1)
+                    if ix0 < ix1 and iy0 < iy1 and float(np.max(z_stock[ix0:ix1, iy0:iy1])) > z_hld_tip + 0.10:
+                        holder_collision = True
+                if op.op_kind != "chamfer_contour":
+                    _sweep_removes_or_updates_dexels(
+                        xs, ys, z_stock, x0_grid, y0_grid, pitch, r_cut, z_min_stock, z_max_stock, pa, pb, mutate=True
+                    )
+
+    gouge_tol = max(0.05, 0.16 * pitch)
+    jaw_cells = cavity.jaw_mask_2d
+    gouge_depth = np.maximum(0.0, cavity.z_target_cut_mm - z_stock - gouge_tol) * jaw_cells
+    gouge_vol = float(np.sum(gouge_depth) * cell_area)
+    residual_depth = np.maximum(0.0, z_stock - cavity.z_target_cut_mm - 0.15) * jaw_cells
+    residual_vol = float(np.sum(residual_depth) * cell_area)
+    if not math.isfinite(min_vise_clear):
+        min_vise_clear = round(abs(cavity.spacer_top_z_mm - cavity.seat_z_mm), 3)
+
+    return {
+        "gouge_volume_mm3": round(gouge_vol, 4),
+        "residual_volume_mm3": round(residual_vol, 4),
+        "vise_collision": vise_collision,
+        "holder_collision": holder_collision,
+        "rapid_collision": rapid_collision,
+        "safety_pass": bool(not rapid_collision and not holder_collision and not vise_collision and gouge_vol <= 8.0),
+        "min_vise_clearance_mm": round(max(0.0, min_vise_clear), 3),
+        "min_vise_clearance_in": round(max(0.0, min_vise_clear) / INCH_MM, 4),
+    }
+
+
+def plan_and_execute_soft_jaw_fixture(
+    part_features: RecognizedFeatures,
+    workholding_spec: Dict[str, Any],
+    *,
+    part_id: str,
+    part_title: str,
+    program_number: int = 2101,
+    library: StandardToolLibrary = DEFAULT_TOOL_LIBRARY,
+    unit_system: Optional[str] = None,
+    allowed_tool_ids: Optional[Sequence[str]] = None,
+    tool_material_id: Optional[str] = None,
+    atc_swap_time_s: float = 6.0,
+    opt_iters_per_op: int = 25,
+    controller_dialect: str = "haas_ngc",
+    probing_config: Optional[ProbingConfig] = None,
+    enable_chamfer: bool = True,
+    output_units: Optional[str] = None,
+) -> TAMPMultiToolResult:
+    """Synthesize and execute companion G56 6061-T6 soft-jaw machining for a flipped Op2 part."""
+    t0 = time.perf_counter()
+    active_lib = (
+        library.subset(unit_system=unit_system, allowed_tool_ids=allowed_tool_ids)
+        if (unit_system is not None or allowed_tool_ids is not None)
+        else library
+    )
+    eff_probing = probing_config if probing_config is not None else make_probing_config(enabled=True)
+    primary_dialect = normalize_multi_dialect(controller_dialect)
+    mach = MachineEnvelopeSpec(max_feed_mm_s=28.0)
+    warnings_list: List[str] = []
+
+    def _eff_tool_mat(rec: CatalogToolRecord) -> str:
+        return tool_material_id or rec.tool_material_id
+
+    # Always machine soft jaws from 6061-T6 aluminum using flat endmills that fit the gap cleanly
+    flat_mills = [
+        t
+        for t in active_lib.tools
+        if t.entity_type == "flat end mill"
+        and (active_lib.preferred_unit_system is None or t.unit_system == active_lib.preferred_unit_system)
+    ]
+    if not flat_mills:
+        flat_mills = [t for t in active_lib.tools if t.entity_type == "flat end mill"]
+    all_mills = flat_mills or [
+        t
+        for t in active_lib.tools
+        if t.entity_type == "bull nose end mill"
+        and (active_lib.preferred_unit_system is None or t.unit_system == active_lib.preferred_unit_system)
+    ]
+    if not all_mills:
+        all_mills = [t for t in active_lib.tools if t.entity_type in ("flat end mill", "bull nose end mill")]
+    if not all_mills:
+        all_mills = DEFAULT_TOOL_LIBRARY.query_endmills(min_diameter_mm=3.0, max_diameter_mm=12.7)
+    all_mills.sort(key=lambda t: (t.diameter_mm, t.flute_length_mm))
+
+    reach_mills = [t for t in all_mills if max(t.flute_length_mm, t.stickout_mm) >= 12.0] or all_mills
+    fin_pool = [t for t in reach_mills if 3.0 <= t.diameter_mm <= 8.2] or [reach_mills[0]]
+    t_finish = fin_pool[0] if len(fin_pool) == 1 else fin_pool[min(len(fin_pool) - 1, 1)]
+
+    cavity = synthesize_soft_jaw_cavity_geometry(
+        part_features,
+        workholding_spec,
+        finishing_radius_mm=0.5 * float(t_finish.diameter_mm),
+        clearance_per_side_mm=0.025,
+        pitch_mm=0.5,
+    )
+
+    rough_cap_d = min(12.7, max(float(t_finish.diameter_mm), float(cavity.spacer_gap_mm) - 1.2))
+    rough_pool = [
+        t for t in reach_mills
+        if float(t_finish.diameter_mm) <= t.diameter_mm <= rough_cap_d + 0.1 and t.entity_type == "flat end mill"
+    ] or [t_finish]
+    t_rough = rough_pool[-1]
+
+    sj_id = f"{part_id}__softjaws"
+    sj_title = f"{part_title} — G56 6061 Soft Jaws"
+    stock_min_sj = (float(cavity.xs_mm[0]), float(cavity.ys_mm[0]), -cavity.jaw_height_mm)
+    stock_max_sj = (float(cavity.xs_mm[-1]), float(cavity.ys_mm[-1]), 0.0)
+    z_tgt_mesh = np.where(cavity.jaw_mask_2d, cavity.z_target_cut_mm, -cavity.jaw_height_mm)
+    target_stl_bytes = heightfield_to_watertight_stl_bytes(
+        cavity.xs_mm,
+        cavity.ys_mm,
+        z_tgt_mesh,
+        z_bottom=-cavity.jaw_height_mm,
+        through_mask=~cavity.jaw_mask_2d,
+    )
+
+    features_sj = RecognizedFeatures(
+        stock_min_mm=stock_min_sj,
+        stock_max_mm=stock_max_sj,
+        part_min_mm=stock_min_sj,
+        part_max_mm=(stock_max_sj[0], stock_max_sj[1], cavity.seat_z_mm),
+        vise_jaws=(),
+        top_face_depth_mm=0.0,
+        has_exterior_step=False,
+        exterior_step_z_mm=cavity.seat_z_mm,
+        exterior_boss_min_xy_mm=(-0.5 * cavity.jaw_width_mm, -0.5 * cavity.jaw_width_mm),
+        exterior_boss_max_xy_mm=(0.5 * cavity.jaw_width_mm, 0.5 * cavity.jaw_width_mm),
+        pockets=(),
+        min_pocket_channel_mm=max(6.0, cavity.spacer_gap_mm),
+        min_pocket_corner_radius_mm=0.5 * float(t_finish.diameter_mm),
+        holes=(),
+        xs_mm=cavity.xs_mm,
+        ys_mm=cavity.ys_mm,
+        z_target_grid_mm=z_tgt_mesh,
+        is_step_cad=True,
+        has_cad_brep_features=True,
+        source_unit=part_features.source_unit,
+        setup_axis_label="G56 +Z",
+        part_name=sj_title,
+        target_stl_bytes=target_stl_bytes,
+        requires_op2_flip=False,
+        stock_mask_2d=cavity.jaw_mask_2d,
+        stock_boxes_mm=cavity.stock_boxes_mm,
+        spacer_box_mm=cavity.spacer_box_mm,
+        is_soft_jaw_fixture=True,
+    )
+
+    prb_tnum = int(eff_probing.spindle_probe.tool_number)
+    tool_num_map: Dict[str, int] = {}
+    next_tnum = 1
+    min_stick = abs(cavity.seat_z_mm) + 10.0
+
+    def _assign_tnum(rec: CatalogToolRecord) -> Tuple[int, HolderSpec, C.ToolAssembly]:
+        nonlocal next_tnum
+        if rec.entity_type == "probe":
+            tnum = prb_tnum
+        elif rec.tool_id not in tool_num_map:
+            if next_tnum == prb_tnum:
+                next_tnum += 1
+            tool_num_map[rec.tool_id] = next_tnum
+            tnum = next_tnum
+            next_tnum += 1
+        else:
+            tnum = tool_num_map[rec.tool_id]
+        hld = active_lib.select_holder_for_tool(rec, taper="BT30")
+        asm = rec.to_tool_assembly(tnum, holder=hld)
+        req_stick = (
+            max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
+            if rec.entity_type == "probe"
+            else max(float(asm.holder_bottom_mm), min_stick)
+        )
+        return tnum, hld, dataclasses.replace(asm, holder_bottom_mm=req_stick)
+
+    ops: List[PlannedOperationSpec] = []
+    if eff_probing.enabled and eff_probing.enable_spindle_wcs_probe:
+        hint = "omp40_2" if "omp40" in eff_probing.spindle_probe.model_id.lower() else ""
+        pr_rec = active_lib.match_spindle_probe(model_hint=hint)
+        if pr_rec is not None:
+            tnum_p, hld_p, asm_p = _assign_tnum(pr_rec)
+            ops.append(
+                PlannedOperationSpec(
+                    op_index=len(ops) + 1,
+                    op_id="sj_op1_wips_probe",
+                    op_kind="wips_probe",
+                    tool_number=tnum_p,
+                    tool_record=pr_rec,
+                    holder_spec=hld_p,
+                    tool_assembly=asm_p,
+                    spindle_rpm=0.0,
+                    base_feed_mm_s=float(eff_probing.spindle_probe.touch_feed_mm_s),
+                    target_hex_mm=0.0,
+                    doc_mm=0.0,
+                    woc_mm=pr_rec.diameter_mm,
+                    notes=f"G56 {eff_probing.spindle_probe.label} — probe fixed soft-jaw Z0, web & {cavity.spacer_gap_mm:.2f} mm preload gap",
+                    setup_index=1,
+                    work_offset="G56",
+                )
+            )
+
+    pocket_depth = abs(cavity.seat_z_mm)
+    doc_r = round(min(max(1.2, 0.35 * t_rough.diameter_mm), max(1.2, 0.52 * pocket_depth)), 3)
+    woc_r = round(0.42 * t_rough.diameter_mm, 3)
+    fs_r = compute_feeds_and_speeds(
+        stock_material_id="al_6061_t6",
+        tool_material_id=_eff_tool_mat(t_rough),
+        cutter=t_rough.to_cutter_geometry(),
+        machine=mach,
+        doc_mm=doc_r,
+        woc_mm=woc_r,
+    )
+    tnum_r, hld_r, asm_r = _assign_tnum(t_rough)
+    ops.append(
+        PlannedOperationSpec(
+            op_index=len(ops) + 1,
+            op_id="sj_op_pocket_rough",
+            op_kind="levelset_rough",
+            tool_number=tnum_r,
+            tool_record=t_rough,
+            holder_spec=hld_r,
+            tool_assembly=asm_r,
+            spindle_rpm=fs_r.spindle_rpm,
+            base_feed_mm_s=min(mach.max_feed_mm_s, fs_r.feed_mm_s),
+            target_hex_mm=fs_r.chip_thickness_mm,
+            doc_mm=doc_r,
+            woc_mm=woc_r,
+            notes=f"G56 6061-T6 soft-jaw stepped pocket roughing to Z{cavity.seat_z_mm:.2f} mm ({t_rough.nominal_label})",
+            setup_index=1,
+            work_offset="G56",
+        )
+    )
+
+    if t_rough.diameter_mm > 1.35 * t_finish.diameter_mm:
+        doc_rr = round(min(max(0.8, 0.30 * t_finish.diameter_mm), pocket_depth), 3)
+        woc_rr = round(0.28 * t_finish.diameter_mm, 3)
+        fs_rr = compute_feeds_and_speeds(
+            stock_material_id="al_6061_t6",
+            tool_material_id=_eff_tool_mat(t_finish),
+            cutter=t_finish.to_cutter_geometry(),
+            machine=mach,
+            doc_mm=doc_rr,
+            woc_mm=woc_rr,
+        )
+        tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
+        ops.append(
+            PlannedOperationSpec(
+                op_index=len(ops) + 1,
+                op_id="sj_op_rest_rough",
+                op_kind="levelset_rest_finish",
+                tool_number=tnum_f,
+                tool_record=t_finish,
+                holder_spec=hld_f,
+                tool_assembly=asm_f,
+                spindle_rpm=fs_rr.spindle_rpm,
+                base_feed_mm_s=min(mach.max_feed_mm_s, fs_rr.feed_mm_s),
+                target_hex_mm=fs_rr.chip_thickness_mm,
+                doc_mm=doc_rr,
+                woc_mm=woc_rr,
+                notes=f"G56 corner & dogbone rest clearing ({t_finish.nominal_label})",
+                setup_index=1,
+                work_offset="G56",
+            )
+        )
+
+    doc_f = round(min(max(1.0, 0.45 * t_finish.diameter_mm), pocket_depth), 3)
+    woc_f = round(0.22 * t_finish.diameter_mm, 3)
+    fs_f = compute_feeds_and_speeds(
+        stock_material_id="al_6061_t6",
+        tool_material_id=_eff_tool_mat(t_finish),
+        cutter=t_finish.to_cutter_geometry(),
+        machine=mach,
+        doc_mm=doc_f,
+        woc_mm=woc_f,
+    )
+    tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
+    ops.append(
+        PlannedOperationSpec(
+            op_index=len(ops) + 1,
+            op_id="sj_op_contour_finish",
+            op_kind="contour_finish",
+            tool_number=tnum_f,
+            tool_record=t_finish,
+            holder_spec=hld_f,
+            tool_assembly=asm_f,
+            spindle_rpm=fs_f.spindle_rpm,
+            base_feed_mm_s=min(mach.max_feed_mm_s, fs_f.feed_mm_s),
+            target_hex_mm=fs_f.chip_thickness_mm,
+            doc_mm=doc_f,
+            woc_mm=woc_f,
+            notes=f"G56 soft-jaw contour wall & seat floor finishing ({len(cavity.dogbone_centers_xy_mm)} dogbone(s), +{cavity.clearance_per_side_mm:.3f} mm slip fit)",
+            setup_index=1,
+            work_offset="G56",
+        )
+    )
+
+    if enable_chamfer:
+        ch_rec = active_lib.match_chamfer_or_countersink(tip_angle_deg=90.0, min_diameter_mm=3.0)
+        if ch_rec is not None:
+            rim_feats: List[BRepChamferFeature] = []
+            sdf_rim = cavity.pocket_mask_2d.astype(np.float64) - 0.5
+            for loop in trace_iso_contours_2d(cavity.xs_mm, cavity.ys_mm, sdf_rim, 0.0, simplify_tol_mm=0.30):
+                for ki in range(len(loop) - 1):
+                    p0_l = (round(float(loop[ki, 0]), 3), round(float(loop[ki, 1]), 3))
+                    p1_l = (round(float(loop[ki + 1, 0]), 3), round(float(loop[ki + 1, 1]), 3))
+                    if math.hypot(p1_l[0] - p0_l[0], p1_l[1] - p0_l[1]) < 1.5:
+                        continue
+                    mx, my = 0.5 * (p0_l[0] + p1_l[0]), 0.5 * (p0_l[1] + p1_l[1])
+                    ix_m = min(len(cavity.xs_mm) - 1, max(0, int(round((mx - cavity.xs_mm[0]) / 0.5))))
+                    iy_m = min(len(cavity.ys_mm) - 1, max(0, int(round((my - cavity.ys_mm[0]) / 0.5))))
+                    if cavity.jaw_mask_2d[ix_m, iy_m]:
+                        rim_feats.append(
+                            BRepChamferFeature(
+                                side="op1_top",
+                                z_top_mm=0.0,
+                                z_bottom_mm=-0.35,
+                                width_mm=0.35,
+                                angle_deg=45.0,
+                                polyline_xy_mm=(p0_l, p1_l),
+                            )
+                        )
+            if rim_feats:
+                tnum_c, hld_c, asm_c = _assign_tnum(ch_rec)
+                fs_c = compute_feeds_and_speeds(
+                    stock_material_id="al_6061_t6",
+                    tool_material_id=_eff_tool_mat(ch_rec),
+                    cutter=ch_rec.to_cutter_geometry(),
+                    machine=mach,
+                    doc_mm=0.35,
+                    woc_mm=0.35,
+                )
+                ops.append(
+                    PlannedOperationSpec(
+                        op_index=len(ops) + 1,
+                        op_id="sj_op_chamfer",
+                        op_kind="chamfer_contour",
+                        tool_number=tnum_c,
+                        tool_record=ch_rec,
+                        holder_spec=hld_c,
+                        tool_assembly=asm_c,
+                        spindle_rpm=fs_c.spindle_rpm,
+                        base_feed_mm_s=min(mach.max_feed_mm_s, fs_c.feed_mm_s),
+                        target_hex_mm=fs_c.chip_thickness_mm,
+                        doc_mm=0.35,
+                        woc_mm=0.35,
+                        notes=f"G56 0.35 mm 45 deg pocket rim deburr ({ch_rec.nominal_label})",
+                        setup_index=1,
+                        work_offset="G56",
+                        chamfers_spec=tuple(rim_feats[:24]),
+                    )
+                )
+
+    ops_injected = _inject_ots_tool_setting_ops(ops, eff_probing)
+    ots_pos = compute_ots_table_position_mm(
+        stock_min_sj, stock_max_sj, workholding_spec, setup_index=1,
+        stylus_disc_diameter_mm=eff_probing.tool_setter.stylus_disc_diameter_mm,
+    )
+
+    naive_seq: List[Tuple[PlannedOperationSpec, C.MotionPlan]] = []
+    same_seq: List[Tuple[PlannedOperationSpec, C.MotionPlan]] = []
+    opt_seq: List[Tuple[PlannedOperationSpec, C.MotionPlan]] = []
+    per_op_metrics: List[Dict[str, Any]] = []
+    z_active = cavity.z_ipw_init_mm.copy()
+    pitch = float(cavity.xs_mm[1] - cavity.xs_mm[0])
+    sj_opt_iters = min(int(opt_iters_per_op), 25)
+
+    for op in ops_injected:
+        r_cut = float(op.tool_assembly.cutter_radius_mm)
+        if op.op_kind == "wips_probe":
+            plan_p = build_soft_jaw_wcs_probe_motion_plan(
+                jaw_width_mm=cavity.jaw_width_mm,
+                jaw_thickness_mm=cavity.jaw_thickness_mm,
+                jaw_height_mm=cavity.jaw_height_mm,
+                spacer_gap_mm=cavity.spacer_gap_mm,
+                spacer_top_z_mm=cavity.spacer_top_z_mm,
+                clamp_axis=cavity.clamp_axis,
+                spec=eff_probing.spindle_probe,
+                stylus_radius_mm=0.5 * float(op.tool_record.diameter_mm),
+            )
+        elif op.op_kind == "ots_tool_set":
+            ts_in = ToolSettingInput(
+                tool_number=op.tool_number,
+                tool_label=op.tool_record.nominal_label,
+                entity_type=op.tool_record.entity_type,
+                diameter_mm=float(op.tool_record.diameter_mm),
+                stickout_mm=float(op.tool_assembly.holder_bottom_mm),
+                flutes=int(op.tool_record.flutes),
+                holder_label=op.holder_spec.description,
+            )
+            plan_p = build_ots_tool_setting_motion_plan(ots_pos, tool=ts_in, config=eff_probing)
+        elif op.op_kind in ("levelset_rough", "levelset_rest_finish"):
+            is_rest_op = op.op_kind == "levelset_rest_finish"
+            nom_p = build_levelset_clearing_motion_plan(
+                cavity.xs_mm,
+                cavity.ys_mm,
+                cavity.z_target_cut_mm,
+                z_active,
+                r_cut,
+                z_top_start_mm=0.0,
+                z_bottom_limit_mm=cavity.seat_z_mm,
+                doc_mm=op.doc_mm,
+                woc_mm=op.woc_mm,
+                base_feed_mm_s=op.base_feed_mm_s,
+                radial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                axial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                is_rest=is_rest_op,
+                holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
+                holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
+            )
+            if not nom_p.segments:
+                continue
+            naive_ovr = None
+            if is_rest_op:
+                naive_ovr = build_levelset_clearing_motion_plan(
+                    cavity.xs_mm,
+                    cavity.ys_mm,
+                    cavity.z_target_cut_mm,
+                    cavity.z_ipw_init_mm.copy(),
+                    r_cut,
+                    z_top_start_mm=0.0,
+                    z_bottom_limit_mm=cavity.seat_z_mm,
+                    doc_mm=op.doc_mm,
+                    woc_mm=op.woc_mm,
+                    base_feed_mm_s=op.base_feed_mm_s,
+                    radial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                    axial_stock_mm=ROUGH_STOCK_TO_LEAVE_MM,
+                    is_rest=False,
+                    holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
+                    holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
+                )
+                if naive_ovr.segments and sum(s.duration_s for s in nom_p.segments) > sum(s.duration_s for s in naive_ovr.segments):
+                    nom_p = naive_ovr
+            mrr_cap = max(350.0, 1.85 * float(op.doc_mm) * float(op.woc_mm) * float(op.base_feed_mm_s))
+            naive_p, same_p, opt_p, xy_sh = optimize_arbitrary_cwe_plan(
+                nom_p, cavity.xs_mm, cavity.ys_mm, z_active, cavity.z_target_cut_mm,
+                stock_min_sj, stock_max_sj, cutter_radius_mm=r_cut, flutes=op.tool_record.flutes,
+                spindle_rpm=op.spindle_rpm, base_feed_mm_s=op.base_feed_mm_s, target_hex_mm=op.target_hex_mm,
+                max_feed_mm_s=max(65.0, 2.2 * float(op.base_feed_mm_s)), mrr_limit_mm3_s=mrr_cap,
+                opt_iters=sj_opt_iters, naive_nominal_override=naive_ovr, rapid_check_radius_mm=r_cut, is_finishing=False,
+            )
+            naive_seq.append((op, naive_p))
+            same_seq.append((op, same_p))
+            opt_seq.append((op, opt_p))
+            per_op_metrics.append({
+                "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
+                "tool_number": op.tool_number, "tool_label": op.tool_record.nominal_label,
+                "naive_time_s": round(sum(s.duration_s for s in naive_p.segments), 3),
+                "same_speed_time_s": round(sum(s.duration_s for s in same_p.segments), 3),
+                "opt_chipload_time_s": round(sum(s.duration_s for s in opt_p.segments), 3),
+                "max_xy_shift_mm": round(xy_sh, 3),
+            })
+            continue
+        elif op.op_kind == "contour_finish":
+            nom_p = build_contour_finishing_motion_plan(
+                cavity.xs_mm,
+                cavity.ys_mm,
+                cavity.z_target_cut_mm,
+                z_active,
+                r_cut,
+                z_top_start_mm=0.0,
+                z_bottom_limit_mm=cavity.seat_z_mm,
+                doc_mm=op.doc_mm,
+                woc_mm=op.woc_mm,
+                base_feed_mm_s=op.base_feed_mm_s,
+                holder_bottom_mm=float(op.tool_assembly.holder_bottom_mm),
+                holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
+                mesh_triangles_mm=None,
+            )
+            if not nom_p.segments:
+                continue
+            mrr_cap = max(350.0, 1.85 * float(op.doc_mm) * float(op.woc_mm) * float(op.base_feed_mm_s))
+            naive_p, same_p, opt_p, xy_sh = optimize_arbitrary_cwe_plan(
+                nom_p, cavity.xs_mm, cavity.ys_mm, z_active, cavity.z_target_cut_mm,
+                stock_min_sj, stock_max_sj, cutter_radius_mm=r_cut, flutes=op.tool_record.flutes,
+                spindle_rpm=op.spindle_rpm, base_feed_mm_s=op.base_feed_mm_s, target_hex_mm=op.target_hex_mm,
+                max_feed_mm_s=max(65.0, 2.2 * float(op.base_feed_mm_s)), mrr_limit_mm3_s=mrr_cap,
+                opt_iters=sj_opt_iters, rapid_check_radius_mm=r_cut, is_finishing=True,
+            )
+            naive_seq.append((op, naive_p))
+            same_seq.append((op, same_p))
+            opt_seq.append((op, opt_p))
+            per_op_metrics.append({
+                "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
+                "tool_number": op.tool_number, "tool_label": op.tool_record.nominal_label,
+                "naive_time_s": round(sum(s.duration_s for s in naive_p.segments), 3),
+                "same_speed_time_s": round(sum(s.duration_s for s in same_p.segments), 3),
+                "opt_chipload_time_s": round(sum(s.duration_s for s in opt_p.segments), 3),
+                "max_xy_shift_mm": round(xy_sh, 3),
+            })
+            continue
+        elif op.op_kind == "chamfer_contour":
+            plan_p = build_chamfer_contour_motion_plan(
+                cavity.xs_mm, cavity.ys_mm, cavity.z_target_cut_mm, op.chamfers_spec,
+                op.tool_record.diameter_mm, op.tool_record.tip_angle_deg,
+                base_feed_mm_s=op.base_feed_mm_s, z_min_clamp_mm=cavity.seat_z_mm + 0.5,
+            )
+            if not plan_p.segments:
+                continue
+        else:
+            continue
+
+        naive_seq.append((op, plan_p))
+        same_seq.append((op, plan_p))
+        opt_seq.append((op, plan_p))
+        t_op = round(sum(s.duration_s for s in plan_p.segments), 3)
+        per_op_metrics.append({
+            "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
+            "tool_number": op.tool_number, "tool_label": op.tool_record.nominal_label,
+            "naive_time_s": t_op, "same_speed_time_s": t_op, "opt_chipload_time_s": t_op, "max_xy_shift_mm": 0.0,
+        })
+
+    ops_final = [op for op, _ in opt_seq]
+    stock_dims = (
+        round(stock_max_sj[0] - stock_min_sj[0], 3),
+        round(stock_max_sj[1] - stock_min_sj[1], 3),
+        round(cavity.jaw_height_mm, 3),
+    )
+    _u_raw = (output_units or "").strip().lower()
+    if _u_raw in ("in", "inch", "inches", "imperial", "g20"):
+        unit_out_str = "inch"
+    elif _u_raw in ("mm", "millimeter", "millimeters", "metric", "g21"):
+        unit_out_str = "mm"
+    else:
+        unit_out_str = "inch" if unit_system == "inches" else "mm"
+
+    def _compile_sj_dialects(u_code: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        p_kw: Dict[str, Any] = {
+            "program_number": program_number,
+            "title": sj_title,
+            "unit_output": u_code,
+            "stock_dims_mm": (
+                cavity.spacer_gap_mm if cavity.clamp_axis == "X" else cavity.jaw_width_mm,
+                cavity.jaw_width_mm if cavity.clamp_axis == "X" else cavity.spacer_gap_mm,
+                cavity.jaw_height_mm,
+            ),
+            "probing_config": eff_probing,
+            "jaw_top_s1_mm": cavity.spacer_top_z_mm,
+            "jaw_top_s2_mm": None,
+            "stock_min_z_mm": -cavity.jaw_height_mm,
+            "soft_jaw_spacer_gap_mm": cavity.spacer_gap_mm,
+            "soft_jaw_clamp_axis": cavity.clamp_axis,
+        }
+        g_nv = {k: v for k, v in _post_seq_all_dialects(naive_seq, **p_kw).items() if k in ("haas_ngc", primary_dialect)}
+        g_sm = {k: v for k, v in _post_seq_all_dialects(same_seq, **p_kw).items() if k in ("haas_ngc", primary_dialect)}
+        g_op = _post_seq_all_dialects(opt_seq, **p_kw)
+        return g_nv, g_sm, g_op
+
+    g_nv_mm, g_sm_mm, g_op_mm = _compile_sj_dialects("mm")
+    g_nv_in, g_sm_in, g_op_in = _compile_sj_dialects("inch")
+    gcode_by_units_nv = {"mm": g_nv_mm, "inch": g_nv_in}
+    gcode_by_units_sm = {"mm": g_sm_mm, "inch": g_sm_in}
+    gcode_by_units_op = {"mm": g_op_mm, "inch": g_op_in}
+
+    v_naive = _serialize_multitool_variant_for_viewer(
+        "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features_sj, atc_swap_time_s,
+        gcode_by_dialect=gcode_by_units_nv[unit_out_str], primary_dialect=primary_dialect,
+        gcode_by_units=gcode_by_units_nv, output_units=unit_out_str,
+    )
+    v_same = _serialize_multitool_variant_for_viewer(
+        "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features_sj, atc_swap_time_s,
+        gcode_by_dialect=gcode_by_units_sm[unit_out_str], primary_dialect=primary_dialect,
+        gcode_by_units=gcode_by_units_sm, output_units=unit_out_str,
+    )
+    v_opt = _serialize_multitool_variant_for_viewer(
+        "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features_sj, atc_swap_time_s,
+        gcode_by_dialect=gcode_by_units_op[unit_out_str], primary_dialect=primary_dialect,
+        gcode_by_units=gcode_by_units_op, output_units=unit_out_str,
+    )
+
+    atc_swaps = 0
+    prev_tn: Optional[int] = None
+    for op in ops_final:
+        if prev_tn is not None and prev_tn != op.tool_number:
+            atc_swaps += 1
+        prev_tn = op.tool_number
+    unique_tools = len({op.tool_number for op in ops_final})
+    atc_total = atc_swaps * atc_swap_time_s
+
+    audit = _audit_soft_jaw_safety(cavity, features_sj, opt_seq)
+    haas_nc = gcode_by_units_op[unit_out_str]["haas_ngc"]["text"]
+
+    tools_table: Dict[str, Dict[str, Any]] = {}
+    for op in ops_final:
+        key_tn = str(op.tool_number)
+        if key_tn not in tools_table:
+            tdict = tool_record_to_viewer_dict(op.tool_record, holder=op.holder_spec, tool_number=op.tool_number)
+            tdict["stickout_mm"] = max(float(tdict.get("stickout_mm", 0.0)), round(float(op.tool_assembly.holder_bottom_mm), 2))
+            if tool_material_id and op.tool_record.entity_type != "probe":
+                tdict["tool_material_id"] = tool_material_id
+            tools_table[key_tn] = tdict
+
+    operations_table = [
+        {
+            "op_index": idx_m, "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
+            "tool_number": op.tool_number, "tool_id": op.tool_record.tool_id, "tool_label": op.tool_record.nominal_label,
+            "holder_label": op.holder_spec.description, "spindle_rpm": round(op.spindle_rpm, 1),
+            "base_feed_mm_s": round(op.base_feed_mm_s, 3), "naive_cycle_s": mrow["naive_time_s"],
+            "same_cycle_s": mrow["same_speed_time_s"], "opt_cycle_s": mrow["opt_chipload_time_s"], "notes": op.notes,
+        }
+        for idx_m, (op, mrow) in enumerate(zip(ops_final, per_op_metrics), start=1)
+    ]
+
+    half_gap = 0.5 * cavity.spacer_gap_mm
+    sj_wh_spec: Dict[str, Any] = {
+        "vise_model": KURT_DX6_MODEL_ID,
+        "vise_label": KURT_DX6_MODEL_LABEL,
+        "jaw_width_mm": cavity.jaw_width_mm,
+        "jaw_height_mm": cavity.jaw_height_mm,
+        "jaw_thickness_mm": cavity.jaw_thickness_mm,
+        "bed_height_mm": KURT_DX6_BED_HEIGHT_MM,
+        "body_length_mm": KURT_DX6_BODY_LENGTH_MM,
+        "clamping_axis": cavity.clamp_axis,
+        "has_op2_soft_jaws": False,
+        "is_soft_jaw_fixture": True,
+        "spacer_gap_mm": cavity.spacer_gap_mm,
+        "spacer_top_z_mm": cavity.spacer_top_z_mm,
+        "seat_z_mm": cavity.seat_z_mm,
+        "summary": f'Kurt DX6 6" ({cavity.clamp_axis}-clamp, {cavity.spacer_gap_mm:.2f} mm preload spacer, G56 6061-T6 soft jaws, {len(cavity.dogbone_centers_xy_mm)} dogbones)',
+        "setups": {
+            "1": {
+                "setup_index": 1,
+                "work_offset": "G56",
+                "jaw_type": "machined_6061_soft_jaws",
+                "label": f"Kurt DX6 · G56 Preload Soft-Jaw Blanks ({cavity.spacer_gap_mm:.2f} mm Spacer)",
+                "short_label": "Kurt DX6 · G56 Soft Jaws",
+                "clamping_axis": cavity.clamp_axis,
+                "jaw_mounting": "standard_interior",
+                "jaw_opening_mm": cavity.spacer_gap_mm,
+                "clamped_span_min_mm": round(-half_gap, 4),
+                "clamped_span_max_mm": round(half_gap, 4),
+                "cross_span_min_mm": round(-0.5 * cavity.jaw_width_mm, 4),
+                "cross_span_max_mm": round(0.5 * cavity.jaw_width_mm, 4),
+                "grip_z_mm": round(abs(cavity.seat_z_mm), 3),
+                "jaw_top_z_mm": 0.0,
+                "parallel_height_mm": KURT_DX6_SPACER_HEIGHT_MM,
+                "parallel_thickness_mm": cavity.spacer_gap_mm,
+                "seat_z_mm": cavity.seat_z_mm,
+                "bed_z_mm": round(-cavity.jaw_height_mm, 3),
+                "table_z_mm": round(-cavity.jaw_height_mm - KURT_DX6_BED_HEIGHT_MM, 3),
+                "jaw_thickness_mm": cavity.jaw_thickness_mm,
+                "jaw_height_mm": cavity.jaw_height_mm,
+            }
+        },
+    }
+
+    setup_sheet_dict = build_soft_jaw_setup_sheet(
+        part_id=sj_id,
+        part_title=sj_title,
+        target_part_id=part_id,
+        target_part_title=part_title,
+        program_number=program_number,
+        primary_dialect=primary_dialect,
+        jaw_width_mm=cavity.jaw_width_mm,
+        jaw_height_mm=cavity.jaw_height_mm,
+        jaw_thickness_mm=cavity.jaw_thickness_mm,
+        spacer_gap_mm=cavity.spacer_gap_mm,
+        spacer_top_z_mm=cavity.spacer_top_z_mm,
+        seat_z_mm=cavity.seat_z_mm,
+        clamp_axis=cavity.clamp_axis,
+        dogbone_count=len(cavity.dogbone_centers_xy_mm),
+        clearance_per_side_mm=cavity.clearance_per_side_mm,
+        workholding=sj_wh_spec,
+        tools_table=tools_table,
+        operations_table=operations_table,
+        probing_config=eff_probing,
+        output_units=unit_out_str,
+    )
+
+    t_naive = float(v_naive["cycle_time_s"])
+    t_same = float(v_same["cycle_time_s"])
+    t_opt = float(v_opt["cycle_time_s"])
+    same_gain = 100.0 * (t_naive - t_same) / max(t_naive, 1e-9)
+    opt_gain = 100.0 * (t_naive - t_opt) / max(t_naive, 1e-9)
+
+    cad_metadata: Dict[str, Any] = {
+        "is_step_cad": True,
+        "is_soft_jaw_fixture": True,
+        "parent_part_id": part_id,
+        "parent_part_title": part_title,
+        "source_units": part_features.source_unit,
+        "output_units": unit_out_str,
+        "setup_label": f"G56 ({cavity.clamp_axis}-Clamp)",
+        "setup_summary": f"G56 Companion Soft-Jaw Fixture milling ({cavity.spacer_gap_mm:.2f} mm preload spacer, {len(cavity.dogbone_centers_xy_mm)} dogbones)",
+        "workholding_summary": sj_wh_spec["summary"],
+        "vise_model": KURT_DX6_MODEL_ID,
+        "has_op2_flip": False,
+        "probing_enabled": bool(eff_probing.enabled),
+        "probing_profile": eff_probing.profile_id,
+        "probing_package": setup_sheet_dict["probe_package"]["package_label"] if eff_probing.enabled else "Manual WCS / Offsets",
+        "min_vise_clearance_mm": float(audit["min_vise_clearance_mm"]),
+        "min_vise_clearance_in": float(audit["min_vise_clearance_in"]),
+        "part_dims_mm": [cavity.jaw_width_mm, cavity.jaw_thickness_mm, cavity.jaw_height_mm],
+        "stock_mode": "auto",
+        "has_custom_stock": False,
+        "stock_dims_mm": list(stock_dims),
+        "auto_stock_dims_mm": list(stock_dims),
+        "min_stock_dims_mm": list(stock_dims),
+        "stock_top_margin_mm": 0.0,
+        "bbox_mm_str": f"{cavity.jaw_width_mm:.1f} × {cavity.jaw_thickness_mm:.1f} × {cavity.jaw_height_mm:.1f} mm (×2 Jaws)",
+        "features_summary": f"Contoured Op2 pocket (Z{cavity.seat_z_mm:.2f} mm), {len(cavity.dogbone_centers_xy_mm)} corner dogbones, {cavity.spacer_gap_mm:.2f} mm spacer gap",
+        "unit_library_label": unit_system or "Combined US + Metric Library",
+        "primary_dialect": primary_dialect,
+        "warnings": warnings_list,
+        "spacer_gap_mm": cavity.spacer_gap_mm,
+        "spacer_top_z_mm": cavity.spacer_top_z_mm,
+        "seat_z_mm": cavity.seat_z_mm,
+        "bite_per_jaw_mm": cavity.bite_per_jaw_mm,
+        "dogbone_count": len(cavity.dogbone_centers_xy_mm),
+        "dogbone_radius_mm": cavity.dogbone_radius_mm,
+    }
+
+    return TAMPMultiToolResult(
+        part_id=sj_id,
+        title=sj_title,
+        stock_material_id="al_6061_t6",
+        features=features_sj,
+        operations=tuple(ops_final),
+        unique_tools_used=unique_tools,
+        atc_swap_time_s=round(atc_total, 2),
+        naive_cutting_time_s=round(max(0.0, t_naive - atc_total), 3),
+        naive_total_time_s=round(t_naive, 3),
+        same_speed_cutting_time_s=round(max(0.0, t_same - atc_total), 3),
+        same_speed_total_time_s=round(t_same, 3),
+        opt_chipload_cutting_time_s=round(max(0.0, t_opt - atc_total), 3),
+        opt_chipload_total_time_s=round(t_opt, 3),
+        same_speed_gain_pct=round(same_gain, 2),
+        opt_chipload_gain_pct=round(opt_gain, 2),
+        opt_engaged_time_s=float(v_opt["engagement"]["engaged_time_s"]),
+        opt_air_cut_time_s=float(v_opt["engagement"]["air_cut_time_s"]),
+        opt_rapid_time_s=float(v_opt["engagement"]["rapid_time_s"]),
+        opt_optimal_hex_pct=float(v_opt["engagement"]["optimal_hex_pct"]),
+        gouge_volume_mm3=float(audit["gouge_volume_mm3"]),
+        residual_volume_mm3=float(audit["residual_volume_mm3"]),
+        vise_collision=bool(audit["vise_collision"]),
+        holder_collision=bool(audit["holder_collision"]),
+        rapid_collision=bool(audit["rapid_collision"]),
+        safety_pass=bool(audit["safety_pass"]),
+        haas_ngc_program=haas_nc,
+        per_op_metrics=per_op_metrics,
+        viewer_variants={"nominal": v_naive, "shac_chipload": v_same, "chipload_ste": v_opt},
+        planning_wall_time_s=round(time.perf_counter() - t0, 3),
+        gcode_by_dialect=gcode_by_units_op[unit_out_str],
+        tools_table=tools_table,
+        operations_table=operations_table,
+        cad_metadata=cad_metadata,
+        workholding=sj_wh_spec,
+        setup_sheet=setup_sheet_dict,
+        warnings=warnings_list,
+        opt_probing_time_s=float(v_opt["engagement"].get("probing_time_s", 0.0)),
+        min_vise_clearance_mm=float(audit["min_vise_clearance_mm"]),
+        output_units=unit_out_str,
+        gcode_by_units=gcode_by_units_op,
+    )
 
 
 def execute_tamp_pipeline(
@@ -4787,6 +5966,48 @@ def execute_tamp_pipeline(
         else part_dims
     )
 
+    soft_jaw_res: Optional[TAMPMultiToolResult] = None
+    soft_jaw_summary: Optional[Dict[str, Any]] = None
+    if has_op2_exec:
+        sj_program_num = ((int(program_number) + 99) % 99999) + 1
+        soft_jaw_res = plan_and_execute_soft_jaw_fixture(
+            features,
+            workholding_spec,
+            part_id=part_id,
+            part_title=title,
+            program_number=sj_program_num,
+            library=library,
+            unit_system=unit_filter,
+            allowed_tool_ids=allowed_tool_ids,
+            tool_material_id=tool_material_id,
+            atc_swap_time_s=atc_swap_time_s,
+            opt_iters_per_op=opt_iters_per_op,
+            controller_dialect=primary_dialect,
+            probing_config=eff_probing,
+            enable_chamfer=enable_chamfer,
+            output_units=unit_out_str,
+        )
+        sj_meta = soft_jaw_res.cad_metadata
+        soft_jaw_summary = {
+            "part_id": soft_jaw_res.part_id,
+            "program_number": sj_program_num,
+            "work_offset": "G56",
+            "stock_material_id": "al_6061_t6",
+            "jaw_blank_dims_mm": [
+                KURT_DX6_JAW_WIDTH_MM,
+                KURT_DX6_JAW_HEIGHT_MM,
+                KURT_DX6_SOFT_JAW_THICKNESS_MM,
+            ],
+            "spacer_gap_mm": sj_meta.get("spacer_gap_mm"),
+            "spacer_top_z_mm": sj_meta.get("spacer_top_z_mm"),
+            "seat_z_mm": sj_meta.get("seat_z_mm"),
+            "bite_per_jaw_mm": sj_meta.get("bite_per_jaw_mm"),
+            "dogbone_count": int(sj_meta.get("dogbone_count", 0)),
+            "clearance_per_side_mm": 0.025,
+            "opt_cycle_time_s": round(float(soft_jaw_res.opt_chipload_total_time_s), 2),
+            "safety_pass": bool(soft_jaw_res.safety_pass),
+        }
+
     setup_sheet_dict = build_setup_sheet(
         part_id=part_id,
         part_title=title,
@@ -4804,6 +6025,7 @@ def execute_tamp_pipeline(
         output_units=unit_out_str,
         auto_stock_dims_mm=auto_dims,
         has_custom_stock=bool(features.has_custom_stock),
+        soft_jaw_summary=soft_jaw_summary,
     )
 
     cad_metadata: Dict[str, Any] = {
@@ -4815,6 +6037,8 @@ def execute_tamp_pipeline(
         "workholding_summary": workholding_spec["summary"],
         "vise_model": workholding_spec["vise_model"],
         "has_op2_flip": has_op2_exec,
+        "has_soft_jaw_fixture": bool(soft_jaw_res is not None),
+        "soft_jaw_summary": soft_jaw_summary,
         "probing_enabled": bool(eff_probing.enabled),
         "probing_profile": eff_probing.profile_id,
         "probing_package": setup_sheet_dict["probe_package"]["package_label"] if eff_probing.enabled else "Manual WCS / Offsets",
@@ -4895,6 +6119,7 @@ def execute_tamp_pipeline(
         min_vise_clearance_mm=float(audit["min_vise_clearance_mm"]),
         output_units=unit_out_str,
         gcode_by_units=gcode_by_units_opt,
+        soft_jaw_result=soft_jaw_res,
     )
 
 
@@ -4906,6 +6131,7 @@ def export_tamp_result_to_viewer_bundle(
     split_name: str = "tamp",
     source_cad_id: str = "",
     can_replan: bool = True,
+    parent_case_id: str = "",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Write ``cases/<part_id>.json``, target/carved ``.stl`` meshes, and Haas ``.nc`` packet."""
     import json
@@ -4919,7 +6145,13 @@ def export_tamp_result_to_viewer_bundle(
     haas_dir.mkdir(parents=True, exist_ok=True)
 
     pid = res.part_id
-    prog_prefix = f"O{((program_number - 1) % 99999) + 1:05d}_{pid}"
+    feats = res.features
+    nc_base_id = (
+        f"{pid[:-len('__softjaws')]}_softjaws"
+        if (feats.is_soft_jaw_fixture and pid.endswith("__softjaws"))
+        else pid
+    )
+    prog_prefix = f"O{((program_number - 1) % 99999) + 1:05d}_{nc_base_id}"
     nc_name = f"{prog_prefix}.nc"
     (haas_dir / nc_name).write_text(res.haas_ngc_program, encoding="utf-8")
 
@@ -4938,12 +6170,16 @@ def export_tamp_result_to_viewer_bundle(
     haas_mm_url = f"/downloads/haas/{nc_name_mm}" if mm_txt else f"/downloads/haas/{nc_name}"
     haas_in_url = f"/downloads/haas/{nc_name_in}" if in_txt else f"/downloads/haas/{nc_name}"
 
-    feats = res.features
+    through_m = ~feats.stock_mask_2d if feats.stock_mask_2d is not None else None
     target_stl = (
         feats.target_stl_bytes
         if feats.target_stl_bytes is not None
         else heightfield_to_watertight_stl_bytes(
-            feats.xs_mm, feats.ys_mm, feats.z_target_grid_mm, z_bottom=feats.stock_min_mm[2]
+            feats.xs_mm,
+            feats.ys_mm,
+            feats.z_target_grid_mm,
+            z_bottom=feats.stock_min_mm[2],
+            through_mask=through_m,
         )
     )
     (meshes_dir / f"{pid}_target.stl").write_bytes(target_stl)
@@ -4954,7 +6190,11 @@ def export_tamp_result_to_viewer_bundle(
 
     for vid, vraw in (("nominal_cam", v_nom_raw), ("shac_chipload", v_same_raw), ("chipload_ste", v_opt_raw)):
         carved_bytes = heightfield_to_watertight_stl_bytes(
-            feats.xs_mm, feats.ys_mm, vraw["final_stock_z"], z_bottom=feats.stock_min_mm[2]
+            feats.xs_mm,
+            feats.ys_mm,
+            vraw["final_stock_z"],
+            z_bottom=feats.stock_min_mm[2],
+            through_mask=through_m,
         )
         (meshes_dir / f"{pid}_{vid}_stock.stl").write_bytes(carved_bytes)
 
@@ -5041,7 +6281,7 @@ def export_tamp_result_to_viewer_bundle(
         "part_title": res.title,
         "source_cad_id": source_cad_id or pid,
         "can_replan": bool(can_replan),
-        "deletable": bool(split_name == "custom_cad"),
+        "deletable": bool(split_name == "custom_cad" and not feats.is_soft_jaw_fixture),
         "is_arbitrary_cad": True,
         "family": fam_str,
         "split": split_name,
@@ -5135,7 +6375,21 @@ def export_tamp_result_to_viewer_bundle(
             },
         ],
     }
-    (cases_dir / f"{pid}.json").write_text(json.dumps(case_json, separators=(",", ":")), encoding="utf-8")
+
+    if feats.is_soft_jaw_fixture:
+        case_json["is_soft_jaw_fixture"] = True
+        case_json["stock_boxes_mm"] = [
+            [[round(float(c), 4) for c in b[0]], [round(float(c), 4) for c in b[1]]]
+            for b in feats.stock_boxes_mm
+        ]
+        if feats.spacer_box_mm is not None:
+            case_json["spacer_box_mm"] = [
+                [round(float(c), 4) for c in feats.spacer_box_mm[0]],
+                [round(float(c), 4) for c in feats.spacer_box_mm[1]],
+            ]
+        if parent_case_id:
+            case_json["parent_case_id"] = parent_case_id
+            case_json["parent_case_json_url"] = f"/data/cases/{parent_case_id}.json"
 
     manifest_entry: Dict[str, Any] = {
         "case_id": pid,
@@ -5144,7 +6398,7 @@ def export_tamp_result_to_viewer_bundle(
         "split": split_name,
         "source_cad_id": source_cad_id or pid,
         "can_replan": bool(can_replan),
-        "deletable": bool(split_name == "custom_cad"),
+        "deletable": bool(split_name == "custom_cad" and not feats.is_soft_jaw_fixture),
         "nominal_cycle_time_s": res.naive_total_time_s,
         "ste_cycle_time_s": res.same_speed_total_time_s,
         "ste_gain_pct": res.same_speed_gain_pct,
@@ -5155,4 +6409,32 @@ def export_tamp_result_to_viewer_bundle(
         "rustcnc_download_url": haas_url,
         "case_json_url": f"/data/cases/{pid}.json",
     }
+
+    if res.soft_jaw_result is not None and not feats.is_soft_jaw_fixture:
+        sj_pnum = int(
+            res.soft_jaw_result.setup_sheet.get("program_number")
+            or (((program_number + 99) % 99999) + 1)
+        )
+        sj_case_json, _ = export_tamp_result_to_viewer_bundle(
+            res.soft_jaw_result,
+            run_dir,
+            program_number=sj_pnum,
+            split_name=split_name,
+            source_cad_id=source_cad_id or pid,
+            can_replan=False,
+            parent_case_id=pid,
+        )
+        sj_id = res.soft_jaw_result.part_id
+        sj_summary = res.cad_metadata.get("soft_jaw_summary")
+        for target_dict in (case_json, manifest_entry):
+            target_dict["has_soft_jaw_fixture"] = True
+            target_dict["soft_jaw_case_id"] = sj_id
+            target_dict["soft_jaw_case_json_url"] = f"/data/cases/{sj_id}.json"
+            target_dict["soft_jaw_haas_nc_url"] = sj_case_json["rustcnc_download_url"]
+            target_dict["soft_jaw_haas_nc_mm_url"] = sj_case_json["haas_nc_mm_url"]
+            target_dict["soft_jaw_haas_nc_inch_url"] = sj_case_json["haas_nc_inch_url"]
+            if sj_summary is not None:
+                target_dict["soft_jaw_summary"] = sj_summary
+
+    (cases_dir / f"{pid}.json").write_text(json.dumps(case_json, separators=(",", ":")), encoding="utf-8")
     return case_json, manifest_entry

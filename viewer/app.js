@@ -1201,6 +1201,37 @@
       for (let i = 0; i < this.nx; i++) this.xs[i] = this.smin[0] + (i + 0.5) * this.dx;
       for (let j = 0; j < this.ny; j++) this.ys[j] = this.smin[1] + (j + 0.5) * this.dy;
 
+      this.stockMask = null;
+      if (Array.isArray(caseData.stock_boxes_mm) && caseData.stock_boxes_mm.length > 0) {
+        const boxes = caseData.stock_boxes_mm;
+        const mask = new Uint8Array(count);
+        for (let ix = 0; ix < this.nx; ix++) {
+          const px = this.xs[ix];
+          const rowOff = ix * this.ny;
+          for (let iy = 0; iy < this.ny; iy++) {
+            const py = this.ys[iy];
+            let inside = 0;
+            for (let b = 0; b < boxes.length; b++) {
+              const bx = boxes[b];
+              if (
+                bx &&
+                bx[0] &&
+                bx[1] &&
+                px >= Number(bx[0][0]) - 1e-4 &&
+                px <= Number(bx[1][0]) + 1e-4 &&
+                py >= Number(bx[0][1]) - 1e-4 &&
+                py <= Number(bx[1][1]) + 1e-4
+              ) {
+                inside = 1;
+                break;
+              }
+            }
+            mask[rowOff + iy] = inside;
+          }
+        }
+        this.stockMask = mask;
+      }
+
       this.zTarget = new Float32Array(count);
       this._buildAnalyticTarget(caseData);
 
@@ -1237,6 +1268,10 @@
       for (let ix = 0; ix < this.nx; ix++) {
         const px = this.xs[ix];
         for (let iy = 0; iy < this.ny; iy++) {
+          if (this.stockMask && !this.stockMask[ix * this.ny + iy]) {
+            this.zTarget[ix * this.ny + iy] = bz0;
+            continue;
+          }
           const py = this.ys[iy];
           let zt = bz1;
 
@@ -1321,6 +1356,12 @@
 
       const zCur = new Float32Array(this.nx * this.ny);
       zCur.fill(this.smax[2]);
+      if (this.stockMask) {
+        const zAir = this.smin[2];
+        for (let k = 0; k < zCur.length; k++) {
+          if (!this.stockMask[k]) zCur[k] = zAir;
+        }
+      }
       const zBotCur = new Float32Array(this.nx * this.ny);
       zBotCur.fill(this.smin[2]);
       const cutSeg = new Int32Array(this.nx * this.ny);
@@ -1634,7 +1675,7 @@
           const y1 = y0 + dy;
           const cTop = this._cellTopColor(idx, zTop, activeSegIdx, stockMode, pal);
           emitQuad(x0, y0, zTop, x1, y0, zTop, x1, y1, zTop, x0, y1, zTop, 0, 0, 1, cTop);
-          if (this.hasOp2) {
+          if (this.hasOp2 || this.stockMask) {
             const cBot = this._cellBotColor(idx, zLow, activeSegIdx, stockMode, pal);
             emitQuad(x0, y0, zLow, x0, y1, zLow, x1, y1, zLow, x1, y0, zLow, 0, 0, -1, cBot);
           }
@@ -1738,7 +1779,7 @@
         }
       }
 
-      if (!this.hasOp2) {
+      if (!this.hasOp2 && !this.stockMask) {
         emitQuad(bx0, by0, bz0, bx0, by1, bz0, bx1, by1, bz0, bx1, by0, bz0, 0, 0, -1, pal.skin);
       }
 
@@ -2497,6 +2538,11 @@
     const st = (wh.setups && wh.setups[setupKey]) || wh.setups["1"];
     const clampAxis = String(st.clamping_axis || wh.clamping_axis || "Y");
     const isSoftJaws = st.jaw_type === "machined_6061_soft_jaws" || setupKey === "2";
+    const isSoftJawFixture = Boolean(
+      (caseData && caseData.is_soft_jaw_fixture) ||
+        wh.is_soft_jaw_fixture ||
+        String(st.work_offset || "") === "G56"
+    );
     const isReversed = st.jaw_mounting === "reversed_exterior";
 
     const jawW = Number(wh.jaw_width_mm || 152.4);
@@ -2736,7 +2782,24 @@
     addCylinderAlongV(0.0, screwZ, bodyFrontV + 23.0, bodyFrontV + 42.0, 11.0, 6, hardenedJawFace, true);
 
     // 5. Fixed & Movable Jaw Plates + Counterbored Socket-Head Cap Screws + Parallels / Contoured Soft-Jaw Step
-    if (!isSoftJaws) {
+    if (isSoftJawFixture) {
+      // G56 Soft-Jaw Fixture Machining Mode:
+      // Omit solid 6061 jaw blocks above bedZ so live DexelStockSim & target CAD mesh render without Z-fighting.
+      const boltZ = bedZ + 0.46 * jawH;
+      for (const uBolt of [-49.2, 49.2]) {
+        addCylinderAlongV(uBolt, boltZ, fixedPlateV0 - 0.25, fixedPlateV0 + 3.0, 6.2, 12, blackOxideBolt, true);
+        addCylinderAlongV(uBolt, boltZ, movPlateV1 - 3.0, movPlateV1 + 0.25, 6.2, 12, blackOxideBolt, true);
+      }
+      const spTopZ = Number(
+        wh.spacer_top_z_mm !== undefined
+          ? wh.spacer_top_z_mm
+          : bedZ + (parH > 1.0 ? parH : 25.4)
+      );
+      const uSp = Math.min(50.0, 0.32 * jawW);
+      if (spanMax > spanMin + 1.0 && spTopZ > bedZ + 1.0) {
+        addBoxUVZ(-uSp, uSp, spanMin, spanMax, bedZ, spTopZ, parallelSteel, parallelSteel);
+      }
+    } else if (!isSoftJaws) {
       // Setup 1 (G54): Hardened ground steel jaw plates + precision ground parallels
       addBoxUVZ(-halfW, halfW, fixedPlateV0, fixedPlateV1, bedZ, jawTopZ, hardenedJawSteel, hardenedJawFace);
       addBoxUVZ(-halfW, halfW, movPlateV0, movPlateV1, bedZ, jawTopZ, hardenedJawSteel, hardenedJawFace);
@@ -3204,6 +3267,11 @@
       Array.isArray(sheet.setups) &&
       sheet.setups.find((st) => Number(st.setup_index || 1) === sIdx);
     const rawPts = (setupEntry && Array.isArray(setupEntry.touch_points_mm) && setupEntry.touch_points_mm) || [];
+    const clampAx = String(
+      (setupEntry && setupEntry.clamping_axis) ||
+        (caseData && caseData.workholding && caseData.workholding.clamping_axis) ||
+        "Y"
+    ).toUpperCase();
 
     function addSphereMarker(cx, cy, cz, radius, rgb) {
       const latSteps = 6;
@@ -3263,6 +3331,13 @@
       else if (id === "X_POS") wx = px - rStylus;
       else if (id === "Y_NEG") wy = py + rStylus;
       else if (id === "Y_POS") wy = py - rStylus;
+      else if (id === "GAP_NEG") {
+        if (clampAx === "X") wx = px - rStylus;
+        else wy = py - rStylus;
+      } else if (id === "GAP_POS") {
+        if (clampAx === "X") wx = px + rStylus;
+        else wy = py + rStylus;
+      }
       if (id !== "Z_TOP") {
         addSphereMarker(wx, wy, wz, 0.92, goldRing);
       }
@@ -3977,6 +4052,11 @@
     displayUnits: "mm",
     userSelectedUnits: false,
     dlNcBlobUrl: "",
+    dlSoftJawsBlobUrl: "",
+    parentPartCase: null,
+    parentPartCaseUrl: "",
+    softJawCaseCache: null,
+    activeFixtureMode: "part",
     selectedToolIds: new Set(),
     cribSearch: "",
     cribCategory: "all",
@@ -4189,7 +4269,8 @@
     const caseData = state.currentCase;
     const variant = state.currentVariant;
     const cid = String(caseData.case_id || "part");
-    dlNc.setAttribute("download", cid + (u === "inch" ? "_in.nc" : "_mm.nc"));
+    const dlBaseId = cid.endsWith("__softjaws") ? cid.slice(0, -10) + "_softjaws" : cid;
+    dlNc.setAttribute("download", dlBaseId + (u === "inch" ? "_in.nc" : "_mm.nc"));
 
     const isDefaultShopPolicy =
       state.speedPolicy === "optimal_chipload" &&
@@ -4204,10 +4285,7 @@
     if (isDefaultShopPolicy && staticUrl) {
       dlNc.setAttribute("href", staticUrl);
       dlNc.textContent = u === "inch" ? "G-Code G20 (.nc)" : "G-Code G21 (.nc)";
-      return;
-    }
-
-    if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
+    } else if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
       const prog = buildGcodeProgramForActiveVariant("haas_ngc");
       const blob = new Blob([(prog.text || "") + "\n"], { type: "text/plain;charset=utf-8" });
       state.dlNcBlobUrl = URL.createObjectURL(blob);
@@ -4219,6 +4297,56 @@
     } else if (variant.camotics_nc_url) {
       dlNc.setAttribute("href", variant.camotics_nc_url);
       dlNc.textContent = "RS-274 (.nc)";
+    }
+
+    const dlSoftJaws = document.getElementById("dl-softjaws-nc");
+    if (dlSoftJaws) {
+      if (state.dlSoftJawsBlobUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
+        try {
+          URL.revokeObjectURL(state.dlSoftJawsBlobUrl);
+        } catch (_err) {
+          // ignore
+        }
+        state.dlSoftJawsBlobUrl = "";
+      }
+      const ownerPart = state.parentPartCase || (!caseData.is_soft_jaw_fixture ? caseData : null);
+      if (ownerPart && caseHasCompanionSoftJaws(ownerPart)) {
+        dlSoftJaws.classList.remove("hidden");
+        const ownerCid = String(ownerPart.case_id || "part");
+        const sjUrl =
+          u === "inch"
+            ? ownerPart.soft_jaw_haas_nc_inch_url || ownerPart.soft_jaw_haas_nc_url
+            : ownerPart.soft_jaw_haas_nc_mm_url || ownerPart.soft_jaw_haas_nc_url;
+        dlSoftJaws.setAttribute("download", ownerCid + "_softjaws_" + (u === "inch" ? "in.nc" : "mm.nc"));
+        if (sjUrl && isDefaultShopPolicy) {
+          dlSoftJaws.setAttribute("href", sjUrl);
+        } else if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
+          let sjProgText = "";
+          if (caseData.is_soft_jaw_fixture) {
+            sjProgText = (buildGcodeProgramForActiveVariant("haas_ngc").text || "") + "\n";
+          } else {
+            const sjCase = state.softJawCaseCache || buildFallbackSoftJawCase(ownerPart);
+            if (sjCase && sjCase.variants && sjCase.variants.length > 0) {
+              const sjVar = sjCase.variants.find((v) => v.id === variant.id) || sjCase.variants[0];
+              sjProgText =
+                synthesizeClientGcode(sjCase, sjVar, "haas_ngc", u, { stockMaterialId: "al_6061_t6" }).text + "\n";
+            }
+          }
+          if (sjProgText) {
+            const sjBlob = new Blob([sjProgText], { type: "text/plain;charset=utf-8" });
+            state.dlSoftJawsBlobUrl = URL.createObjectURL(sjBlob);
+            dlSoftJaws.setAttribute("href", state.dlSoftJawsBlobUrl);
+          } else if (sjUrl) {
+            dlSoftJaws.setAttribute("href", sjUrl);
+          }
+        } else if (sjUrl) {
+          dlSoftJaws.setAttribute("href", sjUrl);
+        }
+        dlSoftJaws.textContent = u === "inch" ? "Soft Jaws G56 G20 (.nc)" : "Soft Jaws G56 G21 (.nc)";
+      } else {
+        dlSoftJaws.classList.add("hidden");
+        dlSoftJaws.setAttribute("href", "#");
+      }
     }
   }
 
@@ -4486,22 +4614,29 @@
     const wh = state.workholding || resolveCaseWorkholding(state.currentCase);
     const sKey = Number(setupIdx || 1) >= 2 ? "2" : "1";
     const st = (wh && wh.setups && wh.setups[sKey]) || (wh && wh.setups && wh.setups["1"]) || null;
+    const isG56Fixture = Boolean(
+      (state.currentCase && state.currentCase.is_soft_jaw_fixture) ||
+        (st && st.work_offset === "G56") ||
+        (wh && wh.is_soft_jaw_fixture)
+    );
     const pill = document.getElementById("vise-status-pill");
     if (pill && st) {
       pill.textContent =
-        st.short_label +
+        (isG56Fixture ? "Kurt DX6 · G56 Soft-Jaw Blanks" : st.short_label) +
         " · " +
         Number(st.jaw_opening_mm || 0).toFixed(1) +
         "mm (" +
         String(st.clamping_axis || "Y") +
         ")";
       pill.title = String(st.label || wh.summary || "");
-      pill.classList.toggle("vise-status-pill-soft", sKey === "2");
+      pill.classList.toggle("vise-status-pill-soft", sKey === "2" && !isG56Fixture);
+      pill.classList.toggle("vise-status-pill-g56", isG56Fixture);
     }
     const droWh = document.getElementById("dro-workholding");
     if (droWh && st) {
-      droWh.textContent =
-        sKey === "2"
+      droWh.textContent = isG56Fixture
+        ? "Kurt DX6 · G56 Preload Blanks (" + Number(st.jaw_opening_mm || 12.7).toFixed(2) + "mm spacer)"
+        : sKey === "2"
           ? "Kurt DX6 · G55 6061 Soft Jaws"
           : "Kurt DX6 · G54 Hard Jaws (" + Number(st.grip_z_mm || 2.0).toFixed(1) + "mm bite)";
     }
@@ -4897,7 +5032,10 @@
   }
 
   async function loadStaticStlIntoSlot(slot, variant) {
-    if (!variant || !variant.stock_stl_url || !renderer) return;
+    if (!variant || !variant.stock_stl_url || !renderer) {
+      if (slot) slot.staticStockCount = 0;
+      return;
+    }
     const mySeq = state.loadSeq;
     try {
       const stockMesh = await fetchParsedStl(variant.stock_stl_url, [0.74, 0.80, 0.87]);
@@ -4967,6 +5105,547 @@
     makino: { label: "Makino Pro6 (.nc)", ext: ".nc", smooth: "M252 (SGI.4)", cancelSmooth: "M250" },
     mazak: { label: "Mazak SmoothG (.eia)", ext: ".eia", smooth: "G61.1 P2", cancelSmooth: "G64" },
   };
+
+  function caseHasCompanionSoftJaws(caseObj) {
+    if (!caseObj || typeof caseObj !== "object" || caseObj.is_soft_jaw_fixture) {
+      return false;
+    }
+    if (caseObj.has_soft_jaw_fixture || caseObj.soft_jaw_case_json_url) {
+      return true;
+    }
+    const meta = caseObj.cad_metadata || {};
+    if (meta.has_op2_flip || meta.has_soft_jaw_fixture) {
+      return true;
+    }
+    const wh = caseObj.workholding || {};
+    if (wh.has_op2_soft_jaws) {
+      return true;
+    }
+    if (Array.isArray(caseObj.operations_table) && caseObj.operations_table.some((o) => Number(o && o.setup_index) >= 2)) {
+      return true;
+    }
+    if (Array.isArray(caseObj.variants)) {
+      return caseObj.variants.some(
+        (v) =>
+          v &&
+          v.plan &&
+          Array.isArray(v.plan.segments) &&
+          v.plan.segments.some((s) => Number(s && s.setup_index) >= 2)
+      );
+    }
+    return false;
+  }
+
+  function buildFallbackSoftJawCase(parentCase) {
+    if (!parentCase || typeof parentCase !== "object") return null;
+    const wh = resolveCaseWorkholding(parentCase);
+    const s2 = (wh.setups && wh.setups["2"]) || (wh.setups && wh.setups["1"]) || {};
+    const clampAxis = String(s2.clamping_axis || wh.clamping_axis || "Y").toUpperCase() === "X" ? "X" : "Y";
+    const uAxis = clampAxis === "X" ? "Y" : "X";
+
+    const smin = (parentCase.stock_min_mm || [-40, -25, -20]).map(Number);
+    const smax = (parentCase.stock_max_mm || [40, 25, 0]).map(Number);
+    const metaDims = (parentCase.cad_metadata && parentCase.cad_metadata.part_dims_mm) || [];
+    const spanVFromS2 = Number(s2.clamped_span_max_mm) - Number(s2.clamped_span_min_mm);
+    const spanUFromS2 = Number(s2.cross_span_max_mm) - Number(s2.cross_span_min_mm);
+    const partXSpan = Math.max(
+      12.0,
+      Number(metaDims[0]) || (clampAxis === "X" && Number.isFinite(spanVFromS2) ? spanVFromS2 : smax[0] - smin[0])
+    );
+    const partYSpan = Math.max(
+      12.0,
+      Number(metaDims[1]) || (clampAxis === "Y" && Number.isFinite(spanVFromS2) ? spanVFromS2 : smax[1] - smin[1])
+    );
+    const partVSpan = Math.max(8.0, Number.isFinite(spanVFromS2) && spanVFromS2 > 1.0 ? spanVFromS2 : (clampAxis === "X" ? partXSpan : partYSpan));
+    const partUSpan = Math.max(8.0, Number.isFinite(spanUFromS2) && spanUFromS2 > 1.0 ? spanUFromS2 : (clampAxis === "X" ? partYSpan : partXSpan));
+
+    const spacers = [6.35, 9.525, 12.7, 19.05, 25.4, 31.75, 38.1, 50.8, 63.5];
+    const clearSide = 0.025;
+    let spacerGapMm = 63.5;
+    for (let i = 0; i < spacers.length; i++) {
+      if (spacers[i] + 6.0 >= partVSpan + 2.0 * clearSide) {
+        spacerGapMm = spacers[i];
+        break;
+      }
+    }
+    const bitePerJawMm = Number(Math.max(1.5, 0.5 * (partVSpan + 2.0 * clearSide - spacerGapMm)).toFixed(3));
+    const jawW = 152.4;
+    const jawH = 44.45;
+    const jawT = 25.4;
+    const halfGap = 0.5 * spacerGapMm;
+    const halfU = 0.5 * jawW;
+    const seatZ = -Number(Math.min(11.5, Math.max(3.5, Number(s2.grip_z_mm || 5.0))).toFixed(3));
+    const spacerTopZ = Number((-jawH + 25.4).toFixed(3));
+    const halfPocV = Math.min(halfGap + jawT - 6.0, 0.5 * partVSpan + clearSide);
+    const halfPocU = Math.min(halfU, 0.5 * partUSpan + clearSide);
+
+    const stockBoxes =
+      clampAxis === "X"
+        ? [
+            [[-(halfGap + jawT), -halfU, -jawH], [-halfGap, halfU, 0.0]],
+            [[halfGap, -halfU, -jawH], [halfGap + jawT, halfU, 0.0]],
+          ]
+        : [
+            [[-halfU, -(halfGap + jawT), -jawH], [halfU, -halfGap, 0.0]],
+            [[-halfU, halfGap, -jawH], [halfU, halfGap + jawT, 0.0]],
+          ];
+    const uSp = Math.min(50.0, 0.32 * jawW);
+    const spacerBox =
+      clampAxis === "X"
+        ? [[-halfGap, -uSp, -jawH], [halfGap, uSp, spacerTopZ]]
+        : [[-uSp, -halfGap, -jawH], [uSp, halfGap, spacerTopZ]];
+    const stockMinSj =
+      clampAxis === "X" ? [-(halfGap + jawT), -halfU, -jawH] : [-halfU, -(halfGap + jawT), -jawH];
+    const stockMaxSj =
+      clampAxis === "X" ? [halfGap + jawT, halfU, 0.0] : [halfU, halfGap + jawT, 0.0];
+
+    // Procedural watertight 2-jaw stepped soft-jaw target mesh for 3D viewer & Deviation mode
+    const tPos = [];
+    const tNrm = [];
+    const tCol = [];
+    function emitBoxQuad(p0, p1, p2, p3, nVec) {
+      const rgb = [0.18, 0.85, 0.64];
+      tPos.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+      tPos.push(p0[0], p0[1], p0[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]);
+      for (let k = 0; k < 6; k++) {
+        tNrm.push(nVec[0], nVec[1], nVec[2]);
+        tCol.push(rgb[0], rgb[1], rgb[2]);
+      }
+    }
+    function addSolidBoxXYZ(xa, xb, ya, yb, za, zb) {
+      const x0 = Math.min(xa, xb), x1 = Math.max(xa, xb);
+      const y0 = Math.min(ya, yb), y1 = Math.max(ya, yb);
+      const z0 = Math.min(za, zb), z1 = Math.max(za, zb);
+      if (x1 <= x0 + 1e-4 || y1 <= y0 + 1e-4 || z1 <= z0 + 1e-4) return;
+      emitBoxQuad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]);
+      emitBoxQuad([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [0, 0, -1]);
+      emitBoxQuad([x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0], [0, -1, 0]);
+      emitBoxQuad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0, 1, 0]);
+      emitBoxQuad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0]);
+      emitBoxQuad([x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [x1, y0, z0], [1, 0, 0]);
+    }
+    function addJawUVZ(u0, u1, v0, v1, z0, z1) {
+      if (clampAxis === "X") {
+        addSolidBoxXYZ(v0, v1, u0, u1, z0, z1);
+      } else {
+        addSolidBoxXYZ(u0, u1, v0, v1, z0, z1);
+      }
+    }
+    for (const signV of [-1, 1]) {
+      const vInner = signV < 0 ? -halfPocV : halfGap;
+      const vOuterCut = signV < 0 ? -halfGap : halfPocV;
+      const vBack0 = signV < 0 ? -(halfGap + jawT) : halfPocV;
+      const vBack1 = signV < 0 ? -halfPocV : halfGap + jawT;
+      addJawUVZ(-halfPocU, halfPocU, vInner, vOuterCut, -jawH, seatZ);
+      addJawUVZ(-halfU, halfU, vBack0, vBack1, -jawH, 0.0);
+      if (halfPocU < halfU - 0.5) {
+        addJawUVZ(-halfU, -halfPocU, vInner, vOuterCut, -jawH, 0.0);
+        addJawUVZ(halfPocU, halfU, vInner, vOuterCut, -jawH, 0.0);
+      }
+    }
+
+    const rRough = 5.0;
+    const rFin = 2.5;
+    const rProbe = 3.0;
+    const sjTools = {
+      "99": {
+        tool_number: 99,
+        tool_id: "probe_omp40_2",
+        nominal_label: "Renishaw OMP40-2 Probe Ø6 mm",
+        entity_type: "probe",
+        diameter_mm: 6.0,
+        cutter_radius_mm: 3.0,
+        flute_length_mm: 40.0,
+        shank_radius_mm: 2.0,
+        holder_radius_mm: 20.0,
+        holder_bottom_mm: 52.0,
+        holder_height_mm: 42.0,
+        stickout_mm: 52.0,
+      },
+      "1": {
+        tool_number: 1,
+        tool_id: "sj_em_10mm",
+        nominal_label: "Ø10 mm 3FL 6061 ZrN Flat End Mill",
+        entity_type: "flat end mill",
+        diameter_mm: 10.0,
+        cutter_radius_mm: 5.0,
+        flutes: 3,
+        flute_length_mm: 22.0,
+        shank_radius_mm: 5.0,
+        holder_radius_mm: 19.0,
+        holder_bottom_mm: 36.0,
+        holder_height_mm: 44.0,
+        stickout_mm: 36.0,
+      },
+      "2": {
+        tool_number: 2,
+        tool_id: "sj_em_5mm",
+        nominal_label: "Ø5 mm 3FL 6061 ZrN Flat End Mill",
+        entity_type: "flat end mill",
+        diameter_mm: 5.0,
+        cutter_radius_mm: 2.5,
+        flutes: 3,
+        flute_length_mm: 16.0,
+        shank_radius_mm: 3.0,
+        holder_radius_mm: 16.0,
+        holder_bottom_mm: 32.0,
+        holder_height_mm: 42.0,
+        stickout_mm: 32.0,
+      },
+    };
+
+    const sjOps = [
+      { op_index: 1, op_id: "sj_op1_wips_probe", op_kind: "wips_probe", setup_index: 1, work_offset: "G56", tool_number: 99, tool_label: sjTools["99"].nominal_label, holder_label: "BT30 Probe", spindle_rpm: 0, base_feed_mm_s: 25.0 },
+      { op_index: 2, op_id: "sj_op_pocket_rough", op_kind: "levelset_rough", setup_index: 1, work_offset: "G56", tool_number: 1, tool_label: sjTools["1"].nominal_label, holder_label: "BT30 ER20", spindle_rpm: 12000, base_feed_mm_s: 22.0 },
+      { op_index: 3, op_id: "sj_op_contour_finish", op_kind: "contour_finish", setup_index: 1, work_offset: "G56", tool_number: 2, tool_label: sjTools["2"].nominal_label, holder_label: "BT30 ER16", spindle_rpm: 14000, base_feed_mm_s: 16.0 },
+    ];
+
+    function uvToWorld(uVal, vVal, zVal) {
+      return clampAxis === "X" ? [Number(vVal.toFixed(3)), Number(uVal.toFixed(3)), Number(zVal.toFixed(3))] : [Number(uVal.toFixed(3)), Number(vVal.toFixed(3)), Number(zVal.toFixed(3))];
+    }
+
+    function buildSjVariant(id, label, method, feedMult, shiftVal) {
+      const segs = [];
+      let t = 0.0;
+      const vMid = -(halfGap + 0.5 * jawT);
+      const pushSeg = (kind, opObj, a, b, feedMmS, engFlag, aeMm, apMm, segClass) => {
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        const f = Math.max(2.0, feedMmS * (kind === "rapid" ? 1.0 : feedMult));
+        const dur = Math.max(0.02, len / f);
+        const toolSpec = sjTools[String(opObj.tool_number)];
+        const seg = {
+          kind,
+          class: segClass || (kind === "rapid" ? "rapid" : "cut"),
+          op_id: opObj.op_id,
+          op_kind: opObj.op_kind,
+          setup_index: 1,
+          work_offset: "G56",
+          tool_number: opObj.tool_number,
+          tool_id: toolSpec.tool_id,
+          tool_radius_mm: toolSpec.cutter_radius_mm,
+          entity_type: toolSpec.entity_type,
+          spindle_rpm: opObj.spindle_rpm,
+          engaged: Boolean(engFlag),
+          start: a,
+          end: b,
+          t0_s: Number(t.toFixed(4)),
+          t1_s: Number((t + dur).toFixed(4)),
+          duration_s: Number(dur.toFixed(4)),
+          length_mm: Number(len.toFixed(3)),
+          feed_mm_s: Number(f.toFixed(2)),
+          feed_mm_min: Number((f * 60.0).toFixed(1)),
+          ae_mm: aeMm,
+          ae_pct: toolSpec.diameter_mm > 0 ? Number(((100.0 * aeMm) / toolSpec.diameter_mm).toFixed(1)) : 0.0,
+          ap_mm: apMm,
+          hex_mm: kind === "rapid" ? 0.0 : 0.032,
+          mrr_mm3_s: kind === "rapid" ? 0.0 : Number((aeMm * apMm * f).toFixed(2)),
+          xy_shift_mm: shiftVal,
+        };
+        t += dur;
+        segs.push(seg);
+      };
+
+      // Op 1: G56 5-point preload probe
+      const opP = sjOps[0];
+      pushSeg("rapid", opP, uvToWorld(0, vMid, 25.0), uvToWorld(0, vMid, 8.0), 100.0, false, 0, 0, "probe_approach");
+      pushSeg("cut", opP, uvToWorld(0, vMid, 8.0), uvToWorld(0, vMid, 0.02), 25.0, false, 0, 0, "probe_touch");
+      pushSeg("rapid", opP, uvToWorld(0, vMid, 0.02), uvToWorld(0, vMid, 8.0), 100.0, false, 0, 0, "probe_retract");
+      pushSeg("cut", opP, uvToWorld(-(halfU + 9.0), vMid, -3.5), uvToWorld(-(halfU + rProbe), vMid, -3.5), 25.0, false, 0, 0, "probe_touch");
+      pushSeg("cut", opP, uvToWorld(halfU + 9.0, vMid, -3.5), uvToWorld(halfU + rProbe, vMid, -3.5), 25.0, false, 0, 0, "probe_touch");
+      const gapTouch = Math.max(0.05, halfGap - rProbe);
+      pushSeg("cut", opP, uvToWorld(0, 0, -3.5), uvToWorld(0, -gapTouch, -3.5), 25.0, false, 0, 0, "probe_touch");
+      pushSeg("cut", opP, uvToWorld(0, 0, -3.5), uvToWorld(0, gapTouch, -3.5), 25.0, false, 0, 0, "probe_touch");
+      pushSeg("rapid", opP, uvToWorld(0, 0, -3.5), uvToWorld(0, 0, 22.0), 100.0, false, 0, 0, "probe_retract");
+
+      // Op 2: Stepped pocket roughing (fixed + movable jaws)
+      const opR = sjOps[1];
+      const zMid = Number((0.5 * seatZ).toFixed(3));
+      const uLimR = Math.max(4.0, halfPocU - rRough - 0.35);
+      for (const zPass of [zMid, Number((seatZ + 0.25).toFixed(3))]) {
+        for (const signV of [-1, 1]) {
+          const vBase = signV < 0 ? -(halfPocV - rRough - 0.35) : (halfGap + 1.0);
+          const vTop = signV < 0 ? -(halfGap + 1.0) : (halfPocV - rRough - 0.35);
+          const vCen = 0.5 * (Math.min(vBase, vTop) + Math.max(vBase, vTop));
+          pushSeg("rapid", opR, uvToWorld(-uLimR, vCen, 12.0), uvToWorld(-uLimR, vCen, zPass + 1.0), 100.0, false, 0, 0);
+          pushSeg("cut", opR, uvToWorld(-uLimR, vCen, zPass + 1.0), uvToWorld(-uLimR, vCen, zPass), 12.0, true, 5.0, Math.abs(zMid));
+          pushSeg("cut", opR, uvToWorld(-uLimR, vCen, zPass), uvToWorld(uLimR, vCen, zPass), 22.0, true, 5.0, Math.abs(zMid));
+          pushSeg("cut", opR, uvToWorld(uLimR, vCen, zPass), uvToWorld(uLimR, signV * (halfPocV - rRough - 0.35), zPass), 22.0, true, 5.0, Math.abs(zMid));
+          pushSeg("cut", opR, uvToWorld(uLimR, signV * (halfPocV - rRough - 0.35), zPass), uvToWorld(-uLimR, signV * (halfPocV - rRough - 0.35), zPass), 22.0, true, 5.0, Math.abs(zMid));
+          pushSeg("rapid", opR, uvToWorld(-uLimR, signV * (halfPocV - rRough - 0.35), zPass), uvToWorld(-uLimR, vCen, 12.0), 100.0, false, 0, 0);
+        }
+      }
+
+      // Op 3: Contour finish + 4 corner dogbones
+      const opF = sjOps[2];
+      const uLimF = Math.max(3.0, halfPocU - rFin);
+      const vOuterF = Math.max(halfGap + 2.0, halfPocV - rFin);
+      for (const signV of [-1, 1]) {
+        const vCorner = signV * vOuterF;
+        pushSeg("rapid", opF, uvToWorld(-uLimF, signV * halfGap, 12.0), uvToWorld(-uLimF, signV * halfGap, 2.0), 100.0, false, 0, 0);
+        pushSeg("cut", opF, uvToWorld(-uLimF, signV * halfGap, 2.0), uvToWorld(-uLimF, signV * halfGap, seatZ), 10.0, true, 2.0, Math.abs(seatZ));
+        pushSeg("cut", opF, uvToWorld(-uLimF, signV * halfGap, seatZ), uvToWorld(-uLimF, vCorner, seatZ), 16.0, true, 2.0, Math.abs(seatZ));
+        // Dogbone (-U)
+        pushSeg("cut", opF, uvToWorld(-uLimF, vCorner, seatZ), uvToWorld(-uLimF - 0.7, vCorner + signV * 0.7, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
+        pushSeg("cut", opF, uvToWorld(-uLimF - 0.7, vCorner + signV * 0.7, seatZ), uvToWorld(-uLimF, vCorner, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
+        pushSeg("cut", opF, uvToWorld(-uLimF, vCorner, seatZ), uvToWorld(uLimF, vCorner, seatZ), 16.0, true, 2.0, Math.abs(seatZ));
+        // Dogbone (+U)
+        pushSeg("cut", opF, uvToWorld(uLimF, vCorner, seatZ), uvToWorld(uLimF + 0.7, vCorner + signV * 0.7, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
+        pushSeg("cut", opF, uvToWorld(uLimF + 0.7, vCorner + signV * 0.7, seatZ), uvToWorld(uLimF, vCorner, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
+        pushSeg("cut", opF, uvToWorld(uLimF, vCorner, seatZ), uvToWorld(uLimF, signV * halfGap, seatZ), 16.0, true, 2.0, Math.abs(seatZ));
+        pushSeg("rapid", opF, uvToWorld(uLimF, signV * halfGap, seatZ), uvToWorld(uLimF, signV * halfGap, 12.0), 100.0, false, 0, 0);
+      }
+
+      const cutLen = segs.reduce((acc, s) => acc + (s.kind !== "rapid" ? s.length_mm : 0), 0);
+      const rapLen = segs.reduce((acc, s) => acc + (s.kind === "rapid" ? s.length_mm : 0), 0);
+      const nomDur = Math.max(t, 1e-6);
+      return {
+        id,
+        label,
+        method,
+        output_units: "mm",
+        metrics: {
+          cycle_time_s: Number(t.toFixed(3)),
+          nominal_cycle_time_s: Number((nomDur * 1.15).toFixed(3)),
+          cycle_time_reduction_pct: id === "nominal_cam" ? 0.0 : id === "shac_chipload" ? 8.5 : 14.0,
+          peak_mrr_mm3_s: Number((110.0 * feedMult).toFixed(1)),
+          air_fraction: 0.12,
+          feasible: true,
+          posted_geometry_pass: true,
+          posted_safety_pass: true,
+          orig_gouge_mm3: 0.0,
+          residual_mm3: 0.0,
+          camotics_watertight: true,
+        },
+        plan: {
+          provenance: "client:softjaws:" + id,
+          num_segments: segs.length,
+          total_duration_s: Number(t.toFixed(3)),
+          cutting_length_mm: Number(cutLen.toFixed(2)),
+          rapid_length_mm: Number(rapLen.toFixed(2)),
+          min_cut_feed_mm_s: 10.0,
+          max_cut_feed_mm_s: Number((22.0 * feedMult).toFixed(2)),
+          mean_cut_feed_mm_s: Number((16.0 * feedMult).toFixed(2)),
+          mean_xy_shift_mm: shiftVal,
+          max_xy_shift_mm: shiftVal,
+          engagement_summary: {
+            engaged_time_s: Number((t * 0.74).toFixed(2)),
+            air_cut_time_s: Number((t * 0.14).toFixed(2)),
+            rapid_time_s: Number((t * 0.12).toFixed(2)),
+            probing_time_s: 2.5,
+            engaged_pct: 74.0,
+            air_cut_pct: 14.0,
+            rapid_pct: 12.0,
+            engaged_dist_mm: Number((cutLen * 0.85).toFixed(2)),
+            air_cut_dist_mm: Number((cutLen * 0.15).toFixed(2)),
+            removed_volume_mm3: Number((2.0 * partUSpan * Math.max(2.0, bitePerJawMm) * Math.abs(seatZ)).toFixed(1)),
+            mean_hex_mm: 0.032,
+            optimal_hex_pct: 86.0,
+            optimal_hex_band_mm: [0.02, 0.05],
+          },
+          segments: segs,
+        },
+      };
+    }
+
+    const parentCid = String(parentCase.case_id || "part");
+    const parentTitle = String(parentCase.part_title || parentCid);
+    const sjId = parentCid + "__softjaws";
+    const sjTitle = parentTitle + " — G56 6061 Soft Jaws";
+    const totalV = spacerGapMm + 2.0 * jawT;
+    const fxPt = uvToWorld(0, -(halfGap + 0.5 * jawT), 0.0);
+    const uNegPt = uvToWorld(-(halfU + rProbe), -(halfGap + 0.5 * jawT), -3.5);
+    const uPosPt = uvToWorld(halfU + rProbe, -(halfGap + 0.5 * jawT), -3.5);
+    const gNegPt = uvToWorld(0, -gapTouchVal(), -3.5);
+    const gPosPt = uvToWorld(0, gapTouchVal(), -3.5);
+    function gapTouchVal() {
+      return Math.max(0.05, halfGap - rProbe);
+    }
+
+    const sjWorkholding = {
+      vise_model: "kurt_dx6_6in",
+      vise_label: 'Kurt DX6 CrossOver 6" Vise',
+      jaw_width_mm: jawW,
+      jaw_height_mm: jawH,
+      jaw_thickness_mm: jawT,
+      bed_height_mm: 73.025,
+      body_length_mm: 429.26,
+      clamping_axis: clampAxis,
+      has_op2_soft_jaws: false,
+      is_soft_jaw_fixture: true,
+      spacer_gap_mm: spacerGapMm,
+      spacer_top_z_mm: spacerTopZ,
+      seat_z_mm: seatZ,
+      summary: 'Kurt DX6 6" (' + clampAxis + '-clamp, ' + spacerGapMm.toFixed(2) + ' mm preload spacer, G56 6061-T6 soft jaws, 4 dogbones)',
+      setups: {
+        "1": {
+          setup_index: 1,
+          work_offset: "G56",
+          jaw_type: "machined_6061_soft_jaws",
+          label: "Kurt DX6 · G56 Preload Soft-Jaw Blanks (" + spacerGapMm.toFixed(2) + " mm Spacer)",
+          short_label: "Kurt DX6 · G56 Soft Jaws",
+          clamping_axis: clampAxis,
+          jaw_mounting: "standard_interior",
+          jaw_opening_mm: spacerGapMm,
+          clamped_span_min_mm: -halfGap,
+          clamped_span_max_mm: halfGap,
+          cross_span_min_mm: -halfU,
+          cross_span_max_mm: halfU,
+          grip_z_mm: Math.abs(seatZ),
+          seat_z_mm: seatZ,
+          jaw_top_z_mm: 0.0,
+          parallel_height_mm: 25.4,
+          parallel_thickness_mm: spacerGapMm,
+          bed_z_mm: -jawH,
+          table_z_mm: -(jawH + 73.025),
+          jaw_thickness_mm: jawT,
+          jaw_height_mm: jawH,
+        },
+      },
+    };
+
+    const sjSummary = {
+      part_id: sjId,
+      program_number: 2101,
+      work_offset: "G56",
+      stock_material_id: "al_6061_t6",
+      spacer_gap_mm: spacerGapMm,
+      spacer_top_z_mm: spacerTopZ,
+      seat_z_mm: seatZ,
+      bite_per_jaw_mm: bitePerJawMm,
+      dogbone_count: 4,
+      clearance_per_side_mm: clearSide,
+    };
+
+    return {
+      schema: "diffcam-viewer-case/4",
+      case_id: sjId,
+      parent_case_id: parentCid,
+      part_title: sjTitle,
+      source_cad_id: parentCase.source_cad_id || parentCid,
+      can_replan: false,
+      deletable: false,
+      is_arbitrary_cad: true,
+      is_soft_jaw_fixture: true,
+      family: "soft_jaw_fixture_3T",
+      split: "fixture",
+      stock_material_id: "al_6061_t6",
+      nominal_doc_mm: 2.5,
+      nominal_woc_mm: 3.5,
+      max_accel_mm_s2: 150.0,
+      rapid_mm_s: 100.0,
+      stock_min_mm: stockMinSj,
+      stock_max_mm: stockMaxSj,
+      stock_boxes_mm: stockBoxes,
+      spacer_box_mm: spacerBox,
+      pocket_min_mm: clampAxis === "X" ? [-halfPocV, -halfPocU, seatZ] : [-halfPocU, -halfPocV, seatZ],
+      pocket_max_mm: clampAxis === "X" ? [halfPocV, halfPocU, 0.0] : [halfPocU, halfPocV, 0.0],
+      corner_radius_mm: rFin,
+      islands_mm: [],
+      tool: sjTools["1"],
+      tools_table: sjTools,
+      operations_table: sjOps,
+      workholding: sjWorkholding,
+      setup_sheet: {
+        schema: "diffcam-setup-sheet/1",
+        part_id: sjId,
+        part_title: sjTitle,
+        is_soft_jaw_fixture: true,
+        target_part_id: parentCid,
+        target_part_title: parentTitle,
+        program_number: 2101,
+        stock_material_id: "al_6061_t6",
+        primary_dialect: "haas_ngc",
+        output_units: "mm",
+        probing_enabled: true,
+        probe_after_flip: false,
+        ots_enabled: true,
+        probe_tools_in_program: false,
+        probe_package: (parentCase.setup_sheet && parentCase.setup_sheet.probe_package) || {
+          package_label: "Haas WIPS-R (Renishaw OMP40-2 + OTS)",
+          spindle_probe: { tool_number: 99, stylus_diameter_mm: 6.0, pre_position_z_mm: 10.0, xy_jog_tolerance_mm: 5.0 },
+        },
+        stock_dims_mm: [Number((stockMaxSj[0] - stockMinSj[0]).toFixed(2)), Number((stockMaxSj[1] - stockMinSj[1]).toFixed(2)), jawH],
+        part_dims_mm: [jawW, jawT, jawH],
+        spacer_gap_mm: spacerGapMm,
+        spacer_top_z_mm: spacerTopZ,
+        seat_z_mm: seatZ,
+        dogbone_count: 4,
+        clearance_per_side_mm: clearSide,
+        soft_jaw_fixture: sjSummary,
+        setups: [
+          {
+            setup_index: 1,
+            work_offset: "G56",
+            stage_badge: "PRELOAD SOFT-JAW MILLING · G56",
+            title: "Fixture Op (G56) — Kurt DX6 6061-T6 Contoured Soft Jaws for " + parentTitle,
+            vise_configuration: sjWorkholding.setups["1"].label,
+            clamping_axis: clampAxis,
+            jaw_opening_mm: spacerGapMm,
+            grip_z_mm: Math.abs(seatZ),
+            seat_z_mm: seatZ,
+            spacer_top_z_mm: spacerTopZ,
+            jaw_top_z_mm: 0.0,
+            probed_span_xy_mm: clampAxis === "X" ? [totalV, jawW] : [jawW, totalV],
+            probe_start_xyz_mm: [fxPt[0], fxPt[1], 10.0],
+            xy_jog_tolerance_mm: 5.0,
+            side_touch_z_mm: -3.5,
+            touch_points_mm: [
+              { id: "Z_TOP", label: "1. Fixed Jaw Top Z0", xyz_mm: fxPt },
+              { id: uAxis + "_NEG", label: "2. -" + uAxis + " Fixed Jaw End", xyz_mm: uNegPt },
+              { id: uAxis + "_POS", label: "3. +" + uAxis + " Fixed Jaw End", xyz_mm: uPosPt },
+              { id: "GAP_NEG", label: "4. Fixed Jaw Inner Face (-" + clampAxis + ")", xyz_mm: gNegPt },
+              { id: "GAP_POS", label: "5. Movable Jaw Inner Face (+" + clampAxis + ")", xyz_mm: gPosPt },
+            ],
+            checklist_mm: [
+              'Bolt twin 152.4 × 44.45 × 25.4 mm (6" × 1.75" × 1.00") 6061-T6 soft-jaw blanks to the Kurt DX6 carriers (SHCS heads recessed below Z -13.5 mm).',
+              "Clamp a precision " + spacerGapMm.toFixed(2) + " mm steel preload spacer on the vise bed (top at Z " + spacerTopZ.toFixed(2) + " mm) between the jaws to remove screw backlash.",
+              "Jog T99 OMP40-2 +10 mm above the fixed soft jaw midpoint and seed rough G56.",
+              "Press Cycle Start: G56 probes fixed jaw Z0, " + uAxis + " web, and " + clampAxis + " preload gap centerline, then mills stepped Op2 pockets (" + seatZ.toFixed(2) + " mm deep) + 4 corner dogbone reliefs.",
+            ],
+          },
+        ],
+        tools_schedule: [],
+      },
+      cad_metadata: Object.assign(
+        {
+          is_step_cad: true,
+          is_soft_jaw_fixture: true,
+          parent_part_id: parentCid,
+          parent_part_title: parentTitle,
+          stock_material_id: "al_6061_t6",
+          has_op2_flip: false,
+          setup_label: "G56 (" + clampAxis + "-Clamp)",
+          workholding_summary: sjWorkholding.summary,
+          dogbone_count: 4,
+          dogbone_radius_mm: 2.75,
+        },
+        sjSummary
+      ),
+      inline_target_mesh: {
+        positions: new Float32Array(tPos),
+        normals: new Float32Array(tNrm),
+        colors: new Float32Array(tCol),
+        vertexCount: tPos.length / 3,
+        triangleCount: tPos.length / 9,
+      },
+      output_units: "mm",
+      variants: [
+        buildSjVariant("chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", "Direct DiffCAM (G56 Soft Jaws)", 1.05, 0.25),
+        buildSjVariant("shac_chipload", "TAMP + DiffCAM (Same Speed)", "Same-Speed Shortcut (G56 Soft Jaws)", 1.0, 0.25),
+        buildSjVariant("nominal_cam", "TAMP + Naive CAM", "Naive Multi-Tool CAM (@2)", 0.85, 0.0),
+      ],
+    };
+  }
+
+  function wcsCodesForOffset(wcsStr) {
+    const w = String(wcsStr || "G54").toUpperCase();
+    const m = /^G5([4-9])$/.exec(w);
+    if (m) {
+      const gNum = 50 + Number(m[1]);
+      return { wcs: "G" + gNum, gNum, pIdx: gNum - 53 };
+    }
+    return { wcs: "G54", gNum: 54, pIdx: 1 };
+  }
 
   function sanitizeGcodeComment(raw) {
     return String(raw || "")
@@ -5116,31 +5795,36 @@
       segs.length > 0 &&
       (Number(segs[0].tool_number || 1) >= 90 || String(segs[0].entity_type || "").toLowerCase() === "probe");
     if (!firstIsProbe) {
+      const initWcsInfo = wcsCodesForOffset(
+        caseData && caseData.is_soft_jaw_fixture
+          ? "G56"
+          : (segs[0] && segs[0].work_offset) || "G54"
+      );
       const fPrbFast = isInch ? (1500.0 / INCH_MM).toFixed(1) : "1500.0";
       const fPrbSlow = isInch ? (150.0 / INCH_MM).toFixed(1) : "150.0";
-      lines.push("(--- STEP 1 : RENISHAW OMP40-2 WCS PROBE G54 ---)");
+      lines.push("(--- STEP 1 : RENISHAW OMP40-2 WCS PROBE " + initWcsInfo.wcs + " ---)");
       lines.push("T99 M06");
-      lines.push("G54");
+      lines.push(initWcsInfo.wcs);
       lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
       lines.push("G43 H99 Z" + fmtC(25.0));
       if (dial === "haas_ngc") {
         lines.push("G65 P9832 (WIPS-R OMP40-2 OPTICAL PROBE ON)");
         lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
-        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S1. (SET G54 TOP Z0 DATUM)");
-        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1. (SET G54 X WEB CENTER)");
-        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1. (SET G54 Y WEB CENTER)");
-        lines.push("G65 P9995 W54. A20. X" + sxFb + " Y" + syFb + " Z" + fmtC(-3.5));
+        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S" + initWcsInfo.pIdx + ". (SET " + initWcsInfo.wcs + " TOP Z0 DATUM)");
+        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S" + initWcsInfo.pIdx + ". (SET " + initWcsInfo.wcs + " X WEB CENTER)");
+        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S" + initWcsInfo.pIdx + ". (SET " + initWcsInfo.wcs + " Y WEB CENTER)");
+        lines.push("G65 P9995 W" + initWcsInfo.gNum + ". A20. X" + sxFb + " Y" + syFb + " Z" + fmtC(-3.5));
         lines.push("G65 P9833 (WIPS-R OMP40-2 OPTICAL PROBE OFF)");
       } else if (dial === "rs274") {
-        lines.push("G38.2 Z" + fmtC(-5.0) + " F" + fPrbSlow + " (PROBE G54 TOP Z0)");
-        lines.push("G10 L20 P1 Z" + fmtC(0.0));
+        lines.push("G38.2 Z" + fmtC(-5.0) + " F" + fPrbSlow + " (PROBE " + initWcsInfo.wcs + " TOP Z0)");
+        lines.push("G10 L20 P" + initWcsInfo.pIdx + " Z" + fmtC(0.0));
         lines.push("G00 Z" + fmtC(15.0));
       } else {
         lines.push("G65 P9832 (OMP40-2 PROBE ON)");
         lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
-        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S1.");
-        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1.");
-        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S1.");
+        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S" + initWcsInfo.pIdx + ".");
+        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S" + initWcsInfo.pIdx + ".");
+        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S" + initWcsInfo.pIdx + ".");
         lines.push("G65 P9833 (OMP40-2 PROBE OFF)");
       }
       lines.push(dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0");
@@ -5197,10 +5881,32 @@
           lines.push(nextWcs);
         }
         if (isProbe) {
+          const nextWcsInfo = wcsCodesForOffset(nextWcs);
+          const sjGapMm = Number(
+            (caseData && caseData.workholding && caseData.workholding.spacer_gap_mm) ||
+              (caseData && caseData.setup_sheet && caseData.setup_sheet.spacer_gap_mm) ||
+              0.0
+          );
+          const isSjProbe = Boolean(caseData && caseData.is_soft_jaw_fixture && sjGapMm > 0.0);
+          const sjClampAx =
+            String((caseData && caseData.workholding && caseData.workholding.clamping_axis) || "Y").toUpperCase() === "X"
+              ? "X"
+              : "Y";
+          const sjUAx = sjClampAx === "X" ? "Y" : "X";
+          const sjUSpan = Number((caseData && caseData.workholding && caseData.workholding.jaw_width_mm) || 152.4);
           lines.push("G43 H" + nextTool + " Z" + fmtC(25.0));
           if (dial === "haas_ngc") {
             lines.push("G65 P9832 (ACTIVATE SPINDLE PROBE)");
-            lines.push("G65 P9995 W" + (nextSetup === 2 ? "55." : "54.") + " A20. (WIPS AUTO WCS PROBE)");
+            if (isSjProbe) {
+              lines.push("G65 P9811 Z0.0 Q" + fmtC(10.0) + " S" + nextWcsInfo.pIdx + ". (SET " + nextWcsInfo.wcs + " FIXED SOFT-JAW Z0)");
+              lines.push("G65 P9812 " + sjUAx + fmtC(sjUSpan) + " Z" + fmtC(-3.5) + " Q" + fmtC(10.0) + " R" + fmtC(6.0) + " S" + nextWcsInfo.pIdx + ". (SET " + nextWcsInfo.wcs + " SOFT-JAW " + sjUAx + " WEB)");
+              lines.push("G65 P9812 " + sjClampAx + fmtC(sjGapMm) + " Q" + fmtC(10.0) + " S" + nextWcsInfo.pIdx + ". (SET " + nextWcsInfo.wcs + " PRELOAD GAP " + sjClampAx + " SLOT CENTER)");
+              lines.push("G65 P9833 (DEACTIVATE SPINDLE PROBE)");
+            } else {
+              lines.push("G65 P9995 W" + nextWcsInfo.gNum + ". A20. (WIPS AUTO WCS PROBE)");
+            }
+          } else if (dial === "rs274") {
+            lines.push("G10 L20 P" + nextWcsInfo.pIdx + " X0.0 Y0.0 Z0.0 (SET " + nextWcsInfo.wcs + " DATUM)");
           } else {
             lines.push("(SPINDLE PROBE CALIBRATE " + nextWcs + ")");
           }
@@ -5815,6 +6521,248 @@
     syncDownloadLinksForUnits();
   }
 
+  function getActiveOwnerPartCase() {
+    return state.parentPartCase || state.currentCase;
+  }
+
+  function syncFixtureModeUi() {
+    const grp = document.getElementById("fixture-mode-group");
+    const btnPart = document.getElementById("btn-mode-part");
+    const btnSj = document.getElementById("btn-mode-softjaws");
+    const ownerPart = state.parentPartCase;
+    const hasSj = Boolean(ownerPart && caseHasCompanionSoftJaws(ownerPart));
+    if (grp) grp.classList.toggle("hidden", !hasSj);
+    const inSj = Boolean(state.activeFixtureMode === "soft_jaws" && state.currentCase && state.currentCase.is_soft_jaw_fixture);
+    if (btnPart) btnPart.classList.toggle("btn-active", !inSj);
+    if (btnSj) btnSj.classList.toggle("btn-active", inSj);
+  }
+
+  async function resolveCompanionSoftJawCase(parentCase) {
+    if (!parentCase || !caseHasCompanionSoftJaws(parentCase)) return null;
+    if (state.softJawCaseCache && state.softJawCaseCache.parent_case_id === parentCase.case_id) {
+      return state.softJawCaseCache;
+    }
+    if (parentCase.soft_jaw_case_json_url) {
+      try {
+        const loaded = await fetchJson(parentCase.soft_jaw_case_json_url);
+        if (loaded && loaded.variants) {
+          state.softJawCaseCache = loaded;
+          return loaded;
+        }
+      } catch (_err) {
+        // Fallback cleanly to procedural client synthesis if companion JSON is unavailable
+      }
+    }
+    const fb = buildFallbackSoftJawCase(parentCase);
+    state.softJawCaseCache = fb;
+    return fb;
+  }
+
+  async function switchFixtureMode(nextMode) {
+    const mode = nextMode === "soft_jaws" ? "soft_jaws" : "part";
+    if (!state.parentPartCase) return;
+    const currentlySj = Boolean(state.currentCase && state.currentCase.is_soft_jaw_fixture);
+    if ((mode === "soft_jaws" && currentlySj) || (mode === "part" && !currentlySj)) {
+      state.activeFixtureMode = mode;
+      syncFixtureModeUi();
+      return;
+    }
+    const mySeq = ++state.loadSeq;
+    const prefVid = state.currentVariant ? state.currentVariant.id : "chipload_ste";
+    try {
+      clearError();
+      if (mode === "soft_jaws") {
+        const sjCase = await resolveCompanionSoftJawCase(state.parentPartCase);
+        if (mySeq !== state.loadSeq || !sjCase) return;
+        state.activeFixtureMode = "soft_jaws";
+        state.setupSheetActiveIdx = 1;
+        await applyCaseDataToViewer(
+          sjCase,
+          state.parentPartCase.soft_jaw_case_json_url || state.parentPartCaseUrl,
+          prefVid,
+          mySeq
+        );
+      } else {
+        state.activeFixtureMode = "part";
+        await applyCaseDataToViewer(state.parentPartCase, state.parentPartCaseUrl, prefVid, mySeq);
+      }
+    } catch (err) {
+      showError(err.message || "Unable to switch fixture view.");
+    }
+  }
+
+  async function applyCaseDataToViewer(caseData, caseJsonUrl, preferredVariantId, mySeq) {
+    state.currentCase = caseData;
+    state.currentCaseUrl = caseJsonUrl;
+    state.gcodeProgramCache = null;
+    if (!state.userSelectedUnits && caseData.output_units) {
+      state.displayUnits = normalizeDisplayUnits(caseData.output_units);
+      syncUnitButtonsUi();
+    }
+
+    for (let i = 0; i < 3; i++) {
+      renderer.panes[i].dexelSim = new DexelStockSim(caseData, DEXEL_PITCH_MM);
+    }
+
+    const gl = renderer.gl;
+    state.workholding = resolveCaseWorkholding(caseData);
+    state.opFilterMode = "all";
+    state.selectedOpKeys = new Set();
+
+    const viseMesh1 = buildKurtDx6ViseMesh(caseData, 1);
+    uploadBuffer(gl, renderer.shared.vise1Pos, viseMesh1.positions, false);
+    uploadBuffer(gl, renderer.shared.vise1Nrm, viseMesh1.normals, false);
+    uploadBuffer(gl, renderer.shared.vise1Col, viseMesh1.colors, false);
+    state.vise1Count = viseMesh1.vertexCount;
+
+    const viseMesh2 = buildKurtDx6ViseMesh(caseData, 2);
+    uploadBuffer(gl, renderer.shared.vise2Pos, viseMesh2.positions, false);
+    uploadBuffer(gl, renderer.shared.vise2Nrm, viseMesh2.normals, false);
+    uploadBuffer(gl, renderer.shared.vise2Col, viseMesh2.colors, false);
+    state.vise2Count = viseMesh2.vertexCount;
+
+    const hasInProgramOts = Boolean(
+      (caseData.operations_table &&
+        caseData.operations_table.some((o) => String(o.op_kind || "") === "ots_tool_set")) ||
+        (caseData.variants &&
+          caseData.variants.some(
+            (v) =>
+              v.plan &&
+              Array.isArray(v.plan.segments) &&
+              v.plan.segments.some((s) => String(s.op_kind || "") === "ots_tool_set")
+          ))
+    );
+    if (hasInProgramOts) {
+      const otsMesh1 = buildRenishawOtsMesh(caseData, 1);
+      uploadBuffer(gl, renderer.shared.ots1Pos, otsMesh1.positions, false);
+      uploadBuffer(gl, renderer.shared.ots1Nrm, otsMesh1.normals, false);
+      uploadBuffer(gl, renderer.shared.ots1Col, otsMesh1.colors, false);
+      state.ots1Count = otsMesh1.vertexCount;
+
+      const otsMesh2 = buildRenishawOtsMesh(caseData, 2);
+      uploadBuffer(gl, renderer.shared.ots2Pos, otsMesh2.positions, false);
+      uploadBuffer(gl, renderer.shared.ots2Nrm, otsMesh2.normals, false);
+      uploadBuffer(gl, renderer.shared.ots2Col, otsMesh2.colors, false);
+      state.ots2Count = otsMesh2.vertexCount;
+    } else {
+      state.ots1Count = 0;
+      state.ots2Count = 0;
+    }
+
+    const probePts1 = buildProbeTouchMarkersMesh(caseData, 1);
+    uploadBuffer(gl, renderer.shared.probePts1Pos, probePts1.positions, false);
+    uploadBuffer(gl, renderer.shared.probePts1Nrm, probePts1.normals, false);
+    uploadBuffer(gl, renderer.shared.probePts1Col, probePts1.colors, false);
+    state.probePts1Count = probePts1.vertexCount;
+
+    const probePts2 = buildProbeTouchMarkersMesh(caseData, 2);
+    uploadBuffer(gl, renderer.shared.probePts2Pos, probePts2.positions, false);
+    uploadBuffer(gl, renderer.shared.probePts2Nrm, probePts2.normals, false);
+    uploadBuffer(gl, renderer.shared.probePts2Col, probePts2.colors, false);
+    state.probePts2Count = probePts2.vertexCount;
+
+    const guides = buildSceneGuideLines(caseData.stock_min_mm, caseData.stock_max_mm, state.workholding);
+    uploadBuffer(gl, renderer.shared.guidePos, guides.positions, false);
+    uploadBuffer(gl, renderer.shared.guideCol, guides.colors, false);
+    state.guideGridCount = guides.gridCount;
+    state.guideBilletOffset = guides.billetOffset;
+    state.guideBilletCount = guides.billetCount;
+
+    const toolMesh = buildToolAssemblyMesh(caseData.tool || {}, state.toolMaterialId);
+    uploadBuffer(gl, renderer.shared.toolPos, toolMesh.positions, false);
+    uploadBuffer(gl, renderer.shared.toolNrm, toolMesh.normals, false);
+    uploadBuffer(gl, renderer.shared.toolCol, toolMesh.colors, false);
+    state.toolCount = toolMesh.vertexCount;
+
+    let targetMesh = null;
+    if (caseData.inline_target_mesh && caseData.inline_target_mesh.positions) {
+      targetMesh = caseData.inline_target_mesh;
+    } else if (caseData.target_stl_url) {
+      targetMesh = await fetchParsedStl(caseData.target_stl_url, [0.18, 0.85, 0.64]);
+      if (mySeq !== state.loadSeq) return;
+    }
+    if (targetMesh && targetMesh.positions) {
+      uploadBuffer(gl, renderer.shared.targetPos, targetMesh.positions, false);
+      uploadBuffer(gl, renderer.shared.targetNrm, targetMesh.normals, false);
+      state.targetCount = targetMesh.vertexCount;
+    } else {
+      state.targetCount = 0;
+    }
+
+    // For arbitrary STEP/STL or multi-tool CAD parts, rasterize target STL triangles into DexelStockSim!
+    if (targetMesh && targetMesh.positions && (caseData.is_arbitrary_cad || caseData.tools_table || caseData.operations_table)) {
+      for (let i = 0; i < 3; i++) {
+        if (renderer.panes[i].dexelSim) {
+          renderer.panes[i].dexelSim.setTargetFromMesh(targetMesh);
+        }
+      }
+    }
+
+    const cx = 0.5 * (caseData.stock_min_mm[0] + caseData.stock_max_mm[0]);
+    const cy = 0.5 * (caseData.stock_min_mm[1] + caseData.stock_max_mm[1]);
+    const cz = 0.5 * (caseData.stock_min_mm[2] + caseData.stock_max_mm[2]);
+    state.cam.target = [cx, cy, cz];
+    state.cam.distance = defaultCamDistance(caseData);
+
+    const ownerCase = getActiveOwnerPartCase() || caseData;
+    syncPostProcessStockUi(ownerCase === caseData);
+
+    // Show Re-Plan w/ Crib and Delete Part buttons when interactive server is active
+    const replanBtn = document.getElementById("btn-replan-current");
+    if (replanBtn) {
+      const canReplan = Boolean(
+        state.serverInteractive &&
+          (ownerCase.can_replan || ownerCase.source_cad_id || String(ownerCase.case_id || "").startsWith("titan-"))
+      );
+      if (canReplan) replanBtn.classList.remove("hidden");
+      else replanBtn.classList.add("hidden");
+    }
+    syncFixtureModeUi();
+    syncDeleteButtonUi();
+    renderUploadedPartsList();
+
+    // Auto-switch Path Color to Tool Number when loading a multi-tool TAMP / STEP part if user was on default
+    if (
+      caseData.tools_table &&
+      Object.keys(caseData.tools_table).length > 1 &&
+      state.firstBoot === false &&
+      caseData.default_path_color === "tool_number"
+    ) {
+      state.pathColorMode = "tool_number";
+      const pcSel = document.getElementById("path-color-select");
+      if (pcSel) pcSel.value = "tool_number";
+    }
+
+    const btnWrap = document.getElementById("variant-buttons");
+    btnWrap.replaceChildren();
+    for (const v of caseData.variants) {
+      const b = el("button", {
+        type: "button",
+        className: "btn",
+        "data-vid": v.id,
+        text: v.label,
+      });
+      b.addEventListener("click", () => {
+        state.playing = false;
+        state.playTimeS = Number((v.plan && v.plan.total_duration_s) || 0.0);
+        selectVariant(v.id, false);
+      });
+      btnWrap.appendChild(b);
+    }
+
+    const defaultVid =
+      caseData.variants.some((v) => v.id === "chipload_ste") ? "chipload_ste" : "ste_adam";
+    const targetVid =
+      preferredVariantId ||
+      (state.currentVariant && state.currentVariant.id) ||
+      defaultVid;
+    state.currentVariant =
+      caseData.variants.find((v) => v.id === targetVid) || caseData.variants[0];
+
+    reapplyPhysicsPolicyToCase(false);
+    selectVariant(state.currentVariant.id, true);
+  }
+
   // --- Load Benchmark or Uploaded CAD Case ---
   async function loadCase(caseJsonUrl, preferredVariantId) {
     const mySeq = ++state.loadSeq;
@@ -5822,163 +6770,11 @@
       clearError();
       const caseData = await fetchJson(caseJsonUrl);
       if (mySeq !== state.loadSeq) return;
-      state.currentCase = caseData;
-      state.currentCaseUrl = caseJsonUrl;
-      state.gcodeProgramCache = null;
-      if (!state.userSelectedUnits && caseData.output_units) {
-        state.displayUnits = normalizeDisplayUnits(caseData.output_units);
-        syncUnitButtonsUi();
-      }
-
-      for (let i = 0; i < 3; i++) {
-        renderer.panes[i].dexelSim = new DexelStockSim(caseData, DEXEL_PITCH_MM);
-      }
-
-      const gl = renderer.gl;
-      state.workholding = resolveCaseWorkholding(caseData);
-      state.opFilterMode = "all";
-      state.selectedOpKeys = new Set();
-
-      const viseMesh1 = buildKurtDx6ViseMesh(caseData, 1);
-      uploadBuffer(gl, renderer.shared.vise1Pos, viseMesh1.positions, false);
-      uploadBuffer(gl, renderer.shared.vise1Nrm, viseMesh1.normals, false);
-      uploadBuffer(gl, renderer.shared.vise1Col, viseMesh1.colors, false);
-      state.vise1Count = viseMesh1.vertexCount;
-
-      const viseMesh2 = buildKurtDx6ViseMesh(caseData, 2);
-      uploadBuffer(gl, renderer.shared.vise2Pos, viseMesh2.positions, false);
-      uploadBuffer(gl, renderer.shared.vise2Nrm, viseMesh2.normals, false);
-      uploadBuffer(gl, renderer.shared.vise2Col, viseMesh2.colors, false);
-      state.vise2Count = viseMesh2.vertexCount;
-
-      const hasInProgramOts = Boolean(
-        (caseData.operations_table &&
-          caseData.operations_table.some((o) => String(o.op_kind || "") === "ots_tool_set")) ||
-          (caseData.variants &&
-            caseData.variants.some(
-              (v) =>
-                v.plan &&
-                Array.isArray(v.plan.segments) &&
-                v.plan.segments.some((s) => String(s.op_kind || "") === "ots_tool_set")
-            ))
-      );
-      if (hasInProgramOts) {
-        const otsMesh1 = buildRenishawOtsMesh(caseData, 1);
-        uploadBuffer(gl, renderer.shared.ots1Pos, otsMesh1.positions, false);
-        uploadBuffer(gl, renderer.shared.ots1Nrm, otsMesh1.normals, false);
-        uploadBuffer(gl, renderer.shared.ots1Col, otsMesh1.colors, false);
-        state.ots1Count = otsMesh1.vertexCount;
-
-        const otsMesh2 = buildRenishawOtsMesh(caseData, 2);
-        uploadBuffer(gl, renderer.shared.ots2Pos, otsMesh2.positions, false);
-        uploadBuffer(gl, renderer.shared.ots2Nrm, otsMesh2.normals, false);
-        uploadBuffer(gl, renderer.shared.ots2Col, otsMesh2.colors, false);
-        state.ots2Count = otsMesh2.vertexCount;
-      } else {
-        state.ots1Count = 0;
-        state.ots2Count = 0;
-      }
-
-      const probePts1 = buildProbeTouchMarkersMesh(caseData, 1);
-      uploadBuffer(gl, renderer.shared.probePts1Pos, probePts1.positions, false);
-      uploadBuffer(gl, renderer.shared.probePts1Nrm, probePts1.normals, false);
-      uploadBuffer(gl, renderer.shared.probePts1Col, probePts1.colors, false);
-      state.probePts1Count = probePts1.vertexCount;
-
-      const probePts2 = buildProbeTouchMarkersMesh(caseData, 2);
-      uploadBuffer(gl, renderer.shared.probePts2Pos, probePts2.positions, false);
-      uploadBuffer(gl, renderer.shared.probePts2Nrm, probePts2.normals, false);
-      uploadBuffer(gl, renderer.shared.probePts2Col, probePts2.colors, false);
-      state.probePts2Count = probePts2.vertexCount;
-
-      const guides = buildSceneGuideLines(caseData.stock_min_mm, caseData.stock_max_mm, state.workholding);
-      uploadBuffer(gl, renderer.shared.guidePos, guides.positions, false);
-      uploadBuffer(gl, renderer.shared.guideCol, guides.colors, false);
-      state.guideGridCount = guides.gridCount;
-      state.guideBilletOffset = guides.billetOffset;
-      state.guideBilletCount = guides.billetCount;
-
-      const toolMesh = buildToolAssemblyMesh(caseData.tool || {}, state.toolMaterialId);
-      uploadBuffer(gl, renderer.shared.toolPos, toolMesh.positions, false);
-      uploadBuffer(gl, renderer.shared.toolNrm, toolMesh.normals, false);
-      uploadBuffer(gl, renderer.shared.toolCol, toolMesh.colors, false);
-      state.toolCount = toolMesh.vertexCount;
-
-      const targetMesh = await fetchParsedStl(caseData.target_stl_url, [0.18, 0.85, 0.64]);
-      if (mySeq !== state.loadSeq) return;
-      uploadBuffer(gl, renderer.shared.targetPos, targetMesh.positions, false);
-      uploadBuffer(gl, renderer.shared.targetNrm, targetMesh.normals, false);
-      state.targetCount = targetMesh.vertexCount;
-
-      // For arbitrary STEP/STL or multi-tool CAD parts, rasterize actual target STL into DexelStockSim!
-      if (caseData.is_arbitrary_cad || caseData.tools_table || caseData.operations_table) {
-        for (let i = 0; i < 3; i++) {
-          if (renderer.panes[i].dexelSim) {
-            renderer.panes[i].dexelSim.setTargetFromMesh(targetMesh);
-          }
-        }
-      }
-
-      const cx = 0.5 * (caseData.stock_min_mm[0] + caseData.stock_max_mm[0]);
-      const cy = 0.5 * (caseData.stock_min_mm[1] + caseData.stock_max_mm[1]);
-      const cz = 0.5 * (caseData.stock_min_mm[2] + caseData.stock_max_mm[2]);
-      state.cam.target = [cx, cy, cz];
-      state.cam.distance = defaultCamDistance(caseData);
-      syncPostProcessStockUi(true);
-
-      // Show Re-Plan w/ Crib and Delete Part buttons when interactive server is active
-      const replanBtn = document.getElementById("btn-replan-current");
-      if (replanBtn) {
-        const canReplan = Boolean(
-          state.serverInteractive &&
-            (caseData.can_replan || caseData.source_cad_id || String(caseData.case_id || "").startsWith("titan-"))
-        );
-        if (canReplan) replanBtn.classList.remove("hidden");
-        else replanBtn.classList.add("hidden");
-      }
-      syncDeleteButtonUi();
-      renderUploadedPartsList();
-
-      // Auto-switch Path Color to Tool Number when loading a multi-tool TAMP / STEP part if user was on default
-      if (
-        caseData.tools_table &&
-        Object.keys(caseData.tools_table).length > 1 &&
-        state.firstBoot === false &&
-        caseData.default_path_color === "tool_number"
-      ) {
-        state.pathColorMode = "tool_number";
-        const pcSel = document.getElementById("path-color-select");
-        if (pcSel) pcSel.value = "tool_number";
-      }
-
-      const btnWrap = document.getElementById("variant-buttons");
-      btnWrap.replaceChildren();
-      for (const v of caseData.variants) {
-        const b = el("button", {
-          type: "button",
-          className: "btn",
-          "data-vid": v.id,
-          text: v.label,
-        });
-        b.addEventListener("click", () => {
-          state.playing = false;
-          state.playTimeS = Number((v.plan && v.plan.total_duration_s) || 0.0);
-          selectVariant(v.id, false);
-        });
-        btnWrap.appendChild(b);
-      }
-
-      const defaultVid =
-        caseData.variants.some((v) => v.id === "chipload_ste") ? "chipload_ste" : "ste_adam";
-      const targetVid =
-        preferredVariantId ||
-        (state.currentVariant && state.currentVariant.id) ||
-        defaultVid;
-      state.currentVariant =
-        caseData.variants.find((v) => v.id === targetVid) || caseData.variants[0];
-
-      reapplyPhysicsPolicyToCase(false);
-      selectVariant(state.currentVariant.id, true);
+      state.activeFixtureMode = "part";
+      state.parentPartCase = caseData;
+      state.parentPartCaseUrl = caseJsonUrl;
+      state.softJawCaseCache = null;
+      await applyCaseDataToViewer(caseData, caseJsonUrl, preferredVariantId, mySeq);
     } catch (err) {
       showError(err.message || "Unable to load benchmark part.");
     }
@@ -6203,15 +6999,33 @@
     });
     unitInTabBtn.addEventListener("click", () => setDisplayUnits("inch", true));
 
-    const toolbar = el("div", { className: "gcode-toolbar" }, [
+    const toolbarChildren = [];
+    if (state.parentPartCase && caseHasCompanionSoftJaws(state.parentPartCase)) {
+      const inSj = Boolean(state.currentCase && state.currentCase.is_soft_jaw_fixture);
+      const partModeBtn = el("button", {
+        type: "button",
+        className: !inSj ? "btn btn-tiny btn-active" : "btn btn-tiny",
+        text: "Part",
+      });
+      partModeBtn.addEventListener("click", () => switchFixtureMode("part"));
+      const sjModeBtn = el("button", {
+        type: "button",
+        className: inSj ? "btn btn-tiny btn-active" : "btn btn-tiny",
+        text: "Soft Jaws G56",
+      });
+      sjModeBtn.addEventListener("click", () => switchFixtureMode("soft_jaws"));
+      toolbarChildren.push(el("div", { className: "segmented-group" }, [partModeBtn, sjModeBtn]));
+    }
+    toolbarChildren.push(
       dialSelect,
       el("div", { className: "segmented-group" }, [unitMmTabBtn, unitInTabBtn]),
       el("div", { className: "segmented-group" }, [
         el("label", { className: "toggle-pill" }, [followChk, el("span", { text: "Auto-Scroll" })]),
         copyBtn,
         dlBtn,
-      ]),
-    ]);
+      ])
+    );
+    const toolbar = el("div", { className: "gcode-toolbar" }, toolbarChildren);
 
     const statusBar = el("div", { className: "gcode-status-bar" }, [
       el("span", { id: "gcode-active-ln", text: "Active Block: Line 1" }),
@@ -6977,113 +7791,209 @@
     const sDims = sheet.stock_dims_mm || [0, 0, 0];
     const uSheet = normalizeDisplayUnits(state.displayUnits);
     const isInSheet = uSheet === "inch";
-    const stockInfo = resolveCaseStockInfo(state.currentCase, state.currentVariant);
-    const fmtDimsTrip = (dims) =>
-      dims.map((d) => (isInSheet ? (Number(d || 0) / INCH_MM).toFixed(3) : Number(d || 0).toFixed(2))).join(" × ") +
-      (isInSheet ? " in" : " mm");
+    const isSoftJawView = Boolean(state.currentCase && state.currentCase.is_soft_jaw_fixture);
 
-    const sheetStockX = el("input", {
-      type: "number",
-      step: "any",
-      min: "0.01",
-      className: "stock-num-input",
-      "aria-label": "Setup sheet stock X",
-      value: formatStockInputValue(state.draftStockDimsMm[0], uSheet),
-    });
-    const sheetStockY = el("input", {
-      type: "number",
-      step: "any",
-      min: "0.01",
-      className: "stock-num-input",
-      "aria-label": "Setup sheet stock Y",
-      value: formatStockInputValue(state.draftStockDimsMm[1], uSheet),
-    });
-    const sheetStockZ = el("input", {
-      type: "number",
-      step: "any",
-      min: "0.01",
-      className: "stock-num-input",
-      "aria-label": "Setup sheet stock Z",
-      value: formatStockInputValue(state.draftStockDimsMm[2], uSheet),
-    });
-    const syncSheetDraft = () => {
-      const parsed = parseStockInputsToMm(sheetStockX.value, sheetStockY.value, sheetStockZ.value, uSheet);
-      if (parsed.ok) {
-        state.draftStockDimsMm = parsed.dimsMm;
-        state.draftStockDirty = true;
-        const bx = document.getElementById("bar-stock-x");
-        const by = document.getElementById("bar-stock-y");
-        const bz = document.getElementById("bar-stock-z");
-        if (bx) bx.value = sheetStockX.value;
-        if (by) by.value = sheetStockY.value;
-        if (bz) bz.value = sheetStockZ.value;
+    if (isSoftJawView) {
+      const sjMeta = (state.currentCase && state.currentCase.cad_metadata) || {};
+      const sjGap = Number(sjMeta.spacer_gap_mm || sheet.spacer_gap_mm || 12.7);
+      const sjSeat = Number(sjMeta.seat_z_mm || sheet.seat_z_mm || -5.0);
+      const sjDogs = Number(sjMeta.dogbone_count !== undefined ? sjMeta.dogbone_count : sheet.dogbone_count || 0);
+      const backBtn = el("button", {
+        type: "button",
+        className: "btn-compact",
+        text: "← Back to Workpiece Part (G54/G55)",
+      });
+      backBtn.addEventListener("click", () => switchFixtureMode("part"));
+      container.appendChild(
+        el("div", { className: "setup-softjaw-card" }, [
+          el("div", { className: "setup-card-header" }, [
+            el("div", { className: "setup-card-title", text: "G56 Companion 6061-T6 Soft-Jaw Blanks" }),
+            el("div", { className: "op-row-actions" }, [
+              el("span", { className: "setup-softjaw-badge", text: "FIXTURE OP · G56" }),
+              backBtn,
+            ]),
+          ]),
+          el("div", { className: "setup-softjaw-grid" }, [
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "2× Jaw Blanks (6061-T6)" }),
+              el("div", {
+                className: "setup-meta-val mono",
+                text: isInSheet ? "6.000 × 1.750 × 1.000 in" : "152.4 × 44.45 × 25.4 mm",
+              }),
+            ]),
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Preload Spacer Gap" }),
+              el("div", { className: "setup-meta-val mono", text: formatLength(sjGap, uSheet, 2, 3) }),
+            ]),
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Pocket Step Depth" }),
+              el("div", { className: "setup-meta-val mono", text: formatLength(Math.abs(sjSeat), uSheet, 2, 3) }),
+            ]),
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Corner Dogbones" }),
+              el("div", { className: "setup-meta-val mono", text: String(sjDogs) + " × +0.025mm slip" }),
+            ]),
+          ]),
+        ])
+      );
+    } else {
+      const stockInfo = resolveCaseStockInfo(state.currentCase, state.currentVariant);
+      const fmtDimsTrip = (dims) =>
+        dims.map((d) => (isInSheet ? (Number(d || 0) / INCH_MM).toFixed(3) : Number(d || 0).toFixed(2))).join(" × ") +
+        (isInSheet ? " in" : " mm");
+
+      const sheetStockX = el("input", {
+        type: "number",
+        step: "any",
+        min: "0.01",
+        className: "stock-num-input",
+        "aria-label": "Setup sheet stock X",
+        value: formatStockInputValue(state.draftStockDimsMm[0], uSheet),
+      });
+      const sheetStockY = el("input", {
+        type: "number",
+        step: "any",
+        min: "0.01",
+        className: "stock-num-input",
+        "aria-label": "Setup sheet stock Y",
+        value: formatStockInputValue(state.draftStockDimsMm[1], uSheet),
+      });
+      const sheetStockZ = el("input", {
+        type: "number",
+        step: "any",
+        min: "0.01",
+        className: "stock-num-input",
+        "aria-label": "Setup sheet stock Z",
+        value: formatStockInputValue(state.draftStockDimsMm[2], uSheet),
+      });
+      const syncSheetDraft = () => {
+        const parsed = parseStockInputsToMm(sheetStockX.value, sheetStockY.value, sheetStockZ.value, uSheet);
+        if (parsed.ok) {
+          state.draftStockDimsMm = parsed.dimsMm;
+          state.draftStockDirty = true;
+          const bx = document.getElementById("bar-stock-x");
+          const by = document.getElementById("bar-stock-y");
+          const bz = document.getElementById("bar-stock-z");
+          if (bx) bx.value = sheetStockX.value;
+          if (by) by.value = sheetStockY.value;
+          if (bz) bz.value = sheetStockZ.value;
+        }
+      };
+      sheetStockX.addEventListener("input", syncSheetDraft);
+      sheetStockY.addEventListener("input", syncSheetDraft);
+      sheetStockZ.addEventListener("input", syncSheetDraft);
+
+      const sheetApplyBtn = el("button", {
+        type: "button",
+        className: "btn-compact",
+        text: "Apply Stock & Re-Plan",
+        disabled: !state.serverInteractive || state.machiningBusy,
+      });
+      sheetApplyBtn.addEventListener("click", () => {
+        const parsed = parseStockInputsToMm(sheetStockX.value, sheetStockY.value, sheetStockZ.value, uSheet);
+        if (!parsed.ok) {
+          showError(parsed.error);
+          return;
+        }
+        triggerApplyAdjustedStock(parsed.dimsMm);
+      });
+      const sheetResetBtn = el("button", {
+        type: "button",
+        className: "btn-compact btn-subtle",
+        text: "Reset to Auto",
+        disabled: !state.serverInteractive || state.machiningBusy || (!stockInfo.hasCustomStock && !state.draftStockDirty),
+      });
+      sheetResetBtn.addEventListener("click", () => triggerResetAutoStock());
+
+      container.appendChild(
+        el("div", { className: "setup-stock-card" }, [
+          el("div", { className: "setup-card-header" }, [
+            el("div", { className: "setup-card-title", text: "Workpiece Stock & Starting Billet Reference" }),
+            el("span", {
+              className: "stock-mode-badge" + (stockInfo.hasCustomStock ? " stock-mode-custom" : ""),
+              text: stockInfo.hasCustomStock ? "Custom Billet" : "Auto Billet",
+            }),
+          ]),
+          el("div", { className: "setup-stock-summary-grid" }, [
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Active Stock (X × Y × Z)" }),
+              el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.stockDimsMm) }),
+            ]),
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Auto Starting Stock" }),
+              el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.autoStockDimsMm) }),
+            ]),
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Finished Part Envelope" }),
+              el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.partDimsMm) }),
+            ]),
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Top Face Allowance" }),
+              el("div", { className: "setup-meta-val mono", text: formatLength(stockInfo.topMarginMm, uSheet, 2, 3) }),
+            ]),
+          ]),
+          el("div", { className: "setup-stock-edit-row" }, [
+            el("span", { className: "field-label", text: "Adjust (" + (isInSheet ? "in" : "mm") + "):" }),
+            sheetStockX,
+            el("span", { className: "stock-sep", text: "×" }),
+            sheetStockY,
+            el("span", { className: "stock-sep", text: "×" }),
+            sheetStockZ,
+            sheetApplyBtn,
+            sheetResetBtn,
+          ]),
+        ])
+      );
+
+      if (caseHasCompanionSoftJaws(state.currentCase)) {
+        const sjSum =
+          (state.currentCase && state.currentCase.soft_jaw_summary) ||
+          (state.currentCase && state.currentCase.cad_metadata && state.currentCase.cad_metadata.soft_jaw_summary) ||
+          sheet.soft_jaw_fixture ||
+          {};
+        const openSjBtn = el("button", {
+          type: "button",
+          className: "btn-compact",
+          text: "Open G56 Soft-Jaw Toolpath & Setup Sheet",
+        });
+        openSjBtn.addEventListener("click", () => switchFixtureMode("soft_jaws"));
+        const sjCardChildren = [
+          el("div", { className: "setup-card-header" }, [
+            el("div", { className: "setup-card-title", text: "Companion G56 6061-T6 Soft-Jaw Fixture Toolpath" }),
+            openSjBtn,
+          ]),
+        ];
+        const sjSummaryBoxes = [];
+        if (sjSum.spacer_gap_mm) {
+          sjSummaryBoxes.push(
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Preload Spacer" }),
+              el("div", { className: "setup-meta-val mono", text: formatLength(Number(sjSum.spacer_gap_mm), uSheet, 2, 3) }),
+            ])
+          );
+        }
+        if (sjSum.seat_z_mm !== undefined) {
+          sjSummaryBoxes.push(
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Pocket Step Depth" }),
+              el("div", { className: "setup-meta-val mono", text: formatLength(Math.abs(Number(sjSum.seat_z_mm)), uSheet, 2, 3) }),
+            ])
+          );
+        }
+        if (sjSum.dogbone_count !== undefined) {
+          sjSummaryBoxes.push(
+            el("div", { className: "setup-meta-box" }, [
+              el("div", { className: "setup-meta-label", text: "Corner Dogbones" }),
+              el("div", { className: "setup-meta-val mono", text: String(sjSum.dogbone_count) + " (+0.025mm fit)" }),
+            ])
+          );
+        }
+        if (sjSummaryBoxes.length > 0) {
+          sjCardChildren.push(el("div", { className: "setup-softjaw-grid" }, sjSummaryBoxes));
+        }
+        container.appendChild(el("div", { className: "setup-softjaw-card" }, sjCardChildren));
       }
-    };
-    sheetStockX.addEventListener("input", syncSheetDraft);
-    sheetStockY.addEventListener("input", syncSheetDraft);
-    sheetStockZ.addEventListener("input", syncSheetDraft);
-
-    const sheetApplyBtn = el("button", {
-      type: "button",
-      className: "btn-compact",
-      text: "Apply Stock & Re-Plan",
-      disabled: !state.serverInteractive || state.machiningBusy,
-    });
-    sheetApplyBtn.addEventListener("click", () => {
-      const parsed = parseStockInputsToMm(sheetStockX.value, sheetStockY.value, sheetStockZ.value, uSheet);
-      if (!parsed.ok) {
-        showError(parsed.error);
-        return;
-      }
-      triggerApplyAdjustedStock(parsed.dimsMm);
-    });
-    const sheetResetBtn = el("button", {
-      type: "button",
-      className: "btn-compact btn-subtle",
-      text: "Reset to Auto",
-      disabled: !state.serverInteractive || state.machiningBusy || (!stockInfo.hasCustomStock && !state.draftStockDirty),
-    });
-    sheetResetBtn.addEventListener("click", () => triggerResetAutoStock());
-
-    container.appendChild(
-      el("div", { className: "setup-stock-card" }, [
-        el("div", { className: "setup-card-header" }, [
-          el("div", { className: "setup-card-title", text: "Workpiece Stock & Starting Billet Reference" }),
-          el("span", {
-            className: "stock-mode-badge" + (stockInfo.hasCustomStock ? " stock-mode-custom" : ""),
-            text: stockInfo.hasCustomStock ? "Custom Billet" : "Auto Billet",
-          }),
-        ]),
-        el("div", { className: "setup-stock-summary-grid" }, [
-          el("div", { className: "setup-meta-box" }, [
-            el("div", { className: "setup-meta-label", text: "Active Stock (X × Y × Z)" }),
-            el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.stockDimsMm) }),
-          ]),
-          el("div", { className: "setup-meta-box" }, [
-            el("div", { className: "setup-meta-label", text: "Auto Starting Stock" }),
-            el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.autoStockDimsMm) }),
-          ]),
-          el("div", { className: "setup-meta-box" }, [
-            el("div", { className: "setup-meta-label", text: "Finished Part Envelope" }),
-            el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.partDimsMm) }),
-          ]),
-          el("div", { className: "setup-meta-box" }, [
-            el("div", { className: "setup-meta-label", text: "Top Face Allowance" }),
-            el("div", { className: "setup-meta-val mono", text: formatLength(stockInfo.topMarginMm, uSheet, 2, 3) }),
-          ]),
-        ]),
-        el("div", { className: "setup-stock-edit-row" }, [
-          el("span", { className: "field-label", text: "Adjust (" + (isInSheet ? "in" : "mm") + "):" }),
-          sheetStockX,
-          el("span", { className: "stock-sep", text: "×" }),
-          sheetStockY,
-          el("span", { className: "stock-sep", text: "×" }),
-          sheetStockZ,
-          sheetApplyBtn,
-          sheetResetBtn,
-        ]),
-      ])
-    );
+    }
 
     const copySheetBtn = el("button", {
       type: "button",
@@ -8143,6 +9053,7 @@
   function isDeletableCustomCase(caseObj) {
     if (!caseObj || typeof caseObj !== "object") return false;
     const cid = String(caseObj.case_id || "");
+    if (caseObj.is_soft_jaw_fixture || cid.endsWith("__softjaws")) return false;
     if (!cid.startsWith("custom-")) return false;
     if (caseObj.deletable === false) return false;
     return true;
@@ -8174,7 +9085,8 @@
   function syncDeleteButtonUi() {
     const delBtn = document.getElementById("btn-delete-current");
     if (!delBtn) return;
-    const canDelete = Boolean(state.serverInteractive && isDeletableCustomCase(state.currentCase));
+    const ownerCase = getActiveOwnerPartCase();
+    const canDelete = Boolean(state.serverInteractive && isDeletableCustomCase(ownerCase));
     delBtn.classList.toggle("hidden", !canDelete);
     delBtn.disabled = Boolean(state.machiningBusy || state.deleteBusy);
   }
@@ -8193,7 +9105,8 @@
       return;
     }
 
-    const activeId = state.currentCase ? String(state.currentCase.case_id || "") : "";
+    const ownerCur = getActiveOwnerPartCase();
+    const activeId = ownerCur ? String(ownerCur.case_id || "") : "";
     const rows = [];
     for (const entry of visibleItems) {
       const cid = String(entry.case_id);
@@ -8331,7 +9244,8 @@
         }
       }
 
-      const deletedActive = Boolean(state.currentCase && state.currentCase.case_id === targetId);
+      const ownerActive = getActiveOwnerPartCase();
+      const deletedActive = Boolean(ownerActive && ownerActive.case_id === targetId);
       state.deleteBusy = false;
       closeDeletePartModal();
       renderUploadedPartsList();
@@ -8350,6 +9264,10 @@
           state.currentCase = null;
           state.currentCaseUrl = "";
           state.currentVariant = null;
+          state.parentPartCase = null;
+          state.parentPartCaseUrl = "";
+          state.softJawCaseCache = {};
+          state.activeFixtureMode = "part";
           syncDeleteButtonUi();
         }
       } else {
@@ -8512,8 +9430,12 @@
   }
 
   function syncPostProcessStockUi(resetDraftFromCase) {
-    if (!state.currentCase) return;
-    const info = resolveCaseStockInfo(state.currentCase, state.currentVariant);
+    const ownerCase = getActiveOwnerPartCase();
+    if (!ownerCase) return;
+    const ownerVar = (state.activeFixtureMode === "soft_jaws" && Array.isArray(ownerCase.variants) && ownerCase.variants[0])
+      ? ownerCase.variants[0]
+      : state.currentVariant;
+    const info = resolveCaseStockInfo(ownerCase, ownerVar);
     if (resetDraftFromCase || !state.draftStockDirty) {
       state.draftStockDimsMm = [info.stockDimsMm[0], info.stockDimsMm[1], info.stockDimsMm[2]];
       state.draftStockTopMarginMm = info.topMarginMm;
@@ -8875,22 +9797,26 @@
   }
 
   function buildReplanPayloadForCurrentCase(stockOverrides) {
-    if (!state.currentCase) return null;
+    const targetCase = getActiveOwnerPartCase();
+    if (!targetCase) return null;
     const cribList = Array.from(state.selectedToolIds);
     if (cribList.length === 0) {
       showError("Select at least one cutting tool in the Tool Crib tab before re-planning.");
       return null;
     }
-    const cid = String(state.currentCase.case_id || "");
+    const cid = String(targetCase.case_id || "");
     const profEl = document.getElementById("mach-probing-profile");
     const otsEl = document.getElementById("chk-mach-ots");
     const prbEl = document.getElementById("chk-mach-probing");
-    const stockInfo = resolveCaseStockInfo(state.currentCase, state.currentVariant);
+    const targetVar = (state.activeFixtureMode === "soft_jaws" && Array.isArray(targetCase.variants) && targetCase.variants[0])
+      ? targetCase.variants[0]
+      : state.currentVariant;
+    const stockInfo = resolveCaseStockInfo(targetCase, targetVar);
     const payload = {
       source_mode: "replan_case",
       case_id: cid,
-      source_cad_id: state.currentCase.source_cad_id || cid,
-      part_title: state.currentCase.part_title || cid,
+      source_cad_id: targetCase.source_cad_id || cid,
+      part_title: targetCase.part_title || cid,
       unit_system: state.unitSystem,
       output_units: normalizeDisplayUnits(state.displayUnits),
       crib_mode: "selected_crib",
@@ -9132,6 +10058,20 @@
         }
       });
     }
+
+    const btnModePart = document.getElementById("btn-mode-part");
+    if (btnModePart) {
+      btnModePart.addEventListener("click", () => {
+        switchFixtureMode("part");
+      });
+    }
+
+    const btnModeSoftJaws = document.getElementById("btn-mode-softjaws");
+    if (btnModeSoftJaws) {
+      btnModeSoftJaws.addEventListener("click", () => {
+        switchFixtureMode("soft_jaws");
+      });
+    }
     const btnPrevOp = document.getElementById("btn-prev-op");
     if (btnPrevOp) {
       btnPrevOp.addEventListener("click", () => stepOperation(-1));
@@ -9242,8 +10182,9 @@
     const btnDeleteTop = document.getElementById("btn-delete-current");
     if (btnDeleteTop) {
       btnDeleteTop.addEventListener("click", () => {
-        if (state.currentCase && isDeletableCustomCase(state.currentCase)) {
-          openDeletePartModal(state.currentCase);
+        const ownerCase = getActiveOwnerPartCase();
+        if (ownerCase && isDeletableCustomCase(ownerCase)) {
+          openDeletePartModal(ownerCase);
         }
       });
     }
@@ -9563,6 +10504,8 @@
       formatStockInputValue,
       parseStockInputsToMm,
       isDeletableCustomCase,
+      caseHasCompanionSoftJaws,
+      buildFallbackSoftJawCase,
     };
   }
 

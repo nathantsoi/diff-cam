@@ -366,7 +366,7 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
                     opt_s = float(metrics.get("cycle_time_s") or 0.0)
                     opt_gain = float(metrics.get("cycle_time_reduction_pct") or 0.0)
 
-        return {
+        entry: Dict[str, Any] = {
             "case_id": cid,
             "part_title": str(doc.get("part_title") or cid),
             "family": str(doc.get("family") or "Custom CAD"),
@@ -384,6 +384,19 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
             "rustcnc_download_url": str(doc.get("rustcnc_download_url") or ""),
             "case_json_url": f"/data/cases/{cid}.json",
         }
+        if doc.get("has_soft_jaw_fixture"):
+            entry["has_soft_jaw_fixture"] = True
+            for sj_key in (
+                "soft_jaw_case_id",
+                "soft_jaw_case_json_url",
+                "soft_jaw_haas_nc_url",
+                "soft_jaw_haas_nc_mm_url",
+                "soft_jaw_haas_nc_inch_url",
+                "soft_jaw_summary",
+            ):
+                if doc.get(sj_key) is not None:
+                    entry[sj_key] = doc[sj_key]
+        return entry
 
     def _save_quarantine_index_unlocked(self) -> None:
         """Persist quarantined CAD mappings to a private 0o600 index outside quarantine_root."""
@@ -1192,10 +1205,11 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
 
         escaped_id = re.escape(case_id)
         mesh_re = re.compile(rf"^{escaped_id}_[A-Za-z0-9_-]+\.stl$")
-        haas_re = re.compile(rf"^O\d{{5}}_{escaped_id}(?:_(?:mm|in))?\.nc$")
+        haas_re = re.compile(rf"^O\d{{5}}_{escaped_id}(?:_softjaws)?(?:_(?:mm|in))?\.nc$")
 
         with srv.state_lock:
             case_json_path = safe_resolve_under(srv.sim_data_root, f"cases/{case_id}.json")
+            sj_case_json_path = safe_resolve_under(srv.sim_data_root, f"cases/{case_id}__softjaws.json")
             case_exists = (
                 (case_id in srv.dynamic_cases)
                 or (case_json_path.is_file() and not case_json_path.is_symlink())
@@ -1216,10 +1230,13 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                     source_cad_id = ""
 
             srv.dynamic_cases.pop(case_id, None)
+            srv.dynamic_cases.pop(f"{case_id}__softjaws", None)
             srv._sync_manifest_custom_case_unlocked(case_id, None)
 
             if case_json_path.is_file() and not case_json_path.is_symlink():
                 case_json_path.unlink(missing_ok=True)
+            if sj_case_json_path.is_file() and not sj_case_json_path.is_symlink():
+                sj_case_json_path.unlink(missing_ok=True)
             self._unlink_matching_files(safe_resolve_under(srv.sim_data_root, "meshes"), mesh_re)
             self._unlink_matching_files(srv.haas_root, haas_re)
             self._unlink_safe_file(srv.rustcnc_root, f"{case_id}.rustcnc")

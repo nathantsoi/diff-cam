@@ -1922,3 +1922,43 @@ body {
   color: var(--text-main);
   word-break: break-word;
 }
+
+.fixture-mode-group {
+  margin-right: 6px;
+  border-color: rgba(57, 197, 207, 0.38);
+}
+
+.vise-status-pill-g56 {
+  border-color: rgba(57, 197, 207, 0.55);
+  background: rgba(57, 197, 207, 0.16);
+  color: #76e3ea;
+}
+
+.setup-softjaw-card {
+  border: 1px solid rgba(57, 197, 207, 0.38);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: rgba(15, 29, 40, 0.62);
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-softjaw-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.setup-softjaw-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(57, 197, 207, 0.16);
+  border: 1px solid rgba(57, 197, 207, 0.45);
+  color: #76e3ea;
+}

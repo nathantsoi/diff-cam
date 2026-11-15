@@ -310,6 +310,8 @@ def format_multitool_program(
     stock_dims_mm: Tuple[float, float, float] = (100.0, 60.0, 20.0),
     work_to_machine: Optional[C.RigidTransform] = None,
     include_atc_pseudo_segments: bool = False,
+    soft_jaw_spacer_gap_mm: Optional[float] = None,
+    soft_jaw_clamp_axis: Optional[str] = None,
 ) -> PostedMultiToolProgram:
     """Compile a multi-tool, multi-setup CNC G-code program with exact 1-based line mapping."""
     from cam.gcode_parser import _mapped_arc_orientation
@@ -497,6 +499,8 @@ def format_multitool_program(
                 xyz_p=xyz_p,
                 feed_p=feed_p,
                 home_z_blocks=_home_z_retract_blocks(dialect_id),
+                probe_gap_mm=soft_jaw_spacer_gap_mm,
+                clamp_axis=soft_jaw_clamp_axis,
             )
         )
 
@@ -728,6 +732,8 @@ def format_multitool_program(
                     side_touch_z_mm=op_side_z,
                     machine_cfg=cfg,
                     xyz_p=xyz_p,
+                    probe_gap_mm=soft_jaw_spacer_gap_mm,
+                    clamp_axis=soft_jaw_clamp_axis,
                 )
             )
         elif is_ots_op:
@@ -787,6 +793,8 @@ def format_all_dialects_multitool(
     stock_dims_mm: Tuple[float, float, float] = (100.0, 60.0, 20.0),
     work_to_machine: Optional[C.RigidTransform] = None,
     include_atc_pseudo_segments: bool = False,
+    soft_jaw_spacer_gap_mm: Optional[float] = None,
+    soft_jaw_clamp_axis: Optional[str] = None,
 ) -> Dict[str, PostedMultiToolProgram]:
     """Post ``ops`` across all six supported CNC controller dialects."""
     return {
@@ -803,6 +811,8 @@ def format_all_dialects_multitool(
             stock_dims_mm=stock_dims_mm,
             work_to_machine=work_to_machine,
             include_atc_pseudo_segments=include_atc_pseudo_segments,
+            soft_jaw_spacer_gap_mm=soft_jaw_spacer_gap_mm,
+            soft_jaw_clamp_axis=soft_jaw_clamp_axis,
         )
         for d in SUPPORTED_MULTI_DIALECTS
     }

@@ -1262,7 +1262,11 @@ def test_delete_uploaded_part_lifecycle_persistence_and_security(tmp_path: Path)
         meshes_dir = srv.sim_data_root / "meshes"
         manifest_file = srv.sim_data_root / "manifest.json"
         assert case_json.is_file()
-        assert len(list(meshes_dir.glob(f"{cid}_*.stl"))) == 4
+        part_stls = [p for p in meshes_dir.glob(f"{cid}_*.stl") if not p.name.startswith(f"{cid}__softjaws_")]
+        sj_stls = list(meshes_dir.glob(f"{cid}__softjaws_*.stl"))
+        assert len(part_stls) == 4
+        assert len(sj_stls) == 4
+        assert (srv.sim_data_root / "cases" / f"{cid}__softjaws.json").is_file()
         assert len(list(srv.haas_root.glob(f"O*_{cid}*.nc"))) >= 1
         assert any(c["case_id"] == cid for c in json.loads(manifest_file.read_text(encoding="utf-8"))["cases"])
     finally:
@@ -1283,7 +1287,11 @@ def test_delete_uploaded_part_lifecycle_persistence_and_security(tmp_path: Path)
     th2.start()
     try:
         cookie2, csrf2, sess2 = _get_session_and_csrf(port2)
-        assert any(c["case_id"] == cid and c.get("deletable") is True for c in sess2["dynamic_cases"])
+        assert any(
+            c["case_id"] == cid and c.get("deletable") is True and c.get("has_soft_jaw_fixture") is True
+            for c in sess2["dynamic_cases"]
+        )
+        assert not any(c["case_id"].endswith("__softjaws") for c in sess2["dynamic_cases"])
 
         # Re-plan across server restart to prove .quarantine_index.json restored source CAD mapping
         st_re, res_re = _post_json(
@@ -1312,6 +1320,7 @@ def test_delete_uploaded_part_lifecycle_persistence_and_security(tmp_path: Path)
         assert res_del["dynamic_cases"] == []
 
         assert not (srv2.sim_data_root / "cases" / f"{cid}.json").exists()
+        assert not (srv2.sim_data_root / "cases" / f"{cid}__softjaws.json").exists()
         assert list((srv2.sim_data_root / "meshes").glob(f"{cid}_*.stl")) == []
         assert list(srv2.haas_root.glob(f"O*_{cid}*.nc")) == []
         assert list(srv2.quarantine_root.iterdir()) == []
@@ -1383,6 +1392,117 @@ def test_delete_uploaded_part_lifecycle_persistence_and_security(tmp_path: Path)
             text=True,
         )
         assert proc.returncode == 0
+
+
+def test_soft_jaw_companion_fixture_toolpath_and_cleanup(tmp_path: Path) -> None:
+    import numpy as np
+
+    step_path = EXAMPLE_PARTS_DIR / "Titan-M1.step"
+
+    res_single = execute_tamp_pipeline(
+        step_path,
+        part_id="titan-single",
+        unit_system="inches",
+        setup_mode="single_op1",
+        opt_iters_per_op=3,
+    )
+    assert res_single.soft_jaw_result is None
+    assert res_single.cad_metadata.get("soft_jaw_summary") is None
+
+    res_dual = execute_tamp_pipeline(
+        step_path,
+        part_id="titan-dual",
+        title="TITAN-1M Dual",
+        program_number=2001,
+        unit_system="inches",
+        setup_mode="dual_op1_op2",
+        output_units="inch",
+        opt_iters_per_op=4,
+    )
+    sj = res_dual.soft_jaw_result
+    assert sj is not None
+    assert sj.part_id == "titan-dual__softjaws"
+    assert sj.stock_material_id == "al_6061_t6"
+    assert sj.features.is_soft_jaw_fixture is True
+    assert sj.safety_pass is True
+    assert sj.rapid_collision is False
+    assert sj.holder_collision is False
+    assert sj.vise_collision is False
+    assert sj.gouge_volume_mm3 <= 8.0
+
+    assert all(op.work_offset == "G56" and op.setup_index == 1 for op in sj.operations)
+    assert sj.operations[0].op_kind == "wips_probe"
+    assert sj.operations[0].tool_number == 99
+    assert {"levelset_rough", "contour_finish"}.issubset({op.op_kind for op in sj.operations})
+
+    assert "G56" in sj.haas_ngc_program
+    assert "P9812" in sj.haas_ngc_program
+    assert "S3." in sj.haas_ngc_program
+
+    for unit_key in ("mm", "inch"):
+        unit_dialects = sj.gcode_by_units[unit_key]
+        for dialect in SUPPORTED_MULTI_DIALECTS:
+            assert dialect in unit_dialects
+            txt = unit_dialects[dialect]["text"]
+            assert any(tok in txt for tok in ("G56", "G506", "Q339=+3", "$P_UIFR[3]"))
+    assert "G21" in sj.gcode_by_units["mm"]["haas_ngc"]["text"]
+    assert "G20" in sj.gcode_by_units["inch"]["haas_ngc"]["text"]
+
+    assert sj.setup_sheet["setups"][0]["work_offset"] == "G56"
+    assert {"GAP_NEG", "GAP_POS"}.issubset(
+        {tp["id"] for tp in sj.setup_sheet["setups"][0]["touch_points_mm"]}
+    )
+
+    bundle_dir = tmp_path / "sj_bundle"
+    case_doc, manifest_doc = export_tamp_result_to_viewer_bundle(
+        res_dual,
+        bundle_dir,
+        program_number=2001,
+        split_name="tamp",
+    )
+    assert case_doc["has_soft_jaw_fixture"] is True
+    assert manifest_doc["has_soft_jaw_fixture"] is True
+    assert case_doc["soft_jaw_case_id"] == "titan-dual__softjaws"
+
+    sj_json = json.loads(
+        (bundle_dir / "simulator_viewer" / "cases" / "titan-dual__softjaws.json").read_text(encoding="utf-8")
+    )
+    assert sj_json["is_soft_jaw_fixture"] is True
+    assert sj_json["deletable"] is False
+    assert sj_json["can_replan"] is False
+    assert len(sj_json["stock_boxes_mm"]) == 2
+    assert sj_json["spacer_box_mm"] is not None
+
+    haas_dir = bundle_dir / "haas_ngc_packets"
+    for fname in (
+        "O02101_titan-dual_softjaws.nc",
+        "O02101_titan-dual_softjaws_mm.nc",
+        "O02101_titan-dual_softjaws_in.nc",
+    ):
+        assert (haas_dir / fname).is_file(), f"Missing soft-jaw packet {fname}"
+
+    meshes_dir = bundle_dir / "simulator_viewer" / "meshes"
+    for stl_path in (
+        meshes_dir / "titan-dual__softjaws_target.stl",
+        meshes_dir / "titan-dual__softjaws_chipload_ste_stock.stl",
+    ):
+        stl_bytes = stl_path.read_bytes()
+        assert len(stl_bytes) >= 84
+        count = int.from_bytes(stl_bytes[80:84], byteorder="little", signed=False)
+        assert count > 0
+        assert len(stl_bytes) == 84 + 50 * count
+        stl_dtype = np.dtype([("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attr", "<u2")])
+        recs = np.frombuffer(stl_bytes, dtype=stl_dtype, count=count, offset=84)
+        verts = np.round(recs["vertices"], 4)
+        directed_edges = set()
+        for tri in verts:
+            for i in range(3):
+                u = tuple(tri[i].tolist())
+                v = tuple(tri[(i + 1) % 3].tolist())
+                directed_edges.add((u, v))
+        for u, v in directed_edges:
+            assert (v, u) in directed_edges
+
 
 
 

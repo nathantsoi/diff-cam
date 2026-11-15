@@ -404,6 +404,116 @@ def build_wcs_probe_motion_plan(
     )
 
 
+def build_soft_jaw_wcs_probe_motion_plan(
+    *,
+    jaw_width_mm: float = 152.4,
+    jaw_thickness_mm: float = 25.4,
+    jaw_height_mm: float = 44.45,
+    spacer_gap_mm: float = 19.05,
+    spacer_top_z_mm: float = -19.05,
+    clamp_axis: str = "Y",
+    spec: Optional[SpindleProbeSpec] = None,
+    stylus_radius_mm: Optional[float] = None,
+    z_top_datum_mm: float = 0.0,
+    rapid_mm_s: float = 100.0,
+    provenance: str = "diffcam:wips_r_omp40_2_softjaws",
+) -> C.MotionPlan:
+    """Synthesize a 5-point G56 spindle probe MotionPlan on preloaded 6061 soft-jaw blanks.
+
+    Probes top Z0 on the stationary/fixed jaw away from the twin 1/2"-13 SHCS
+    counterbores, probes the outer perpendicular jaw web across ``jaw_width_mm``,
+    and probes the opposing inner jaw faces across ``spacer_gap_mm`` above the
+    preload spacer block to set ``G56`` XYZ centered on the preload gap.
+    """
+    sp = spec or SpindleProbeSpec()
+    r_styl = float(stylus_radius_mm) if stylus_radius_mm is not None else 0.5 * float(sp.stylus_diameter_mm)
+    r_styl = max(0.5, r_styl)
+    ax = "X" if str(clamp_axis or "Y").strip().upper() == "X" else "Y"
+    half_gap = 0.5 * max(2.0 * r_styl + 2.0, float(spacer_gap_mm))
+    half_u = 0.5 * float(jaw_width_mm)
+    # Fixed jaw spans V in [-(half_gap + jaw_thickness_mm), -half_gap] along clamping axis
+    v_fixed_mid = -(half_gap + 0.5 * float(jaw_thickness_mm))
+
+    def _uv_to_xy(u: float, v: float) -> Tuple[float, float]:
+        return (v, u) if ax == "X" else (u, v)
+
+    z_safe = max(float(sp.z_safe_mm), float(z_top_datum_mm) + 6.0)
+    z_side = compute_safe_side_touch_z_mm(
+        z_top_datum_mm=z_top_datum_mm,
+        side_touch_depth_mm=min(float(sp.side_touch_depth_mm), 4.0),
+        jaw_top_z_mm=float(spacer_top_z_mm),
+        stock_min_z_mm=-abs(float(jaw_height_mm)),
+    )
+    clear_u = r_styl + max(2.5, float(sp.radial_clearance_mm))
+    touch_outer_u = r_styl + 0.02
+    gap_touch_v = max(0.05, half_gap - (r_styl + 0.02))
+    feed_s = max(2.0, float(sp.touch_feed_mm_s))
+
+    z_fx, z_fy = _uv_to_xy(0.0, v_fixed_mid)
+    segs: List[C.Segment] = []
+    cur = (z_fx, z_fy, z_safe)
+    sid = 0
+
+    def _push(pt: Tuple[float, float, float], kind: C.SegmentKind, feed: Optional[float]) -> None:
+        nonlocal cur, sid
+        dist = math.dist(cur, pt)
+        if dist <= 1e-6:
+            return
+        spd = rapid_mm_s if kind == C.SegmentKind.RAPID or feed is None else feed
+        segs.append(
+            C.Segment(
+                id=f"psj{sid:04d}",
+                kind=kind,
+                start_mm=cur,
+                end_mm=pt,
+                feed_mm_s=None if kind == C.SegmentKind.RAPID else round(float(spd), 4),
+                duration_s=dist / max(spd, 1e-6),
+            )
+        )
+        cur = pt
+        sid += 1
+
+    # 1. Top Z0 datum touch at fixed-jaw midpoint (U = 0 avoids bolt counterbores at U = +-49.21 mm)
+    _push((z_fx, z_fy, float(z_top_datum_mm) + 4.0), C.SegmentKind.RAPID, None)
+    _push((z_fx, z_fy, float(z_top_datum_mm) + 0.02), C.SegmentKind.FEED, feed_s)
+    _push((z_fx, z_fy, z_safe), C.SegmentKind.RAPID, None)
+
+    # 2. Outer perpendicular web (-U, +U) across the 6.000 in (152.4 mm) fixed jaw
+    for a_uv, t_uv in (
+        ((-half_u - clear_u, v_fixed_mid), (-half_u - touch_outer_u, v_fixed_mid)),
+        ((half_u + clear_u, v_fixed_mid), (half_u + touch_outer_u, v_fixed_mid)),
+    ):
+        ax_x, ax_y = _uv_to_xy(*a_uv)
+        tx_x, tx_y = _uv_to_xy(*t_uv)
+        _push((ax_x, ax_y, z_safe), C.SegmentKind.RAPID, None)
+        _push((ax_x, ax_y, z_side), C.SegmentKind.RAPID, None)
+        _push((tx_x, tx_y, z_side), C.SegmentKind.FEED, feed_s)
+        _push((ax_x, ax_y, z_side), C.SegmentKind.FEED, feed_s)
+        _push((ax_x, ax_y, z_safe), C.SegmentKind.RAPID, None)
+
+    # 3. Inner preload-gap slot probing (-V fixed inner face, +V movable inner face)
+    gap_cx, gap_cy = _uv_to_xy(0.0, 0.0)
+    gx_neg, gy_neg = _uv_to_xy(0.0, -gap_touch_v)
+    gx_pos, gy_pos = _uv_to_xy(0.0, gap_touch_v)
+    _push((gap_cx, gap_cy, z_safe), C.SegmentKind.RAPID, None)
+    _push((gap_cx, gap_cy, z_side), C.SegmentKind.RAPID, None)
+    _push((gx_neg, gy_neg, z_side), C.SegmentKind.FEED, feed_s)
+    _push((gap_cx, gap_cy, z_side), C.SegmentKind.FEED, feed_s)
+    _push((gx_pos, gy_pos, z_side), C.SegmentKind.FEED, feed_s)
+    _push((gap_cx, gap_cy, z_side), C.SegmentKind.FEED, feed_s)
+    _push((gap_cx, gap_cy, z_safe), C.SegmentKind.RAPID, None)
+
+    durs = C.blended_segment_durations(segs, rapid_mm_s, 150.0)
+    segs = [dataclasses.replace(s, duration_s=float(d)) for s, d in zip(segs, durs)]
+    return C.MotionPlan(
+        frame=C.Frame.MACHINE,
+        timing_rule=C.TimingRule.BLENDED_ACCEL_BOUNDED,
+        initial_state=C.MachineState(position_mm=(z_fx, z_fy, z_safe), frame=C.Frame.MACHINE),
+        segments=tuple(segs),
+        provenance=provenance,
+    )
+
+
 def _wcs_codes(work_offset: str) -> Tuple[int, int]:
     """Return ``(haas_w_code, iso_s_index)`` for ``work_offset`` (e.g. ``G54`` -> ``(54, 1)``)."""
     cleaned = str(work_offset).strip().upper()
@@ -473,6 +583,8 @@ class ProbingDriver(ABC):
         side_touch_z_mm: float,
         machine_cfg: MachineConfig,
         xyz_p: int,
+        probe_gap_mm: Optional[float] = None,
+        clamp_axis: Optional[str] = None,
     ) -> List[str]:
         """Emit WCS offset update + spindle-probe deactivation lines at the end of a probe op."""
 
@@ -489,6 +601,8 @@ class ProbingDriver(ABC):
         xyz_p: int,
         feed_p: int,
         home_z_blocks: Sequence[str],
+        probe_gap_mm: Optional[float] = None,
+        clamp_axis: Optional[str] = None,
     ) -> List[str]:
         """Emit a self-contained WCS spindle-probe block sequence (when not represented as an op)."""
         sp = config.spindle_probe
@@ -530,6 +644,8 @@ class ProbingDriver(ABC):
                 side_touch_z_mm=side_touch_z_mm,
                 machine_cfg=machine_cfg,
                 xyz_p=xyz_p,
+                probe_gap_mm=probe_gap_mm,
+                clamp_axis=clamp_axis,
             )
         )
         out.extend(home_z_blocks)
@@ -709,6 +825,8 @@ class HaasWipsRDriver(ProbingDriver):
         side_touch_z_mm: float,
         machine_cfg: MachineConfig,
         xyz_p: int,
+        probe_gap_mm: Optional[float] = None,
+        clamp_axis: Optional[str] = None,
     ) -> List[str]:
         sp = config.spindle_probe
         w_num, p_idx = _wcs_codes(work_offset)
@@ -718,6 +836,30 @@ class HaasWipsRDriver(ProbingDriver):
         q_out = fmt_real(float(len_out(max(2.0, sp.overtravel_mm), machine_cfg)), xyz_p, force_decimal=True)
         r_out = fmt_real(float(len_out(max(2.0, sp.radial_clearance_mm), machine_cfg)), xyz_p, force_decimal=True)
         stage_note = "POST-FLIP " if setup_index >= 2 else ""
+
+        if probe_gap_mm is not None and float(probe_gap_mm) > 0.0:
+            ax = "X" if str(clamp_axis or "Y").strip().upper() == "X" else "Y"
+            u_ax = "Y" if ax == "X" else "X"
+            u_span_out = sy_out if ax == "X" else sx_out
+            gap_out = fmt_real(float(len_out(float(probe_gap_mm), machine_cfg)), xyz_p, force_decimal=True)
+            if dialect_id == "rs274":
+                return [
+                    f"G10 L20 P{fmt_int(p_idx, name='P')} X0.0 Y0.0 Z0.0 "
+                    f"({sanitize_comment(f'OMP40-2 SET {work_offset} SOFT-JAW GAP DATUM')})"
+                ]
+            lines_gap = [
+                f"G65 P9811 Z0.0 Q{q_out} S{p_idx}. "
+                f"({sanitize_comment(f'OMP40-2 SET {work_offset} FIXED SOFT-JAW TOP Z0 DATUM')})",
+                f"G65 P9812 {u_ax}{u_span_out} Z{z_side_out} Q{q_out} R{r_out} S{p_idx}. "
+                f"({sanitize_comment(f'OMP40-2 SET {work_offset} SOFT-JAW {u_ax} WEB CENTER')})",
+                f"G65 P9812 {ax}{gap_out} Q{q_out} S{p_idx}. "
+                f"({sanitize_comment(f'OMP40-2 SET {work_offset} PRELOAD GAP {ax} SLOT CENTER')})",
+            ]
+            if dialect_id == "haas_ngc":
+                lines_gap.append("G65 P9833 (WIPS-R OMP40-2 OPTICAL PROBE OFF)")
+            else:
+                lines_gap.append("G65 P9833 (OMP40-2 PROBE OFF)")
+            return lines_gap
 
         if dialect_id == "rs274":
             return [
@@ -855,6 +997,7 @@ def build_setup_sheet(
     output_units: str = "mm",
     auto_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
     has_custom_stock: bool = False,
+    soft_jaw_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a complete operator Setup Sheet & Per-Tool OTS schedule for the webapp."""
     unit_norm = "inch" if str(output_units).lower() in {"in", "inch", "inches", "imperial", "g20"} else "mm"
@@ -1016,7 +1159,72 @@ def build_setup_sheet(
             }
         )
 
-    # Assemble per-tool schedule (OMP40-2 T99 first when probing is enabled, then T1..Tn in numeric order)
+    tools_schedule = _build_tools_schedule(
+        drv=drv,
+        cfg=cfg,
+        sp=sp,
+        primary_dialect=primary_dialect,
+        unit_norm=unit_norm,
+        tools_table=tools_table,
+        operations_table=operations_table,
+    )
+
+    return {
+        "schema": "diffcam-setup-sheet/1",
+        "part_id": part_id,
+        "part_title": part_title,
+        "program_number": int(program_number),
+        "stock_material_id": stock_material_id,
+        "primary_dialect": primary_dialect,
+        "output_units": unit_norm,
+        "probing_enabled": bool(cfg.enabled),
+        "probe_after_flip": bool(cfg.enabled and cfg.probe_after_flip and has_op2),
+        "ots_enabled": bool(cfg.enabled and cfg.enable_tool_setter),
+        "probe_tools_in_program": bool(cfg.enabled and cfg.enable_tool_setter and cfg.probe_tools_in_program),
+        "probe_package": {
+            "profile_id": drv.profile_id,
+            "package_label": drv.package_label,
+            "package_url": drv.package_url,
+            "spindle_probe": asdict(sp),
+            "tool_setter": asdict(ts),
+        },
+        "ots_position": compute_ots_table_position_mm(
+            stock_min_mm,
+            stock_max_mm,
+            workholding,
+            setup_index=1,
+            stylus_disc_diameter_mm=ts.stylus_disc_diameter_mm,
+        ),
+        "stock_dims_mm": [lx, ly, lz],
+        "auto_stock_dims_mm": (
+            [round(float(d), 3) for d in auto_stock_dims_mm]
+            if auto_stock_dims_mm is not None
+            else [lx, ly, lz]
+        ),
+        "has_custom_stock": bool(has_custom_stock),
+        "stock_min_mm": [round(float(v), 3) for v in stock_min_mm],
+        "stock_max_mm": [round(float(v), 3) for v in stock_max_mm],
+        "part_dims_mm": [px, py, pz],
+        "part_min_mm": [round(float(v), 3) for v in part_min_mm],
+        "part_max_mm": [round(float(v), 3) for v in part_max_mm],
+        "has_op2_flip": has_op2,
+        "soft_jaw_fixture": soft_jaw_summary,
+        "setups": setups_out,
+        "tools_schedule": tools_schedule,
+    }
+
+
+def _build_tools_schedule(
+    *,
+    drv: ProbingDriver,
+    cfg: ProbingConfig,
+    sp: SpindleProbeSpec,
+    primary_dialect: str,
+    unit_norm: str,
+    tools_table: Dict[str, Dict[str, Any]],
+    operations_table: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Assemble sorted per-tool calibration schedule for operator Setup Sheets."""
     ops_by_tnum: Dict[int, List[str]] = {}
     for op in operations_table:
         tn = int(op.get("tool_number") or 1)
@@ -1078,17 +1286,146 @@ def build_setup_sheet(
                 "used_in_ops": ops_by_tnum.get(tn, []),
             }
         )
+    return tools_schedule
+
+
+def build_soft_jaw_setup_sheet(
+    *,
+    part_id: str,
+    part_title: str,
+    target_part_id: str,
+    target_part_title: str,
+    program_number: int,
+    primary_dialect: str,
+    jaw_width_mm: float,
+    jaw_height_mm: float,
+    jaw_thickness_mm: float,
+    spacer_gap_mm: float,
+    spacer_top_z_mm: float,
+    seat_z_mm: float,
+    clamp_axis: str,
+    dogbone_count: int,
+    clearance_per_side_mm: float,
+    workholding: Dict[str, Any],
+    tools_table: Dict[str, Dict[str, Any]],
+    operations_table: Sequence[Dict[str, Any]],
+    probing_config: Optional[ProbingConfig] = None,
+    output_units: str = "mm",
+) -> Dict[str, Any]:
+    """Build an operator Setup Sheet for machining companion G56 Kurt DX6 6061-T6 soft jaws."""
+    unit_norm = "inch" if str(output_units).lower() in {"in", "inch", "inches", "imperial", "g20"} else "mm"
+    cfg = probing_config if probing_config is not None else make_probing_config(enabled=True)
+    drv = get_probing_driver(cfg.profile_id)
+    sp = cfg.spindle_probe
+    ts = cfg.tool_setter
+
+    ax = "X" if str(clamp_axis or "Y").strip().upper() == "X" else "Y"
+    half_gap = 0.5 * float(spacer_gap_mm)
+    half_u = 0.5 * float(jaw_width_mm)
+    total_v = float(spacer_gap_mm) + 2.0 * float(jaw_thickness_mm)
+    v_fixed_mid = -(half_gap + 0.5 * float(jaw_thickness_mm))
+    r_styl = 0.5 * float(sp.stylus_diameter_mm)
+    z_side = compute_safe_side_touch_z_mm(0.0, min(float(sp.side_touch_depth_mm), 4.0), spacer_top_z_mm, -jaw_height_mm)
+
+    def _uv_to_xy(u: float, v: float) -> Tuple[float, float]:
+        return (v, u) if ax == "X" else (u, v)
+
+    z_fx, z_fy = _uv_to_xy(0.0, v_fixed_mid)
+    u_neg_x, u_neg_y = _uv_to_xy(-half_u - r_styl, v_fixed_mid)
+    u_pos_x, u_pos_y = _uv_to_xy(half_u + r_styl, v_fixed_mid)
+    gap_neg_x, gap_neg_y = _uv_to_xy(0.0, -max(0.05, half_gap - r_styl))
+    gap_pos_x, gap_pos_y = _uv_to_xy(0.0, max(0.05, half_gap - r_styl))
+    u_axis_lbl = "Y" if ax == "X" else "X"
+
+    stock_min_mm = (
+        (-(half_gap + jaw_thickness_mm), -half_u, -jaw_height_mm)
+        if ax == "X"
+        else (-half_u, -(half_gap + jaw_thickness_mm), -jaw_height_mm)
+    )
+    stock_max_mm = (
+        ((half_gap + jaw_thickness_mm), half_u, 0.0)
+        if ax == "X"
+        else (half_u, (half_gap + jaw_thickness_mm), 0.0)
+    )
+    lx = round(stock_max_mm[0] - stock_min_mm[0], 3)
+    ly = round(stock_max_mm[1] - stock_min_mm[1], 3)
+    lz = round(jaw_height_mm, 3)
+
+    checklist_mm = [
+        f"Bolt twin 152.4 × 44.45 × 25.4 mm (6.000 × 1.750 × 1.000 in) 6061-T6 soft-jaw blanks to the Kurt DX6 carriers using 1/2\"-13 SHCS at 98.43 mm (3.875 in) centers (heads recessed below Z -13.5 mm).",
+        f"Seat a precision {spacer_gap_mm:.2f} mm ({spacer_gap_mm / INCH_MM:.3f} in) steel spacer/parallel on the vise bed (spacer top at Z = {spacer_top_z_mm:.2f} mm, clearing the Z = {seat_z_mm:.2f} mm stepped jaw pocket) and torque Kurt DX6 jaws inward onto the spacer to remove leadscrew backlash.",
+        f"Verify calibrated T{sp.tool_number} OMP40-2 probe and handle-jog tip +{sp.pre_position_z_mm:g} mm above fixed jaw midpoint (X={z_fx:.1f}, Y={z_fy:.1f}); seed rough G56.",
+        f"Press Cycle Start: G56 probes fixed-jaw top Z0, {u_axis_lbl} outer web ({jaw_width_mm:.1f} mm), and {ax} preload gap centerline ({spacer_gap_mm:.2f} mm), then machines contoured Op2 seating pockets ({dogbone_count} corner dogbone reliefs, {clearance_per_side_mm:.3f} mm slip fit per side).",
+    ]
+    checklist_in = [
+        f"Bolt twin 6.000 × 1.750 × 1.000 in (152.4 × 44.45 × 25.4 mm) 6061-T6 soft-jaw blanks to the Kurt DX6 carriers using 1/2\"-13 SHCS at 3.875 in centers (heads recessed below Z -0.531 in).",
+        f"Seat a precision {spacer_gap_mm / INCH_MM:.3f} in ({spacer_gap_mm:.2f} mm) steel spacer/parallel on the vise bed (spacer top at Z = {spacer_top_z_mm / INCH_MM:.3f} in, clearing the Z = {seat_z_mm / INCH_MM:.3f} in stepped jaw pocket) and torque Kurt DX6 jaws inward onto the spacer to remove leadscrew backlash.",
+        f"Verify calibrated T{sp.tool_number} OMP40-2 probe and handle-jog tip +{sp.pre_position_z_mm / INCH_MM:.2f} in above fixed jaw midpoint (X={z_fx / INCH_MM:.3f}, Y={z_fy / INCH_MM:.3f} in); seed rough G56.",
+        f"Press Cycle Start: G56 probes fixed-jaw top Z0, {u_axis_lbl} outer web ({jaw_width_mm / INCH_MM:.3f} in), and {ax} preload gap centerline ({spacer_gap_mm / INCH_MM:.3f} in), then machines contoured Op2 seating pockets ({dogbone_count} corner dogbone reliefs, {clearance_per_side_mm / INCH_MM:.4f} in slip fit per side).",
+    ]
+
+    setups_out = [
+        {
+            "setup_index": 1,
+            "work_offset": "G56",
+            "stage_badge": "PRELOAD SOFT-JAW MILLING · G56",
+            "title": f"Fixture Op (G56) — Kurt DX6 6061-T6 Contoured Soft Jaws for {target_part_title}",
+            "vise_configuration": f"Kurt DX6 Twin 6061-T6 Soft-Jaw Blanks + {spacer_gap_mm:.2f} mm Preload Spacer ({ax}-Clamp)",
+            "clamping_axis": ax,
+            "jaw_opening_mm": round(spacer_gap_mm, 3),
+            "grip_z_mm": round(abs(seat_z_mm), 3),
+            "seat_z_mm": round(seat_z_mm, 3),
+            "spacer_top_z_mm": round(spacer_top_z_mm, 3),
+            "jaw_top_z_mm": 0.0,
+            "fixed_jaw_reference": f"Stationary carrier jaw preloaded against {spacer_gap_mm:.2f} mm bed spacer; G56 XY0 centered in spacer gap, Z0 at unmachined blank top.",
+            "wcs_datum_description": f"Top of Raw Soft-Jaw Blanks (Z = 0.000) Centered on {spacer_gap_mm:.2f} mm Preload Gap ({ax}=0) & Jaw Centerline ({u_axis_lbl}=0)",
+            "probe_start_xyz_mm": [round(z_fx, 3), round(z_fy, 3), round(float(sp.pre_position_z_mm), 2)],
+            "probe_start_xyz_in": [
+                round(z_fx / INCH_MM, 4),
+                round(z_fy / INCH_MM, 4),
+                round(float(sp.pre_position_z_mm) / INCH_MM, 4),
+            ],
+            "xy_jog_tolerance_mm": round(float(sp.xy_jog_tolerance_mm), 2),
+            "z_jog_tolerance_mm": round(float(sp.z_jog_tolerance_mm), 2),
+            "probed_span_xy_mm": [round(total_v if ax == "X" else jaw_width_mm, 2), round(jaw_width_mm if ax == "X" else total_v, 2)],
+            "side_touch_z_mm": round(z_side, 3),
+            "radial_clearance_mm": round(float(sp.radial_clearance_mm), 2),
+            "touch_points_mm": [
+                {"id": "Z_TOP", "label": "1. Fixed Jaw Top Z0", "xyz_mm": [round(z_fx, 3), round(z_fy, 3), 0.0]},
+                {"id": f"{u_axis_lbl}_NEG", "label": f"2. -{u_axis_lbl} Fixed Jaw End", "xyz_mm": [round(u_neg_x, 3), round(u_neg_y, 3), round(z_side, 3)]},
+                {"id": f"{u_axis_lbl}_POS", "label": f"3. +{u_axis_lbl} Fixed Jaw End", "xyz_mm": [round(u_pos_x, 3), round(u_pos_y, 3), round(z_side, 3)]},
+                {"id": "GAP_NEG", "label": f"4. Fixed Jaw Inner Face (-{ax})", "xyz_mm": [round(gap_neg_x, 3), round(gap_neg_y, 3), round(z_side, 3)]},
+                {"id": "GAP_POS", "label": f"5. Movable Jaw Inner Face (+{ax})", "xyz_mm": [round(gap_pos_x, 3), round(gap_pos_y, 3), round(z_side, 3)]},
+            ],
+            "checklist": checklist_in if unit_norm == "inch" else checklist_mm,
+            "checklist_mm": checklist_mm,
+            "checklist_in": checklist_in,
+        }
+    ]
+
+    tools_schedule = _build_tools_schedule(
+        drv=drv,
+        cfg=cfg,
+        sp=sp,
+        primary_dialect=primary_dialect,
+        unit_norm=unit_norm,
+        tools_table=tools_table,
+        operations_table=operations_table,
+    )
 
     return {
         "schema": "diffcam-setup-sheet/1",
         "part_id": part_id,
         "part_title": part_title,
+        "is_soft_jaw_fixture": True,
+        "target_part_id": target_part_id,
+        "target_part_title": target_part_title,
         "program_number": int(program_number),
-        "stock_material_id": stock_material_id,
+        "stock_material_id": "al_6061_t6",
         "primary_dialect": primary_dialect,
         "output_units": unit_norm,
         "probing_enabled": bool(cfg.enabled),
-        "probe_after_flip": bool(cfg.enabled and cfg.probe_after_flip and has_op2),
+        "probe_after_flip": False,
         "ots_enabled": bool(cfg.enabled and cfg.enable_tool_setter),
         "probe_tools_in_program": bool(cfg.enabled and cfg.enable_tool_setter and cfg.probe_tools_in_program),
         "probe_package": {
@@ -1106,18 +1443,18 @@ def build_setup_sheet(
             stylus_disc_diameter_mm=ts.stylus_disc_diameter_mm,
         ),
         "stock_dims_mm": [lx, ly, lz],
-        "auto_stock_dims_mm": (
-            [round(float(d), 3) for d in auto_stock_dims_mm]
-            if auto_stock_dims_mm is not None
-            else [lx, ly, lz]
-        ),
-        "has_custom_stock": bool(has_custom_stock),
+        "auto_stock_dims_mm": [lx, ly, lz],
+        "has_custom_stock": False,
         "stock_min_mm": [round(float(v), 3) for v in stock_min_mm],
         "stock_max_mm": [round(float(v), 3) for v in stock_max_mm],
-        "part_dims_mm": [px, py, pz],
-        "part_min_mm": [round(float(v), 3) for v in part_min_mm],
-        "part_max_mm": [round(float(v), 3) for v in part_max_mm],
-        "has_op2_flip": has_op2,
+        "part_dims_mm": [lx, ly, round(abs(seat_z_mm), 3)],
+        "part_min_mm": [round(float(v), 3) for v in stock_min_mm],
+        "part_max_mm": [round(float(v), 3) for v in stock_max_mm],
+        "has_op2_flip": False,
+        "spacer_gap_mm": round(float(spacer_gap_mm), 3),
+        "spacer_top_z_mm": round(float(spacer_top_z_mm), 3),
+        "seat_z_mm": round(float(seat_z_mm), 3),
+        "dogbone_count": int(dogbone_count),
         "setups": setups_out,
         "tools_schedule": tools_schedule,
     }
@@ -1139,6 +1476,8 @@ __all__ = [
     "ToolSettingInput",
     "build_ots_tool_setting_motion_plan",
     "build_setup_sheet",
+    "build_soft_jaw_setup_sheet",
+    "build_soft_jaw_wcs_probe_motion_plan",
     "build_wcs_probe_motion_plan",
     "classify_ots_tool_mode",
     "compute_ots_table_position_mm",

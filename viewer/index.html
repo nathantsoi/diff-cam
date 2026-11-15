@@ -59,6 +59,7 @@
           <a id="dl-rustcnc" class="btn btn-accent" href="#" download="part.rustcnc">RustCNC (.rustcnc)</a>
           <a id="dl-camotics" class="btn btn-secondary" href="#" download="part.camotics">CAMotics (.camotics)</a>
           <a id="dl-nc" class="btn btn-secondary" href="#" download="part.nc">G-Code (.nc)</a>
+          <a id="dl-softjaws-nc" class="btn btn-secondary hidden" href="#" download="softjaws_g56.nc" title="Download companion G56 6061-T6 soft-jaw fixture G-code (.nc)">Soft Jaws G56 (.nc)</a>
         </div>
       </div>
     </div>
@@ -174,6 +175,10 @@
 
       <div id="op-bar" class="op-bar" role="region" aria-label="Multi-operation filter and workholding">
         <div class="op-bar-actions">
+          <div id="fixture-mode-group" class="segmented-group fixture-mode-group hidden" role="group" aria-label="Switch between Workpiece Part and Companion G56 Soft-Jaw Fixture">
+            <button type="button" id="btn-mode-part" class="btn btn-tiny btn-active" title="Simulate and inspect G54/G55 workpiece machining">Part (G54/G55)</button>
+            <button type="button" id="btn-mode-softjaws" class="btn btn-tiny" title="Simulate and inspect companion G56 6061-T6 contoured soft-jaw machining">Soft Jaws (G56)</button>
+          </div>
           <span class="op-bar-label">Ops</span>
           <button type="button" id="btn-ops-all" class="btn btn-tiny btn-active" title="Show all planned operations">All Ops</button>
           <button type="button" id="btn-ops-g54" class="btn btn-tiny hidden" title="Filter to Setup 1 (G54 Hard Jaws)">G54</button>
