@@ -41,7 +41,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy.ndimage import binary_fill_holes, distance_transform_edt, label as nd_label, map_coordinates
+from scipy.ndimage import (
+    binary_fill_holes,
+    distance_transform_edt,
+    label as nd_label,
+    map_coordinates,
+    maximum_filter1d,
+)
 
 from algorithms.chipload_opt import (
     ChiploadSpec,
@@ -423,7 +429,7 @@ KURT_DX6_BOLT_CBORE_RADIUS_MM = 9.5    # 0.374 in SHCS head counterbore clearanc
 KURT_DX6_BOLT_SAFE_Z_MM = -13.5        # Maximum Z (G56 top = 0) of recessed 1/2"-13 SHCS heads
 KURT_DX6_SPACER_HEIGHT_MM = 25.4       # 1.000 in preload spacer height standing on vise bed (-44.45 -> -19.05 mm)
 STANDARD_SOFT_JAW_SPACERS_MM: Tuple[float, ...] = (
-    12.7, 15.875, 16.0, 19.05, 20.0, 25.0, 25.4, 30.0, 31.75, 38.1, 40.0, 44.45,
+    9.525, 10.0, 12.7, 15.875, 16.0, 19.05, 20.0, 25.0, 25.4, 30.0, 31.75, 38.1, 40.0, 44.45,
     50.0, 50.8, 60.0, 63.5, 70.0, 76.2, 80.0, 88.9, 90.0, 100.0, 101.6, 114.3,
     120.0, 127.0, 140.0, 152.4, 160.0, 177.8, 180.0, 203.2, 228.6,
 )
@@ -3990,24 +3996,29 @@ class SoftJawCavitySpec:
     z_ipw_init_mm: np.ndarray
     stock_boxes_mm: Tuple[Tuple[Tuple[float, float, float], Tuple[float, float, float]], ...]
     spacer_box_mm: Tuple[Tuple[float, float, float], Tuple[float, float, float]]
+    inward_relief_mm: float = 0.0
 
 
 def _select_soft_jaw_spacer_gap_mm(
     part_v_span_mm: float,
     clearance_per_side_mm: float = 0.025,
+    *,
+    profile_v_span_p25_mm: Optional[float] = None,
+    max_abs_v_mm: Optional[float] = None,
 ) -> float:
-    """Pick a standard precision parallel/spacer width so soft-jaw bite fits in [3.5, 11.5] mm."""
-    span_eff = float(part_v_span_mm) + 2.0 * float(clearance_per_side_mm)
-    valid = [
-        g for g in STANDARD_SOFT_JAW_SPACERS_MM if 3.5 <= 0.5 * (span_eff - g) <= 11.5
-    ]
+    """Pick a standard precision parallel/spacer width wrapping contoured body profiles while keeping >= 5.5 mm rear jaw wall."""
+    v_abs_max = float(max_abs_v_mm) if max_abs_v_mm is not None else 0.5 * float(part_v_span_mm)
+    span_p25 = float(profile_v_span_p25_mm) if profile_v_span_p25_mm is not None else float(part_v_span_mm)
+    jaw_t = float(KURT_DX6_SOFT_JAW_THICKNESS_MM)
+    min_gap_wall = max(9.525, 2.0 * (v_abs_max + float(clearance_per_side_mm) + 1.2 - (jaw_t - 5.5)))
+    if min_gap_wall > 228.6:
+        return float(min(KURT_DX6_MAX_OPENING_STD_MM, round(2.0 * v_abs_max - 11.0, 2)))
+    max_gap_bite = max(min_gap_wall, 2.0 * v_abs_max - 3.0)
+    target_gap = max(min_gap_wall, min(span_p25 - 5.5, 2.0 * v_abs_max - 7.0))
+    valid = [g for g in STANDARD_SOFT_JAW_SPACERS_MM if min_gap_wall - 1e-6 <= g <= max_gap_bite + 1e-6]
     if valid:
-        return float(min(valid, key=lambda g: abs(0.5 * (span_eff - g) - 7.5)))
-    if span_eff < 19.7:
-        return 12.7
-    if span_eff > 251.6:
-        return float(min(KURT_DX6_MAX_OPENING_STD_MM, round(span_eff - 15.0, 2)))
-    return float(min(STANDARD_SOFT_JAW_SPACERS_MM, key=lambda g: abs(0.5 * (span_eff - g) - 7.5)))
+        return float(min(valid, key=lambda g: abs(g - target_gap)))
+    return float(min(STANDARD_SOFT_JAW_SPACERS_MM, key=lambda g: abs(g - target_gap)))
 
 
 def _segment_dist_to_point_2d(
@@ -4029,7 +4040,7 @@ def synthesize_soft_jaw_cavity_geometry(
     clearance_per_side_mm: float = 0.025,
     pitch_mm: float = 0.5,
 ) -> SoftJawCavitySpec:
-    """Extract flipped Op2 contour footprint, preload spacer gap, and sharp-corner dogbones."""
+    """Extract flipped Op2 contour footprint, preload spacer gap, inward-curve relief, and sharp-corner dogbones."""
     s2_wh = (workholding_spec.get("setups") or {}).get("2") or {}
     clamp_axis = (
         "X"
@@ -4039,14 +4050,19 @@ def synthesize_soft_jaw_cavity_geometry(
 
     sz0 = float(features.stock_min_mm[2])
     sz1 = float(features.stock_max_mm[2])
-    z_flip_sum = sz0 + sz1
-    jaw_top_op2 = float(s2_wh.get("jaw_top_z_mm", -3.2))
-    z_g54_jaw_top = z_flip_sum - jaw_top_op2
-
-    non_through = features.z_target_grid_mm > (sz0 + 1e-3)
-    raw_op1 = non_through & (features.z_target_grid_mm >= z_g54_jaw_top - 0.20)
+    pmin_z = float(features.part_min_mm[2])
+    pmax_z = float(features.part_max_mm[2])
+    if (pmin_z - sz0) > 0.15:
+        raw_op1 = features.z_target_grid_mm > (pmin_z + 0.05)
+    else:
+        z_flip_sum = sz0 + sz1
+        jaw_top_op2 = float(s2_wh.get("jaw_top_z_mm", -3.2))
+        z_g54_jaw_top = z_flip_sum - jaw_top_op2
+        raw_op1 = (features.z_target_grid_mm > (sz0 + 1e-3)) & (
+            features.z_target_grid_mm >= z_g54_jaw_top - 0.20
+        )
     if int(np.count_nonzero(raw_op1)) < 16:
-        raw_op1 = non_through
+        raw_op1 = features.z_target_grid_mm > (sz0 + 1e-3)
 
     # Flip 180 deg around X -> y_g55 = -y_g54 (flip column order along Y)
     fp_g55 = raw_op1[:, ::-1]
@@ -4073,22 +4089,62 @@ def synthesize_soft_jaw_cavity_geometry(
     part_v_span = part_x_span if clamp_axis == "X" else part_y_span
     part_u_span = part_y_span if clamp_axis == "X" else part_x_span
 
-    spacer_gap_mm = _select_soft_jaw_spacer_gap_mm(part_v_span, clearance_per_side_mm)
-    bite_per_jaw_mm = round(max(1.5, 0.5 * (part_v_span + 2.0 * clearance_per_side_mm - spacer_gap_mm)), 3)
-
     jaw_w = float(KURT_DX6_JAW_WIDTH_MM)
     jaw_h = float(KURT_DX6_JAW_HEIGHT_MM)
     jaw_t = float(KURT_DX6_SOFT_JAW_THICKNESS_MM)
-    half_gap = 0.5 * spacer_gap_mm
     half_u = 0.5 * jaw_w
+    p_step = float(pitch_mm)
 
+    # Sample 1D V-monotone clamping envelope [vmin_u(u), vmax_u(u)] across jaw width U
+    u_half_n = int(math.ceil((half_u + 3.5) / p_step))
+    us_1d = np.arange(-u_half_n, u_half_n + 1, dtype=np.float64) * p_step
+    v_half_probe = int(math.ceil((0.5 * part_v_span + 4.0) / p_step))
+    vs_1d = np.arange(-v_half_probe, v_half_probe + 1, dtype=np.float64) * p_step
+    gu_p, gv_p = np.meshgrid(us_1d, vs_1d, indexing="ij")
+    gx_p, gy_p = (gv_p, gu_p) if clamp_axis == "X" else (gu_p, gv_p)
+    dx_src = float(features.xs_mm[1] - features.xs_mm[0]) if len(features.xs_mm) > 1 else p_step
+    dy_src = float(ys_g55[1] - ys_g55[0]) if len(ys_g55) > 1 else p_step
+    ix_p = np.clip(np.round((gx_p + cx_fp - float(features.xs_mm[0])) / dx_src).astype(int), 0, len(features.xs_mm) - 1)
+    iy_p = np.clip(np.round((gy_p + cy_fp - float(ys_g55[0])) / dy_src).astype(int), 0, len(ys_g55) - 1)
+    in_b = (
+        (gx_p + cx_fp >= float(features.xs_mm[0]) - 0.5 * dx_src)
+        & (gx_p + cx_fp <= float(features.xs_mm[-1]) + 0.5 * dx_src)
+        & (gy_p + cy_fp >= float(ys_g55[0]) - 0.5 * dy_src)
+        & (gy_p + cy_fp <= float(ys_g55[-1]) + 0.5 * dy_src)
+    )
+    occ_uv = in_b & fp_filled[ix_p, iy_p]
+    has_u = np.any(occ_uv, axis=1)
+    u_idx = np.where(has_u)[0]
+
+    if len(u_idx) >= 2:
+        vmin_u = np.array([float(vs_1d[np.where(occ_uv[i])[0][0]]) for i in u_idx], dtype=np.float64)
+        vmax_u = np.array([float(vs_1d[np.where(occ_uv[i])[0][-1]]) for i in u_idx], dtype=np.float64)
+        spans_u = np.maximum(0.0, vmax_u - vmin_u)
+        v_abs_max = max(float(np.max(np.abs(vmin_u))), float(np.max(np.abs(vmax_u))))
+        span_p25 = float(np.percentile(spans_u, 25))
+    else:
+        v_abs_max = 0.5 * part_v_span
+        span_p25 = part_v_span
+        vmin_u = np.array([-0.5 * part_v_span], dtype=np.float64)
+        vmax_u = np.array([0.5 * part_v_span], dtype=np.float64)
+
+    spacer_gap_mm = _select_soft_jaw_spacer_gap_mm(
+        part_v_span,
+        clearance_per_side_mm,
+        profile_v_span_p25_mm=span_p25,
+        max_abs_v_mm=v_abs_max,
+    )
+    half_gap = 0.5 * spacer_gap_mm
+    bite_per_jaw_mm = round(max(1.5, v_abs_max + float(clearance_per_side_mm) - half_gap), 3)
+
+    part_z_span = max(2.0, pmax_z - pmin_z)
     desired_bite_z = float(s2_wh.get("grip_z_mm", 4.5))
-    pocket_depth_mm = round(min(11.5, max(3.5, desired_bite_z)), 3)
+    min_depth_z = min(3.5, max(2.0, part_z_span - 1.5))
+    pocket_depth_mm = round(min(11.5, max(min_depth_z, desired_bite_z)), 3)
     seat_z_mm = round(-pocket_depth_mm, 3)
     spacer_top_z_mm = round(-jaw_h + KURT_DX6_SPACER_HEIGHT_MM, 3)  # -19.05 mm
 
     border_pad_mm = 3.5
-    p_step = float(pitch_mm)
     x_lim = (half_gap + jaw_t + border_pad_mm) if clamp_axis == "X" else (half_u + border_pad_mm)
     y_lim = (half_u + border_pad_mm) if clamp_axis == "X" else (half_gap + jaw_t + border_pad_mm)
     nx_half = int(math.ceil(x_lim / p_step))
@@ -4106,40 +4162,75 @@ def synthesize_soft_jaw_cavity_geometry(
         )
     )
 
-    # Resample centered Op2 part footprint onto uniform G56 soft-jaw grid
-    dx_src = float(features.xs_mm[1] - features.xs_mm[0]) if len(features.xs_mm) > 1 else p_step
-    dy_src = float(ys_g55[1] - ys_g55[0]) if len(ys_g55) > 1 else p_step
-    idx_x = (gx + cx_fp - float(features.xs_mm[0])) / dx_src
-    idx_y = (gy + cy_fp - float(ys_g55[0])) / dy_src
-    fp_interp = map_coordinates(fp_filled.astype(np.float64), [idx_x, idx_y], order=1, mode="constant", cval=0.0)
-    fp_grid = fp_interp >= 0.5
+    # Watershed inward-curve clamping relief + steep-flank U-clearance
+    max_inward_relief = 0.0
+    if len(u_idx) >= 2:
+        pref_top = np.maximum.accumulate(vmax_u)
+        suff_top = np.maximum.accumulate(vmax_u[::-1])[::-1]
+        inward_top = np.maximum(0.0, np.minimum(pref_top, suff_top) - vmax_u)
 
-    if np.any(fp_grid) and np.any(~fp_grid):
-        sdf_fp = 0.5 * p_step * (distance_transform_edt(~fp_grid) - distance_transform_edt(fp_grid))
-        pocket_base = sdf_fp <= float(clearance_per_side_mm)
+        pref_bot = np.minimum.accumulate(vmin_u)
+        suff_bot = np.minimum.accumulate(vmin_u[::-1])[::-1]
+        inward_bot = np.maximum(0.0, vmin_u - np.maximum(pref_bot, suff_bot))
+
+        slope_top = np.abs(np.gradient(vmax_u, p_step)) if len(vmax_u) >= 3 else np.zeros_like(vmax_u)
+        slope_bot = np.abs(np.gradient(vmin_u, p_step)) if len(vmin_u) >= 3 else np.zeros_like(vmin_u)
+        dil_top = maximum_filter1d(vmax_u, size=3, mode="nearest")
+        dil_bot = -maximum_filter1d(-vmin_u, size=3, mode="nearest")
+        dil_inw_top = maximum_filter1d(vmax_u, size=5, mode="nearest")
+        dil_inw_bot = -maximum_filter1d(-vmin_u, size=5, mode="nearest")
+
+        w_slp_top = np.clip((slope_top - 0.55) / 0.70, 0.0, 1.0)
+        w_slp_bot = np.clip((slope_bot - 0.55) / 0.70, 0.0, 1.0)
+        w_inw_top = np.clip((inward_top - 0.10) / 0.35, 0.0, 1.0)
+        w_inw_bot = np.clip((inward_bot - 0.10) / 0.35, 0.0, 1.0)
+
+        extra_top = w_inw_top * np.minimum(1.5, 0.55 + 0.25 * inward_top)
+        extra_bot = w_inw_bot * np.minimum(1.5, 0.55 + 0.25 * inward_bot)
+        max_inward_relief = float(max(np.max(extra_top), np.max(extra_bot)))
+
+        v_cut_top = vmax_u + w_slp_top * (dil_top - vmax_u) + w_inw_top * 0.5 * (dil_inw_top - vmax_u) + extra_top
+        v_cut_bot = vmin_u + w_slp_bot * (dil_bot - vmin_u) + w_inw_bot * 0.5 * (dil_inw_bot - vmin_u) - extra_bot
+
+        top_1d = np.full(len(us_1d), -1e9, dtype=np.float64)
+        bot_1d = np.full(len(us_1d), +1e9, dtype=np.float64)
+        top_1d[u_idx] = v_cut_top
+        bot_1d[u_idx] = v_cut_bot
+        ui_grid = np.clip(np.round((u_grid - us_1d[0]) / p_step).astype(int), 0, len(us_1d) - 1)
+        occ_1d = has_u[ui_grid]
+        vhull_2d = occ_1d & (v_grid >= bot_1d[ui_grid] - 1e-6) & (v_grid <= top_1d[ui_grid] + 1e-6)
     else:
-        pocket_base = fp_grid.copy()
+        vhull_2d = (np.abs(u_grid) <= 0.5 * part_u_span) & (np.abs(v_grid) <= 0.5 * part_v_span)
 
-    # Connect opposing fixed/movable jaw pockets seamlessly across the central preload air gap
-    half_u_cov = min(half_u + border_pad_mm, 0.5 * part_u_span + clearance_per_side_mm)
-    gap_bridge = (np.abs(u_grid) <= half_u_cov + 0.1) & (np.abs(v_grid) <= half_gap + 0.35)
-    pocket_base = pocket_base | gap_bridge
+    if np.any(vhull_2d) and np.any(~vhull_2d):
+        sdf_vh = 0.5 * p_step * (distance_transform_edt(~vhull_2d) - distance_transform_edt(vhull_2d))
+        pocket_base = sdf_vh <= float(clearance_per_side_mm)
+    else:
+        pocket_base = vhull_2d.copy()
+
+    # Smooth/bridge narrow inward notches so protruding jaw tongues keep convex radius >= r_nose_min
+    r_fin = max(1.0, float(finishing_radius_mm))
+    r_nose_min = max(1.6, min(2.8, 0.75 * r_fin))
+    if np.any(pocket_base) and np.any(~pocket_base):
+        dil = (distance_transform_edt(~pocket_base) * p_step) <= r_nose_min
+        if np.any(~dil):
+            pocket_closed = (distance_transform_edt(dil) * p_step) > (r_nose_min - 0.5 * p_step)
+            pocket_base = pocket_base | pocket_closed
 
     # If part is wider than 6.000 in jaws along U, open pocket cleanly past +/-U blank ends
     if part_u_span + 2.0 * clearance_per_side_mm >= jaw_w - 0.2:
         open_u_ends = (np.abs(u_grid) >= half_u - 0.5) & (
-            np.abs(v_grid) <= 0.5 * part_v_span + clearance_per_side_mm
+            np.abs(v_grid) <= v_abs_max + clearance_per_side_mm
         )
         pocket_base = pocket_base | open_u_ends
 
-    # Clip pocket inside safe backing thickness (preserve >= 6.0 mm rear aluminum wall per jaw)
-    max_v_cut = half_gap + jaw_t - 6.0
+    # Clip pocket inside safe backing thickness (preserve >= 5.5 mm rear aluminum wall per jaw)
+    max_v_cut = half_gap + jaw_t - 5.5
     pocket_base = pocket_base & (np.abs(v_grid) <= max_v_cut + 1e-6)
     if part_u_span + 2.0 * clearance_per_side_mm < jaw_w - 0.2:
         pocket_base = pocket_base & (np.abs(u_grid) <= half_u + 1e-6)
 
     # Corner dogbone reliefs where finishing cutter radius cannot reach sharp part corners
-    r_fin = max(1.0, float(finishing_radius_mm))
     jaw_wall = jaw_mask_2d & (~pocket_base)
     if np.any(jaw_wall):
         reachable_centers = (distance_transform_edt(~jaw_wall) * p_step) >= (r_fin - 0.08)
@@ -4220,6 +4311,7 @@ def synthesize_soft_jaw_cavity_geometry(
         z_ipw_init_mm=z_ipw_init_mm,
         stock_boxes_mm=stock_boxes,
         spacer_box_mm=spacer_box,
+        inward_relief_mm=round(max_inward_relief, 3),
     )
 
 
@@ -4410,7 +4502,21 @@ def plan_and_execute_soft_jaw_fixture(
 
     reach_mills = [t for t in all_mills if max(t.flute_length_mm, t.stickout_mm) >= 12.0] or all_mills
     fin_pool = [t for t in reach_mills if 3.0 <= t.diameter_mm <= 8.2] or [reach_mills[0]]
-    t_finish = fin_pool[0] if len(fin_pool) == 1 else fin_pool[min(len(fin_pool) - 1, 1)]
+    s2_wh_pre = (workholding_spec.get("setups") or {}).get("2") or {}
+    clamp_pre = (
+        "X"
+        if str(s2_wh_pre.get("clamping_axis") or workholding_spec.get("clamping_axis") or "Y").strip().upper() == "X"
+        else "Y"
+    )
+    p_v_est = (
+        float(part_features.part_max_mm[0] - part_features.part_min_mm[0])
+        if clamp_pre == "X"
+        else float(part_features.part_max_mm[1] - part_features.part_min_mm[1])
+    )
+    if p_v_est < 48.0:
+        t_finish = fin_pool[0]
+    else:
+        t_finish = fin_pool[0] if len(fin_pool) == 1 else fin_pool[min(len(fin_pool) - 1, 1)]
 
     cavity = synthesize_soft_jaw_cavity_geometry(
         part_features,
@@ -5029,6 +5135,7 @@ def plan_and_execute_soft_jaw_fixture(
         "spacer_top_z_mm": cavity.spacer_top_z_mm,
         "seat_z_mm": cavity.seat_z_mm,
         "bite_per_jaw_mm": cavity.bite_per_jaw_mm,
+        "inward_relief_mm": cavity.inward_relief_mm,
         "dogbone_count": len(cavity.dogbone_centers_xy_mm),
         "dogbone_radius_mm": cavity.dogbone_radius_mm,
     }
@@ -6002,6 +6109,7 @@ def execute_tamp_pipeline(
             "spacer_top_z_mm": sj_meta.get("spacer_top_z_mm"),
             "seat_z_mm": sj_meta.get("seat_z_mm"),
             "bite_per_jaw_mm": sj_meta.get("bite_per_jaw_mm"),
+            "inward_relief_mm": float(sj_meta.get("inward_relief_mm", 0.0)),
             "dogbone_count": int(sj_meta.get("dogbone_count", 0)),
             "clearance_per_side_mm": 0.025,
             "opt_cycle_time_s": round(float(soft_jaw_res.opt_chipload_total_time_s), 2),

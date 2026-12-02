@@ -1,0 +1,340 @@
+\documentclass[sigconf,nonacm,screen]{acmart}
+
+\usepackage{bm}
+\usepackage{multirow}
+\usepackage{subcaption}
+\usepackage{microtype}
+\emergencystretch=1.5em
+
+\settopmatter{printfolios=true}
+
+\begin{document}
+
+\title{From 3D Solids to Shop-Floor Metal: Autonomous Task and Motion Planning for 3-Axis CNC Milling}
+
+\author{Nathan Tsoi}
+\affiliation{%
+  \institution{The University of Texas at Austin}
+  \city{Austin}
+  \state{TX}
+  \country{USA}
+}
+\email{ntsoi@cs.utexas.edu}
+
+\author{Joydeep Biswas}
+\affiliation{%
+  \institution{The University of Texas at Austin}
+  \city{Austin}
+  \state{TX}
+  \country{USA}
+}
+\email{joydeepb@cs.utexas.edu}
+
+\begin{abstract}
+Desktop fused-filament 3D printing has made additive fabrication accessible to non-specialists: a user drops a 3D model into slicer software, which plans and executes continuous trajectories in $\mathbb{R}^4$ $(x, y, z, \text{extrude})$. Subtractive 3-axis Computer Numerical Control (CNC) milling has not achieved comparable accessibility despite operating over a superficially similar continuous action space $\mathbb{R}^4$ $(x, y, z, \text{feed})$. Turning a digital part into machined metal requires first solving a tightly coupled cyber-physical task-planning problem—orienting the part in $SO(3)$, sizing a raw billet held rigidly in a shop vise, partitioning occluded underside geometry across work-coordinate flips, choosing a physically admissible sequence of cutters, drills, chamfer mills, and thread mills from an available tool magazine, enforcing cutting-mechanics bounds, and registering the workpiece on-machine with touch probes—before generating and refining collision-free toolpaths. Today, this stack demands hours of manual computer-aided manufacturing (CAM) configuration per part.
+
+We present \textbf{DiffCAM}, an end-to-end subtractive Task and Motion Planning (TAMP) and physics-grounded trajectory-optimization system built for shop-floor deployment on a \textbf{Haas NGC 3-axis Mini Mill}. Starting directly from unaltered ISO~10303-21 \texttt{.step} boundary representations or watertight \texttt{.stl} meshes, DiffCAM automates 6-cardinal $SO(3)$ setup scoring, Kurt DX6 vise workholding with strict $\ge 0.050\text{ in}$ ($1.27\text{ mm}$) jaw clearance, $+Z$ raycast partitioning into \texttt{Op1 (G54)} and $180^\circ$-flipped \texttt{Op2 (G55)} soft-jaw setups, and discrete tool selection across a 673-record US/Metric catalog coupled to a 6-constraint cutting-mechanics solver. Depth-first stay-down clearing, a $0.010\text{ in}$ roughing allowance paired with dedicated contour finishing, inverse-offset 3D ball-endmill surfacing, and persistent in-process workpiece (IPW) differentiable chipload co-optimization produce programs that compile across six controller dialects in inch (\texttt{G20}) or millimeter (\texttt{G21}) units, complete with automated \textbf{Haas WIPS-R} (\texttt{Renishaw OMP40-2} and \texttt{OTS}) probing routines and step-by-step operator setup sheets. Across independent \texttt{CAMotics v1.2.0} watertight audits ($\Delta V = 0.000\%$), multi-alloy \texttt{.stl} parts ($-13.2\%$ mean cycle time, $-41.0\%$ in 1018 Steel), and all 10 aerospace parts of the \texttt{TITAN-1M--10M} \texttt{.step} suite, DiffCAM achieves $10/10$ zero-gouge certification ($0.000\text{ mm}^3$ gouge, zero vise, holder, or rapid collisions), $-29.7\%$ same-speed savings, and $-38.4\%$ mean optimal-chipload cycle-time reduction across $60/60$ multi-controller NC programs.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+\label{sec:intro}
+
+Creating functional metal parts on a 3-axis Computer Numerical Control (CNC) milling machine has historically demanded deep, hard-won machinist expertise. Yet at the instantaneous motion level, a 3-axis CNC mill inhabits an action space $\mathbb{R}^4$ $(x, y, z, \text{feed})$ no higher-dimensional than a desktop fused-deposition 3D printer operating in $(x, y, z, \text{extrude})$. Desktop 3D printing achieved widespread non-expert adoption because ``slicer'' software turned an open research problem—planning infill, perimeters, supports, and extrusion flow from raw geometry—into an automated upload-and-print workflow. An engineer drops a CAD mesh into a slicer and receives machine-ready G-code within seconds.
+
+Subtractive CNC milling has resisted this same automation gap for fundamental physical reasons~\cite{altintas2012manufacturing,suh2008cnc}. Unlike additive extrusion, where plastic is deposited layer by layer onto an open build plate, a rotating carbide cutter violently shears solid alloy out of a larger block of raw metal. Every motion permanently alters the remaining workpiece geometry encountered by every later cut, and even a single unmodeled interference—a holder collar clipping a shoulder, a rapid traverse dragging across an unmachined boss, or an endmill colliding with steel vise jaws—can shatter tooling or damage spindle bearings. Closing the usability gap between desktop 3D printing and shop-floor 3-axis machining requires automating four coupled cyber-physical problems end-to-end:
+
+\begin{enumerate}
+  \item \textbf{Setup Orientation, Rigid Workholding, and Multi-Setup Registration:} Before a single cut can be planned, raw stock must be sized, oriented in $SO(3)$ so critical features face the spindle ($+Z$), and clamped inside physical vise jaws (e.g., a 6-inch Kurt DX6 vise resting on precision parallels) while maintaining strict cutter-to-jaw clearance ($\ge 0.050\text{ in}$ / $1.27\text{ mm}$). Whenever underside pockets or counterbores are occluded from above, the part must be partitioned across an \texttt{Op1 (G54)} vise grip and a $180^\circ$-flipped \texttt{Op2 (G55)} soft-jaw setup whose work datum is re-established on the machine after the flip.
+  \item \textbf{Discrete Tool-Crib Combinatorics and Subtractive Precedence:} Removing metal efficiently requires orchestrating multiple classes of tools across strict technological orderings: touch probes for datum acquisition, large face and roughing endmills for bulk stock removal, smaller endmills for corner rest-finishing, ball endmills for 3D sculptured surfacing, spot drills and peck twist drills for holes, countersinks and chamfer mills for edge breaks, and helical thread mills. Moreover, real shops maintain finite tool magazines (the \emph{tool crib}), requiring automatic fallbacks such as helical bore interpolation or pilot drilling whenever an exact drill diameter is absent.
+  \item \textbf{Cutting Mechanics and Structural Machine Limits:} An endmill operates safely only inside a narrow band of spindle speeds, feeds, and engagements~\cite{martellotti1941milling,altintas2012manufacturing}. Feeding too slowly rubs and work-hardens alloys such as 1018 Steel or Titanium; feeding aggressively overloads spindle power ($5.6\text{ kW}$ on a Haas Mini Mill), twists off small flute cores, or deflects cantilevered endmills out of dimensional tolerance.
+  \item \textbf{Controller Kinematics, Verification, and Shop-Floor Trust:} Generating paths is only half of shop deployment. Paths must co-adapt to controller corner-blending acceleration limits (such as Haas \texttt{G187}), avoid unproductive air cutting via verified rapids, emit machine-specific probing and tool-change G-code in inch (\texttt{G20}) or millimeter (\texttt{G21}) units, and provide machinists with transparent, inspectable setup sheets and 3D collision certification before pressing Cycle Start.
+\end{enumerate}
+
+To bridge this gap, we built \textbf{DiffCAM} (Figure~\ref{fig:system_arch}), an integrated cyber-physical manufacturing system that brings slicer-like automation to real 3-axis shop-floor milling on a \textbf{Haas Next Generation Control (NGC) Mini Mill}. Rather than training a black-box neural network to hallucinate G-code—an approach that offers zero collision guarantees and fails to explain its setup assumptions to a machinist—DiffCAM formulates subtractive programming as \textbf{bi-level Task and Motion Planning (TAMP)}~\cite{garrett2021tamp,kaelbling2011hpn} grounded in exact geometry, cutting mechanics, persistent in-process workpiece (IPW) tracking, and differentiable engagement optimization.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_system_architecture.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{End-to-end DiffCAM system architecture for autonomous 3-axis CNC milling.} Raw ISO~10303-21 \texttt{.step} B-Rep or \texttt{.stl} solids, stock alloy properties, and an active US/Metric shop crib $\mathcal{C}$ flow through five tightly coupled stages: \textbf{(1--2)} trimmed $(u,v)$ surface tessellation, 6-cardinal $SO(3)$ setup scoring, Kurt DX6 vise sizing with $\ge 0.050\text{ in}$ jaw clearance, and $+Z$ raycast feature partitioning into \texttt{Op1 (G54)} and flipped \texttt{Op2 (G55)}; \textbf{(3)} bi-level TAMP over a 10-stage technological precedence DAG minimizing ATC-penalized cycle time under 6-constraint cutting physics; \textbf{(4)} stay-down depth-first A* EDT clearing, $0.010\text{ in}$ roughing allowances with contour finishing, and persistent-IPW differentiable chipload/junction co-optimization; and \textbf{(5)} automated \textbf{Haas WIPS-R} (\texttt{OTS} + \texttt{OMP40-2} \texttt{T99}) probing, 6-dialect \texttt{G20}/\texttt{G21} post-processing, an operator \emph{Setup Sheet}, and 3-pane interactive WebGL audit.}
+  \label{fig:system_arch}
+  \vspace{-0.6em}
+\end{figure*}
+
+This article focuses on the end-to-end systems design, practical shop-floor engineering, and Haas NGC Mini Mill deployment stack of DiffCAM. (Building on smooth-surrogate metric optimization~\cite{tsoi2022bridging,bengio2013estimating}, a companion algorithmic manuscript develops the mathematical theory of our dual-mode Smooth-to-Hard Straight-Through Estimator simulator and amortized policy learning.) Our primary systems contributions are:
+\begin{itemize}
+  \item \textbf{Direct ISO~10303-21 STEP/STL Ingestion and Workholding Synthesis (\S\ref{sec:cad_workholding}):} A self-contained \texttt{.step} boundary-representation (B-Rep) parser and geometric feature recognizer (\texttt{cam.\allowbreak step\_\allowbreak brep}) paired with 6-cardinal $SO(3)$ orientation scoring, Kurt DX6 6-inch vise clearance validation ($\ge 0.050\text{ in}$), and $+Z$ raycast-occluded \texttt{Op1 (G54)} $\to$ \texttt{M00} $\to$ \texttt{Op2 (G55)} multi-setup partitioning.
+  \item \textbf{Crib-Constrained Bi-Level TAMP and 6-Constraint Cutting Mechanics (\S\ref{sec:tamp_physics}):} A 10-stage technological precedence DAG operating over a 673-record US/Metric tool and holder catalog (including pre-configured 12-tool Imperial and 13-tool Metric Haas Mini Mill magazines), ATC-amortized tool consolidation, automatic helical/pilot fallbacks, and closed-form 6-constraint feed clamping tailored to the Haas Mini Mill ($5.6\text{ kW}$, $8000\text{ RPM}$, $23\text{ N}\cdot\text{m}$).
+  \item \textbf{Shop-Floor Toolpath Generation and Persistent-IPW Refinement (\S\ref{sec:toolpaths_cwe}):} Depth-first stay-down A* Euclidean Distance Transform (EDT) clearing, $0.010\text{ in}$ radial/axial roughing allowances with dedicated contour finishing, inverse-offset 3D ball-endmill scallop surfacing, thread milling, and chronological persistent-IPW propagation feeding differentiable cutter-workpiece engagement (CWE) and \texttt{G187} junction optimization.
+  \item \textbf{Complete Haas WIPS-R Probing, Operator Setup Sheet, and Interactive 3D Audit (\S\ref{sec:deployment}--\ref{sec:evaluation}):} Integrated \textbf{Renishaw OTS} tool-setting and \textbf{OMP40-2} (\texttt{T99}) automated WCS datum probing across both \texttt{G54} and post-flip \texttt{G55} setups, dual \texttt{G20}/\texttt{G21} posting across 6 controllers, an operator setup checklist, and zero-gouge certification across \texttt{CAMotics v1.2.0}, multi-alloy \texttt{.stl} parts, and all 10 \texttt{TITAN-1M--10M} aerospace \texttt{.step} solids.
+\end{itemize}
+
+\section{CAD Ingestion, $SO(3)$ Orientation, and Vise Workholding}
+\label{sec:cad_workholding}
+
+Industrial engineers author parts predominantly as ISO~10303-21 \texttt{.step} (AP203/AP214) B-Rep solids~\cite{iso10303step} in inches or millimeters, often oriented arbitrarily in CAD coordinates (e.g., upright on an $XZ$ assembly plane rather than lying flat for a 3-axis spindle). DiffCAM ingests both watertight \texttt{.stl} meshes and native \texttt{.step} solids directly without invoking heavyweight external CAD kernels.
+
+\subsection{Trimmed $(u,v)$ STEP B-Rep Parsing and Compound Feature Stacks}
+Module \texttt{cam.step\_brep} tokenizes the ISO~10303-21 entity graph in $\mathcal{O}(N)$ time, resolves \texttt{LENGTH\_\allowbreak MEASURE\_\allowbreak WITH\_\allowbreak UNIT} (\texttt{INCH} $\times 25.4 \to \text{mm}$ vs.\ \texttt{MILLI}/\texttt{METRE}), and extracts each \texttt{ADVANCED\_FACE} along with its analytic carrier (\texttt{PLANE}, \texttt{CYLINDRICAL\_\allowbreak SURFACE}, \texttt{CONICAL\_\allowbreak SURFACE}, \texttt{SPHERICAL\_\allowbreak SURFACE}, \texttt{TOROIDAL\_\allowbreak SURFACE}) or rational/non-rational \texttt{B\_SPLINE\_\allowbreak SURFACE\_\allowbreak WITH\_\allowbreak KNOTS} and trimmed \texttt{EDGE\_LOOP} boundaries. Each loop edge (line, circle, ellipse, or B-spline) is mapped into 2D surface parameters $(u,v)$ via analytic inverses or damped Gauss--Newton projection minimizing $\|\mathbf{S}(u,v) - \mathbf{x}_{\text{3D}}\|_2^2$, unwrapping $2\pi$ periodic seams on closed cylinders and cones. Inner hole loops are bridged to outer boundaries, ear-clipped, and refined onto interior $(u,v)$ Steiner points to strict chordal sag $\le 0.08\text{ mm}$ while tagging every triangle with its exact parent B-Rep surface metadata.
+
+Using those analytical face attributes, DiffCAM groups coaxial concave cylindrical and conical faces sharing a common axis $(\hat{\mathbf{a}}, \mathbf{p}_0)$ into compound hole stacks: diameter $D_h$, axial extent $[z_{\text{top}}, z_{\text{bot}}]$, counterbore $(D_{\text{cb}}, z_{\text{cb}})$, $82^\circ/90^\circ$ countersinks, $45^\circ$ bevel edge-chamfer chains, and internal threads detected whenever hole diameter matches ANSI Unified (UNC/UNF) or ISO Metric tap-drill minor ratios $D_{\text{minor}} \approx D_{\text{major}} - 1.0825\,P$ (e.g., \texttt{\#10-24}, \texttt{1/4-20}, \texttt{M6x1.0}). Tilted NURBS faces ($0.15 < |n_z| < 0.985$) are clustered into connected 3D freeform surfacing regions.
+
+\subsection{6-Cardinal $SO(3)$ Scoring, Stock Sizing, and Vise Jaws}
+Given the parsed solid $\mathcal{M}_0$, DiffCAM evaluates all six cardinal axis-aligned rotations $\mathcal{R}_6 \subset SO(3)$ mapping $\{\pm X, \pm Y, \pm Z\} \mapsto +Z$ (with the part's longest horizontal axis aligned along machine $+X$ parallel to stationary/movable vise jaws). Rasterizing upper and lower heightfields at $\Delta x = 0.25\text{ mm}$, each orientation $\mathbf{R} \in \mathcal{R}_6$ is scored by:
+\begin{equation}
+  \begin{aligned}
+    S_{\text{setup}}(\mathbf{R}) =\;& w_{\text{vis}} A_{+Z}(\mathbf{R}) + w_{\text{feat}} N_{+Z}^{\text{feat}}(\mathbf{R}) \\
+    &+ w_{\text{clamp}} A_{\text{clamp}}(\mathbf{R}) - w_{\text{ovh}} A_{\text{undercut}}(\mathbf{R}) - w_H L_z(\mathbf{R}),
+  \end{aligned}
+  \label{eq:setup_score}
+\end{equation}
+which trades off upward-visible machined area $A_{+Z}$, accessible axial hole/bore count $N_{+Z}^{\text{feat}}$, and parallel $\pm Y$ vise-jaw clamping area $A_{\text{clamp}}$ against occluded downward cavities $A_{\text{undercut}}$ and tall Z-height $L_z$ (which demands long, deflection-prone tool stickouts). Choosing $\mathbf{R}^\star = \arg\max_{\mathbf{R} \in \mathcal{R}_6} S_{\text{setup}}(\mathbf{R})$ automatically flips side-authored CAD parts (e.g., $+Y \mapsto +Z$ on 6 of 10 \texttt{TITAN} parts) with zero user intervention.
+
+For workholding on our Haas Mini Mill, DiffCAM models a physical \textbf{Kurt DX6 6-inch precision vise} ($152.4\text{ mm}$ jaw width, $228.6\text{ mm}$ max opening, resting on $0.125\text{ in}$ / $3.175\text{ mm}$ parallels). Users may either specify an exact saw-cut stock billet on hand (validated automatically against part containment, facing allowance, vise grip depth, and maximum Kurt DX6 jaw opening) or let DiffCAM size a minimal standard billet $[x_{\min}, x_{\max}] \times [y_{\min}, y_{\max}] \times [-L_z, 0]$ with top facing margin $\delta_{\text{top}} \in [1.0, 1.5]\text{ mm}$ and sacrificial bottom carrier-hat grip $\delta_{\text{grip}} \in [2.5, 4.0]\text{ mm}$. Across all \texttt{Op1 (G54)} passes, cutter tips and probe stems are strictly clamped above the vise jaw top $z_{\text{jaw}}$ by at least $\delta_{\text{jaw}} = 0.050\text{ in}$ ($1.27\text{ mm}$ hard minimum, $1.60\text{ mm}$ planning target), eliminating accidental jaw strikes by construction.
+
+\subsection{$+Z$ Raycast Partitioning for \texttt{Op1 (G54)} / \texttt{Op2 (G55)} Flips}
+To determine whether a single setup suffices or a two-setup flip is mandatory, the planner casts $+Z$ visibility rays from every cavity floor, counterbore seat, hole interior, and bottom contour. Whenever solid overhanging metal occludes $+Z$ access, or when an exterior profile must be milled full-depth down to the sacrificial carrier hat, DiffCAM partitions the job across two setups separated by a programmed operator stop (\texttt{M00}): \texttt{Op1 (G54)} machines all top-accessible geometry above the carrier hat, the operator flips the semi-finished billet $180^\circ$ around $+X$ into contoured \texttt{Op2 (G55)} soft jaws, and every coordinate and evolving stock state transforms identically under
+\begin{equation}
+  \mathcal{F}(x, y, z) = (x,\; -y,\; -L_z - z).
+  \label{eq:op2_flip}
+\end{equation}
+
+\section{Bi-Level TAMP, Shop Tool Cribs, and Cutting Physics}
+\label{sec:tamp_physics}
+
+\subsection{Standard Tool Library and Starter Machine Magazines}
+DiffCAM bundles a self-contained catalog (\texttt{StandardToolLibrary}) of \textbf{673 records}: $601$ US Imperial and ISO Metric face mills, flat/bull-nose/ball end mills, $82^\circ/90^\circ$ spot/chamfer/countersink cutters, fractional/letter/number/metric twist drills, reamers, taps, single-point and multi-form thread mills, and \texttt{T99} optical touch probes, paired with $72$ CAT40, BT30, HSK, and ISO20 toolholders across 32 entity classes. On the shop floor, operators rarely load 600 tools; instead, DiffCAM provides pre-configured \textbf{Haas Mini Mill Starter Cribs} matching a physical automatic tool changer—a \textbf{12-tool US Imperial magazine} ($2''$ face mill, $1/2''$--$1/8''$ flat endmills, $1/4''$ ball mill, $3/8''$ $90^\circ$ chamfer/spot, \texttt{\#21}/\texttt{\#7}/$1/4''$ carbide drills, $1/4\text{-}20$ thread mill) and a \textbf{13-tool ISO Metric magazine} ($\varnothing 50\text{ mm}$ face mill, $\varnothing 12/\varnothing 10/\varnothing 6/\varnothing 3$ flat endmills, $\varnothing 6$ ball mill, $\varnothing 10$ chamfer/spot, $\varnothing 3.3/\varnothing 4.2/\varnothing 5.0/\varnothing 6.8/\varnothing 8.0$ drills, $\varnothing 6$ thread mill)—plus interactive per-tool crib toggling.
+
+\subsection{Crib-Constrained DAG Search and ATC Amortization}
+Within each setup $s \in \{\text{G54}, \text{G55}\}$, discrete task planning searches over admissible crib tools $\mathcal{C} \subseteq \mathcal{T}$:
+\begin{enumerate}
+  \item \textbf{Geometric and Reach Admissibility:} Cutter $\tau \in \mathcal{C}$ is admissible for feature $f$ only if $D(\tau) \le \min(2 r_{\min}(f), w_{\min}(f) - \delta_c)$ (or $0.50 D_h \le D \le 0.88 D_h$ for helical bores; $D \le 0.82 D_{\text{minor}}$ with matching pitch $P$ for thread mills) and effective stickout exceeds feature depth plus holder safety margin ($L_{\text{stick}}(\tau) \ge \Delta z(f) + \delta_{\text{hld}}$).
+  \item \textbf{Automatic Crib Fallbacks:} When an exact twist drill for hole diameter $D_h$ is absent from $\mathcal{C}$, TAMP synthesizes either a \texttt{helical\_bore} cycle using an admissible flat endmill or a \texttt{pilot\_drill} with the largest smaller drill in $\mathcal{C}$, emitting an explicit operator warning when specialized cutters (e.g., \texttt{\#2-56} micro-thread mills) are unstocked.
+  \item \textbf{10-Stage Technological Precedence DAG:} Operations follow strict subtractive dependencies:
+  \texttt{(1)~wips\_probe} $\prec$ \texttt{(2)~facing} $\prec$ \texttt{(3)~levelset\_\allowbreak rough} $\prec$ \texttt{(4)~levelset\_\allowbreak rest\_\allowbreak finish} $\prec$ \texttt{(5)~3d\_\allowbreak ball\_\allowbreak scallop} $\prec$ \texttt{(6)~helical\_\allowbreak bore} $\prec$ \texttt{(7)~spot\_\allowbreak drill} $\prec$ \texttt{(8)~peck\_\allowbreak drill} $\prec$ \texttt{(9)~chamfer/\allowbreak countersink} $\prec$ \texttt{(10)~thread\_\allowbreak mill}. Crucially, scheduling \texttt{helical\_bore} \emph{ahead of} \texttt{spot\_drill} and \texttt{peck\_drill} clears concentric counterbores first so twist drills enter flat, perpendicular floors without walking.
+  \item \textbf{ATC-Amortized Tool Consolidation:} Candidate roughing/finishing/boring assignments minimize estimated shop time including physical automatic-tool-changer latency $t_{\text{ATC}} = 6.0\text{ s}$:
+  \begin{equation}
+    J_{\text{task}}(\mathcal{S}) = \sum_{o \in \mathcal{S}} \frac{\widehat{V}_o}{\operatorname{MRR}(m_{\text{stock}}, \tau_o)} + \big(|\mathcal{U}(\mathcal{S})| - 1\big)\,t_{\text{ATC}},
+    \label{eq:tamp_cost}
+  \end{equation}
+  naturally consolidating secondary operations onto already-mounted cutters when saving a tool swap outweighs marginal MRR gains.
+\end{enumerate}
+
+\subsection{6-Constraint \texttt{feeds\_and\_speeds} Physics Engine}
+For every tool $\tau_o$ and workpiece alloy $m_{\text{stock}}$ (specific cutting energy $k_p \in [700, 3400]\text{ N/mm}^2$ across Al 6061-T6, Al 7075-T6, 1018 Steel, and Ti-6Al-4V), module \texttt{cam.feeds\_and\_speeds} computes spindle speed $N_{\text{RPM}} = \operatorname{clip}\!\big(\frac{1000\,V_c}{\pi D}, N_{\min}, N_{\max}\big)$ and target undeformed chip thickness $h_{\text{opt}}$ within the \textbf{Haas Mini Mill NGC envelope} ($P_{\max} = 5.6\text{ kW}$, $N \in [100, 8000]\text{ RPM}$, $\tau_{\max} = 23\text{ N}\cdot\text{m}$, $F_{\max} = 1200\text{ N}$, work cube $16 \times 12 \times 10\text{ in}$). Under partial radial immersion ($u = a_e/D < 0.5$), nominal feed boosts to compensate radial chip thinning~\cite{martellotti1941milling}. Feedrate $f$ ($\text{mm/s}$) is then simultaneously clamped by six physical limits—machine max feed $f_{\max}$, spindle power, spindle torque $\tau_{\text{sp}}$, flute-core shear torque $\tau_{\text{core}}$, axis frame force $F_{\max}$, and cantilever beam deflection $\delta = \frac{F_c L_{\text{stick}}^3}{3 E I} \le \delta_{\max}$ ($E = 600\text{ GPa}$ carbide, $I = \frac{\pi}{64}(0.62 D)^4$, $\delta_{\max} = 0.012\text{ mm}$ finishing / $0.035\text{ mm}$ roughing):
+\begin{equation}
+  \begin{aligned}
+    f_{\text{lim}} = \min\!\Big(&
+      f_{\max},\;
+      \frac{10^3 \eta P_{\max}}{k_p a_p a_e},\;
+      \frac{10^3 \tau_{\text{sp}}\omega}{k_p a_p a_e},\;
+      \frac{10^3 \tau_{\text{core}}\omega}{k_p a_p a_e}, \\
+      &\frac{10^3 F_{\max} v_c}{k_p a_p a_e},\;
+      \frac{3\cdot 10^3 E I \delta_{\max} v_c}{k_p a_p a_e L_{\text{stick}}^3}
+    \Big),
+  \end{aligned}
+  \label{eq:six_caps}
+\end{equation}
+where $\omega = 2\pi N_{\text{RPM}}/60$. Twist drills with aspect ratio $L_h/D > 2.2$ automatically switch from continuous \texttt{G81} to chip-breaking \texttt{G83} peck drilling ($\Delta z_{\text{peck}} = \kappa_{\text{peck}} D$).
+
+\section{Stay-Down CAM Generation and Persistent-IPW Optimization}
+\label{sec:toolpaths_cwe}
+
+\subsection{Stay-Down Clearing, \texttt{0.010 in} Allowances, and Contour Finishing}
+Each operation $o \in \mathcal{S}$ initializes a collision-free geometric seed trajectory~\cite{held1991pocket,rauch2009trochoidal}:
+\begin{itemize}
+  \item \textbf{Depth-First Stay-Down Adaptive \& Level-Set Clearing:} For non-convex pockets, islands, and stepped bosses at axial slice $z_\ell$, DiffCAM computes a 2D Euclidean Distance Transform $d_{\text{EDT}}(x,y)$ outside the forbidden part mask enlarged by $d_0 = R + \delta_{\text{stock}} + 0.55\Delta x$ (preventing curved facet nicking). Marching Squares extracts nested iso-contours $\{d_{\text{EDT}} = d_0 + m a_e\}$. Rather than retracting to $Z_{\text{safe}}$ between disconnected sub-pockets or passes, a \textbf{depth-first stay-down linker} routes transitions directly at cutting depth along 2D A* shortest paths through already-cleared IPW corridors whenever clear, slashing non-cutting Z-retract air time.
+  \item \textbf{$0.010\text{ in}$ Roughing Allowance + Dedicated Contour Finishing:} Bulk roughing leaves a strict \textbf{$\delta_{\text{stock}} = 0.010\text{ in}$ ($0.254\text{ mm}$)} radial and axial stock-to-leave allowance on vertical walls and horizontal pocket floors. A subsequent rest-finishing or full-depth \textbf{contour finishing pass} then shears away that thin $0.010\text{ in}$ skin at low deflection ($\delta \le 0.012\text{ mm}$), producing clean, dimensionally accurate vertical walls and crisp floor corners on aluminum and steel parts.
+  \item \textbf{Inverse-Offset 3D Ball Scallop, Boring, Drilling, \& Thread Milling:} Freeform 3D B-spline faces select stepover $s = \sqrt{8 R_b h_{\text{scal}}}$ ($h_{\text{scal}}$ target cusp height) and compute the exact gouge-free inverse-offset cutter-location envelope~\cite{choi1998sculptured}:
+  \begin{equation}
+    z_{\text{CL}}(x, y) = \max_{\xi^2 + \eta^2 \le R_b^2} \Big[z_{\text{tgt}}(x + \xi, y + \eta) + \sqrt{R_b^2 - \xi^2 - \eta^2} - R_b\Big],
+    \label{eq:ball_cl}
+  \end{equation}
+  clamped at adjacent pocket floors to prevent undercutting. Compound hole stacks execute helical bores, $90^\circ$ spot drills, \texttt{G83} pecks, $45^\circ$ bevel chamfers, and climb-milled internal helical threads.
+\end{itemize}
+
+\subsection{Persistent-IPW Feedback and CWE + \texttt{G187} Co-Optimization}
+Between every pair of operations, DiffCAM propagates the exact 2.5D dexel stock heightfield chronologically ($z_{\text{IPW}}^{(o+1)} \leftarrow z_{\text{final}}^{(o)}$, inverted via $\mathcal{F}$ at the \texttt{G54}$\to$\texttt{G55} boundary)~\cite{vanhook1986dexel}. Consequently, rest-finishing, ball-scallop, and hole-making tools sense exact remaining material and skip already-cleared volumes.
+
+Along each seeded path, DiffCAM subsegments cutting moves to $\le 2.0\text{ mm}$ stations and runs our \textbf{Smooth-to-Hard Straight-Through Estimator (STE)} optimizer over the chronological dexel grid~\cite{tsoi2022bridging,bengio2013estimating}: forward passes maintain exact Boolean heightfield state while reverse-mode gradients adjust wall-clearance-pinned XY waypoints and per-station feeds $f_k$ simultaneously against two physical criteria. First, endcap-corrected Martellotti chip thickness $h_{\text{ex},k} = (f_k / f_{\text{tooth}})\,\psi(a_{e,k}/D)$ is regulated inside the alloy's optimal band $[0.56, 1.26]\,h_{\text{opt}}$ on engaged cuts while speeding zero-engagement segments up to $f_{\max}$. Second, exact reverse-mode derivatives of acceleration-bounded corner blending (\textbf{Haas \texttt{G187 P2 E0.05}} lookahead across axis acceleration limit $a_{\max}$)~\cite{erkorkmaz2001highspeed} couple adjacent station speeds $(f_{k-1}, f_k, f_{k+1})$ so dense corner curves decelerate smoothly instead of fighting corner acceleration limits. Finally, contiguous horizontal stations verified against the chronological IPW to remove zero material ($\Delta V_k = 0$) with full-radius wall clearance are collapsed into \texttt{G0} rapid bridges or direct chords, and every candidate is gated by an independent $0.125\text{ mm}$ 3-tier (\texttt{cutter}/\texttt{shank}/\texttt{holder}) hard collision verifier.
+
+\section{Shop-Floor Deployment on the Haas NGC 3-Axis Mini Mill}
+\label{sec:deployment}
+
+Moving an automated CAM pipeline from synthetic academic benchmarks onto a physical CNC mill requires closing the loop between virtual coordinates and real metal billets clamped in a vise. Figure~\ref{fig:hero} and this section detail the hardware-facing subsystems that prepare DiffCAM jobs directly for our \textbf{Haas NGC 3-axis Mini Mill}.
+
+\subsection{Haas WIPS-R Automated Probing (\texttt{Renishaw OTS} + \texttt{OMP40-2})}
+Manually indicating a raw saw-cut billet with an edge finder—and especially re-establishing workpiece zeros after flipping a part $180^\circ$ into soft jaws—is slow and error-prone. DiffCAM natively integrates a probing subsystem (\texttt{cam.probing}, \texttt{HaasWipsRDriver}) modeling the factory \textbf{Haas Wireless Intuitive Probing System — Renishaw (\texttt{WIPS-R})}~\cite{haas2024wipsr} (as well as \texttt{Renishaw Inspection Plus} and \texttt{LinuxCNC G38.2} profiles):
+
+\begin{itemize}
+  \item \textbf{Renishaw OTS Optical Tool Setter:} Mounted on the right ($+X$) end of the Mini Mill table clear of the Kurt DX6 vise, the $\varnothing 12.7\text{ mm}$ carbide stylus disc measures exact tool length offsets \texttt{H} and effective diameters \texttt{D} automatically via \texttt{G65 P9995}. DiffCAM classifies every crib tool into rotating axial length+diameter calibration (\texttt{B3.}, for flat/bull roughing and finishing endmills), rotating length-only calibration (\texttt{B2.}), or center non-spinning touch (\texttt{B1.}, for drills, $90^\circ$ spot/chamfer mills, ball endmills, and thread mills), and supports toggling pre-measured shop tool tables when tools are already qualified in the NGC offsets page.
+  \item \textbf{Renishaw OMP40-2 Spindle Probe (\texttt{T99}) Across \texttt{G54} and Flipped \texttt{G55}:} Treated as a first-class operation (\texttt{wips\_probe}) at the head of both \texttt{Op1 (G54)} and post-flip \texttt{Op2 (G55)}, tool \texttt{T99} ($\varnothing 6.0\text{ mm}$ ruby stylus, $50\text{ mm}$ effective length) executes wireless probe activation (\texttt{G65 P9832}), protected positioning (\texttt{G65 P9810}), single-surface top $Z_0$ probing (\texttt{G65 P9811 Z0.0}), X/Y billet web centering (\texttt{G65 P9812}) clamped safely above the Kurt DX6 vise jaws ($\ge 0.050\text{ in}$), work-offset update (\texttt{G65 P9995 W54./W55.}), and probe deactivation (\texttt{G65 P9833}). All workpiece-relative probing motions are simulated, visualized in 3D, and included in total shop cycle time.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  {\footnotesize\ttfamily
+  \begin{tabular}{|p{0.94\columnwidth}|}
+  \hline
+  \% \\
+  O02001 (HAAS MINI MILL - G54+G55 WIPS-R + CWE) \\
+  G90 G94 G17 G40 G49 G80 G20 (SAFE INCH START) \\
+  T99 M6 (RENISHAW OMP40-2 SPINDLE PROBE - T99) \\
+  G54 G90 G00 X0.0 Y0.0 \\
+  G43 H99 Z1.0000 \\
+  G65 P9832 (WIPS-R OMP40-2 OPTICAL PROBE ON) \\
+  G65 P9810 Z0.3937 F20.0 (PROTECTED APPROACH) \\
+  G65 P9811 Z0.0 Q0.25 S1. (SET G54 TOP Z0 DATUM) \\
+  G65 P9812 X4.0000 Z-0.1800 Q0.25 R0.35 S1. (X WEB) \\
+  G65 P9812 Y2.0000 Z-0.1800 Q0.25 R0.35 S1. (Y WEB) \\
+  G65 P9833 (WIPS-R OPTICAL PROBE OFF) \\
+  T1 M6 (2" FACE MILL) \\
+  G54 G187 P2 E0.0020 (HAAS MEDIUM CORNER BLEND) \\
+  S4584 M03 M08 ... \\
+  M09 M05 G53 G00 Z0. \\
+  M00 (STOP: FLIP PART 180 DEG INTO G55 SOFT JAWS) \\
+  T99 M6 (OMP40-2 POST-FLIP RE-PROBE G55) \\
+  G55 G90 G00 X0.0 Y0.0 \\
+  G65 P9832 / P9811 Z0.0 / P9812 X.. Y.. / P9833 ... \\
+  M30 \\
+  \% \\
+  \hline
+  \end{tabular}%
+  }
+  \vspace{-0.5em}
+  \caption{\textbf{Excerpt of DiffCAM's generated Haas NGC G-code} (\texttt{G20} inch mode), integrating \texttt{T99} \textbf{Haas WIPS-R} datum probing before \texttt{Op1 (G54)}, \texttt{G187} corner smoothing, programmed \texttt{M00} flip stop, and automatic \texttt{OMP40-2} re-probing in \texttt{G55} soft jaws.}
+  \label{fig:gcode_excerpt}
+  \vspace{-0.8em}
+\end{figure}
+
+\subsection{Operator Setup Sheet, \texttt{G20}/\texttt{G21} 6-Dialect Posting, and WebGL Verifier}
+To bridge automation with machinist accountability, DiffCAM automatically synthesizes a printable \textbf{Operator Setup Sheet \& Tools} specification (\texttt{build\_setup\_sheet}) alongside every posted program:
+\begin{enumerate}
+  \item \textbf{Machine, Stock, \& Vise Instructions:} Lists exact cut-stock dimensions, alloy, Kurt DX6 parallel height ($0.125\text{ in}$), stick-out above jaws, and a verification badge confirming $\ge 0.050\text{ in}$ cutter/probe jaw clearance.
+  \item \textbf{Handle-Jog Pre-Position Checklist:} Instructs the machinist to clamp raw stock on center, load the magazine tools (plus \texttt{T99}), handle-jog \texttt{T99} within $\pm 5\text{ mm}$ ($0.20\text{ in}$) XY and $+10\text{ mm}$ ($0.40\text{ in}$) Z above top-center before pressing Cycle Start in \texttt{G54}, and repeat after flipping $180^\circ$ into \texttt{G55} soft jaws at \texttt{M00}.
+  \item \textbf{Lossless \texttt{G20}/\texttt{G21} \& 6-Controller Posting:} Converts and validates all coordinates, feeds, \texttt{G187}/\texttt{G05.1} corner tolerances, and \texttt{WIPS-R} macro arguments cleanly into either \textbf{Imperial (\texttt{G20}, inches)} or \textbf{Metric (\texttt{G21}, mm)} across six post-processors (\texttt{Haas NGC}, \texttt{LinuxCNC RS274}, \texttt{FANUC 31i}, \texttt{FANUC Robodrill}, \texttt{Makino Pro 5}, and \texttt{Mazak SmoothG}).
+  \item \textbf{Interactive 3-Pane WebGL Inspection:} Our browser-based 3D viewer (\texttt{scripts/\allowbreak serve\_\allowbreak simulator.py}, \texttt{viewer/}) lets users upload \texttt{.step}/\texttt{.stl} parts, switch US/Metric tool cribs and \texttt{G20}/\texttt{G21} live, inspect tool-specific 3D holder + flute/drill/ball/chamfer/thread-mill + \texttt{OMP40-2} probe animations synchronized line-by-line with posted NC blocks, and review the Setup Sheet prior to transferring \texttt{.nc} files to the controller.
+\end{enumerate}
+
+\section{System Evaluation}
+\label{sec:evaluation}
+
+We evaluate the complete DiffCAM system across three shop-focused benchmarks designed to test: (1) independent geometric fidelity and multi-controller validity (\textbf{Exp4}); (2) end-to-end automated multi-tool TAMP from \texttt{.stl} inputs across multiple alloys (\textbf{Exp6}); and (3) end-to-end arbitrary ISO~10303-21 \texttt{.step} machining across all 10 aerospace parts of the \texttt{TITAN-1M--10M} suite with \texttt{Haas WIPS-R} probing and multi-setup flips (\textbf{Exp7}).
+
+\subsection{Exp4: Independent \texttt{CAMotics} STL Certification and 6-Controller Audit}
+Before running multi-tool benchmarks, we certified DiffCAM's trajectory optimizer and post-processors against two independent geometric oracles across 8 held-out test parts spanning facing, pocket-island, adaptive trochoidal, and exterior contour boss families (Figure~\ref{fig:hero}).
+
+Every part was compiled across all six CNC controller dialects ($48/48$ programs) and audited chronologically at $0.125\text{ mm}$ motion steps over a $0.25\text{ mm}$ verification grid, plus reconstructed independently into closed, watertight binary STL meshes using containerized \texttt{CAMotics v1.2.0}~\cite{coffland2021camotics} from the posted \texttt{Haas NGC} files alone. Across all 8 test parts (\texttt{O01001}--\texttt{O01008}), DiffCAM achieved $0.00\text{ mm}^3$ target gouge, $0.00\text{ mm}^3$ uncut residual, $48/48$ controller pass, $8/8$ watertight STL reconstruction, and exact enclosed volume identity ($\Delta V = \mathbf{0.000\%}$) relative to nominal CAM, while cutting mean cycle time by $\mathbf{39.5\%}$ ($128.80\text{ s} \to 82.13\text{ s}$).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig1_hero_camotics.pdf}
+  \vspace{-1.5em}
+  \caption{\textbf{Exp4 independent \texttt{CAMotics v1.2.0} certification.} \emph{Top:} Held-out test toolpaths across four 2.5D families showing nominal seeds and optimized \texttt{STE-Continuation} trajectories colored by feedrate under \texttt{Haas NGC G187 P2 E0.05}. \emph{Bottom:} Watertight 3D STL meshes reconstructed directly from posted \texttt{Haas NGC} G-code in \texttt{CAMotics v1.2.0} ($0.25\text{ mm}$ resolution), certifying $0.00\text{ mm}^3$ gouge, $0.00\text{ mm}^3$ residual, and $\Delta V = \mathbf{0.000\%}$ enclosed-volume match.}
+  \label{fig:hero}
+  \vspace{-0.8em}
+\end{figure}
+
+\subsection{Exp6: Automated Multi-Tool \texttt{.stl} TAMP Across Three Alloys}
+\label{sec:exp6}
+We next evaluated automated multi-tool \texttt{TAMP} end-to-end from raw binary \texttt{.stl} files across four multi-feature parts and three structural alloys: \textbf{Al 6061-T6} (\texttt{tamp-\allowbreak flanged-\allowbreak bracket}, \texttt{tamp-\allowbreak sensor-\allowbreak housing}), \textbf{Al 7075-T6} (\texttt{tamp-\allowbreak manifold-\allowbreak plate}), and \textbf{AISI 1018 Mild Steel} (\texttt{tamp-\allowbreak stepped-\allowbreak mount}), all executing automatic \texttt{T99 OMP40-2} probing (\texttt{G54}) plus multi-tool roughing, rest-finishing, spot drilling, and \texttt{G83} peck drilling under $t_{\text{ATC}} = 6.0\text{ s}$ per tool change ($24.0\text{ s}$ total ATC/probe swap latency for 5 unique tools).
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Exp6 End-to-End Automated Multi-Tool \texttt{.stl} TAMP Across Four Parts and Three Alloys (Incl.\ \texttt{T99} WIPS-R Probing \& Stay-Down Clearing).} Total times include $24.0\text{ s}$ ATC swap overhead ($6.0\text{ s}$/swap across 5 tools including \texttt{T99}); all four \texttt{Haas NGC} programs (\texttt{O02001}--\texttt{O02004}) pass chronological vise-jaw ($\ge 0.050\text{ in}$), holder, rapid, and gouge audits.}
+  \label{tab:exp6}
+  \vspace{-0.4em}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lllccccccccc}
+    \toprule
+    \textbf{Haas Prog.} & \textbf{Part ID (\texttt{.stl})} & \textbf{Alloy} & \textbf{Auto Tools / Ops} & \textbf{ATC} (s) & \textbf{$T_{\text{naive}}$} (s) & \textbf{$T_{\text{same}}$} (s) & \textbf{$T_{\text{opt}}$} (s) & \textbf{$-\Delta T_{\text{total}}$ / $-\Delta T_{\text{cut}}$} & \textbf{Opt $h_{\text{ex}}$} & \textbf{Plan} (s) & \textbf{Safety / Gouge} \\
+    \midrule
+    \texttt{O02001} & \texttt{tamp-flanged-bracket} & Al 6061-T6 & $5\text{ T} / 7\text{ Ops}$ & $24.0$ & $129.10$ & $126.84$ & $126.48$ & $2.0\%\text{ / }2.5\%$ & $75.6\%$ & $13.1$ & $\text{PASS / }0.00\text{ mm}^3$ \\
+    \texttt{O02002} & \texttt{tamp-sensor-housing} & Al 6061-T6 & $5\text{ T} / 5\text{ Ops}$ & $24.0$ & $96.95$ & $96.73$ & $92.54$ & $4.6\%\text{ / }6.1\%$ & $88.8\%$ & $9.2$ & $\text{PASS / }0.00\text{ mm}^3$ \\
+    \texttt{O02003} & \texttt{tamp-manifold-plate} & Al 7075-T6 & $5\text{ T} / 6\text{ Ops}$ & $24.0$ & $120.07$ & $116.83$ & $113.95$ & $5.1\%\text{ / }6.4\%$ & $76.4\%$ & $10.9$ & $\text{PASS / }0.00\text{ mm}^3$ \\
+    \texttt{O02004} & \texttt{tamp-stepped-mount} & Steel 1018 & $5\text{ T} / 6\text{ Ops}$ & $24.0$ & $157.90$ & $137.84$ & $\mathbf{93.19}$ & $\mathbf{41.0\%\text{ / }48.3\%}$ & $68.5\%$ & $6.9$ & $\text{PASS / }0.00\text{ mm}^3$ \\
+    \midrule
+    \textbf{Mean / Pass} & \multicolumn{2}{l}{\textbf{4 Multi-Tool \texttt{.stl} Parts ($673$-Record Catalog)}} & $\mathbf{5.0\text{ T} / 6.0\text{ Ops}}$ & $\mathbf{24.0}$ & $\mathbf{126.01}$ & $\mathbf{119.56}$ & $\mathbf{106.54}$ & $\mathbf{13.2\%\text{ / }15.8\%}$ & $\mathbf{77.3\%}$ & $\mathbf{10.0}$ & $\mathbf{4/4\text{ PASS}}$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{-0.6em}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig6_exp6_tamp_multitool.pdf}
+  \vspace{-1.5em}
+  \caption{\textbf{Exp6 automated multi-tool \texttt{.stl} TAMP.} \textbf{(a)} Auto-generated 5-tool \texttt{G54} plan (\texttt{T99} probe + 4 cutting tools) and carved stock on \texttt{tamp-flanged-bracket} (\texttt{O02001}, $0.00\text{ mm}^3$ gouge, vise jaws cleared). \textbf{(b)} Total shop cycle time including $6.0\text{ s}$/swap ATC overhead across four parts and three alloys.}
+  \label{fig:exp6}
+  \vspace{-0.8em}
+\end{figure}
+
+Table~\ref{tab:exp6} and Figure~\ref{fig:exp6} show three clear system outcomes: (1) TAMP plans each complete multi-tool program in $\mathbf{10.0\text{ s}}$ mean wall time with $\mathbf{4/4}$ collision/gouge pass; (2) \texttt{feeds\_and\_speeds} automatically scales cutting conditions from Al 6061-T6 to 1018 Mild Steel ($k_p = 2100\text{ N/mm}^2$), eliminating spindle overload; and (3) persistent-IPW rest-clearing shortcuts and CWE chipload scheduling save $\mathbf{13.2\%}$ total time ($\mathbf{15.8\%}$ cutting time) on average and up to $\mathbf{41.0\%}$ total ($\mathbf{48.3\%}$ cutting time) on \texttt{tamp-stepped-mount} in 1018 Steel, maintaining $\mathbf{77.3\%}$ mean engaged cutting inside the optimal $h_{\text{ex}}$ band.
+
+\subsection{Exp7: Arbitrary ISO~10303-21 \texttt{.step} Benchmark on \texttt{TITAN-1M--10M}}
+\label{sec:exp7}
+\textbf{Can an automated TAMP pipeline generate shop-certified multi-setup programs directly from real-world aerospace \texttt{.step} CAD parts without human CAM intervention?} To answer this question, we evaluated DiffCAM directly on all 10 unaltered ISO~10303-21 \texttt{.step} solids of the industry-standard \texttt{TITAN-1M}--\texttt{TITAN-10M} CNC building-block curriculum (\texttt{Titan-M1.\allowbreak step}--\texttt{Titan-M10.\allowbreak step}), authored in inches ($49\text{--}203\text{ mm}$ spans) in Al 6061-T6 and restricted strictly to the US Imperial Haas Mini Mill shop crib with full \texttt{T99 WIPS-R} probing enabled.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig7_exp7_titan_step.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Exp7 end-to-end ISO~10303-21 \texttt{.step} benchmark across all 10 \texttt{TITAN-1M--10M} parts.} \textbf{(a)} Isometric renderings of carved 6061-T6 stock solids produced automatically from raw \texttt{.step} B-Rep inputs on \texttt{TITAN-3M} (10T incl.\ \texttt{T99}, \texttt{\#10-24} thread milling + ribs), \texttt{TITAN-4M} (9T, dual-setup \texttt{G54+G55} soft-jaw flip), \texttt{TITAN-9M} (10T, 3D B-spline dome via inverse-offset $1/4''$ ball scallop), and \texttt{TITAN-10M} (12T, 15 ops, dual-setup 3D airfoil + 11 internal threads). \textbf{(b)} Total multi-tool shop cycle time comparing Naive CAM, Fair Same-Speed, and Optimal-Chipload DiffCAM ($\mathbf{-29.7\%}$ same-speed, $\mathbf{-38.4\%}$ optimal-chipload, $\mathbf{10/10}$ pass, $\mathbf{0.000\text{ mm}^3}$ gouge).}
+  \label{fig:exp7}
+  \vspace{-0.6em}
+\end{figure*}
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Exp7 Arbitrary ISO~10303-21 \texttt{.step} Benchmark Across All 10 \texttt{TITAN-1M--10M} Building-Block Parts (Al 6061-T6, US Imperial Haas Shop Crib + \texttt{T99} WIPS-R Probing).} Setup indicates auto-selected $SO(3)$ orientation and single (\texttt{G54}) vs.\ dual (\texttt{G54+G55} \texttt{M00} flip + re-probe) workholding; all $10/10$ parts achieve $0.000\text{ mm}^3$ gouge, zero vise/holder/rapid collisions, and $6/6$ dialect compilation ($59{,}247$ total Haas NGC lines, $199.5\text{ s}$ total wall time).}
+  \label{tab:exp7_titan}
+  \vspace{-0.4em}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llllccccccccc}
+    \toprule
+    \textbf{Part (\texttt{.step})} & \textbf{Setup / WCS} & \textbf{Part Dims} (mm) & \textbf{Recognized B-Rep Features \& Topologies} & \textbf{Tools / Ops} & \textbf{Plan} (s) & \textbf{$T_{\text{naive}}$} (s) & \textbf{$T_{\text{same}}$} (s) & \textbf{$T_{\text{opt}}$} (s) & \textbf{$-\Delta T_{\text{same}}$} & \textbf{$-\Delta T_{\text{opt}}$} & \textbf{Gouge} ($\text{mm}^3$) & \textbf{Haas Lines} \\
+    \midrule
+    \texttt{Titan-M1} & $+Z$ (\texttt{G54}) & $101.6\!\times\!48.3\!\times\!19.1$ & Stepped pocket, $7$ holes/c-bores/c-sinks, \texttt{\#47} pilot & $8\text{ T} / 8\text{ Ops}$ & $6.6$ & $738.3$ & $519.2$ & $476.3$ & $29.7\%$ & $35.5\%$ & $0.000$ & $2{,}457$ \\
+    \texttt{Titan-M2} & $+Y\!\to\!+Z$ (\texttt{G54}) & $127.0\!\times\!49.5\!\times\!19.1$ & Open boss, angled slots, $6$ holes/c-bores, $16$ chamfers & $7\text{ T} / 8\text{ Ops}$ & $7.3$ & $754.4$ & $485.5$ & $391.5$ & $35.7\%$ & $48.1\%$ & $0.000$ & $2{,}505$ \\
+    \texttt{Titan-M3} & $+Y\!\to\!+Z$ (\texttt{G54}) & $49.5\!\times\!49.5\!\times\!19.1$ & Radial ribs, $7$ holes/c-bores, $1$ c-sink, $6\times$\texttt{\#10-24} thr & $10\text{ T} / 10\text{ Ops}$ & $10.8$ & $781.5$ & $585.6$ & $509.2$ & $25.1\%$ & $34.8\%$ & $0.000$ & $4{,}789$ \\
+    \texttt{Titan-M4} & $+Z$ (\texttt{G54+G55}) & $56.8\!\times\!49.5\!\times\!19.1$ & Dual-setup island pocket, $3$ c-bores/thr, $9$ chamfers & $9\text{ T} / 12\text{ Ops}$ & $14.8$ & $830.0$ & $676.7$ & $609.1$ & $18.5\%$ & $26.6\%$ & $0.000$ & $5{,}904$ \\
+    \texttt{Titan-M5} & $+Y\!\to\!+Z$ (\texttt{G54}) & $49.5\!\times\!49.5\!\times\!19.1$ & Hex hub, radial slots, $5$ holes/c-bores/thr, $10$ chamf & $8\text{ T} / 9\text{ Ops}$ & $10.8$ & $760.0$ & $461.2$ & $407.1$ & $39.3\%$ & $46.4\%$ & $0.000$ & $3{,}838$ \\
+    \texttt{Titan-M6} & $+Y\!\to\!+Z$ (\texttt{G54}) & $49.5\!\times\!49.5\!\times\!19.1$ & Webbed star pocket, $9$ holes, $4$ c-sinks, $20$ chamfers & $8\text{ T} / 8\text{ Ops}$ & $6.0$ & $472.4$ & $386.8$ & $352.7$ & $18.1\%$ & $25.3\%$ & $0.000$ & $2{,}356$ \\
+    \texttt{Titan-M7} & $+Z$ (\texttt{G54+G55}) & $111.1\!\times\!49.5\!\times\!19.1$ & Dual-setup tri-lobe, $4$ holes/c-bores, $30$ chamfers & $7\text{ T} / 10\text{ Ops}$ & $11.9$ & $1067.3$ & $661.6$ & $547.9$ & $38.0\%$ & $48.7\%$ & $0.000$ & $3{,}290$ \\
+    \texttt{Titan-M8} & $+Z$ (\texttt{G54+G55}) & $138.4\!\times\!49.5\!\times\!19.1$ & Dual-setup twin bores, $2$ c-bores/c-sinks, $8$ chamfers & $9\text{ T} / 12\text{ Ops}$ & $16.7$ & $1058.4$ & $710.0$ & $594.6$ & $32.9\%$ & $43.8\%$ & $0.000$ & $4{,}296$ \\
+    \texttt{Titan-M9} & $+Y\!\to\!+Z$ (\texttt{G54}) & $152.4\!\times\!48.2\!\times\!19.1$ & \textbf{6$\times$ 3D B-spline dome ($1/4''$ Ball)}, $5$ c-bores, $8$ chamf & $10\text{ T} / 10\text{ Ops}$ & $22.9$ & $1662.6$ & $1371.4$ & $1235.4$ & $17.5\%$ & $25.7\%$ & $0.000$ & $11{,}260$ \\
+    \texttt{Titan-M10} & $+Y\!\to\!+Z$ (\texttt{G54+G55}) & $203.2\!\times\!48.3\!\times\!21.5$ & \textbf{Dual-setup 8$\times$ 3D airfoil ($1/4''$ Ball)}, $11$ holes/thr & $12\text{ T} / 15\text{ Ops}$ & $45.7$ & $4335.8$ & $2519.5$ & $\mathbf{2222.4}$ & $\mathbf{41.9\%}$ & $\mathbf{48.7\%}$ & $0.000$ & $18{,}552$ \\
+    \midrule
+    \textbf{Mean / Pass} & \multicolumn{3}{l}{\textbf{10/10 Arbitrary STEP Solids ($4\times$ \texttt{G54+G55} Flips, $2\times$ 3D Ball Scallop, $60/60$ 6-Dialect NC)}} & $\mathbf{8.8\text{ T} / 10.2\text{ Ops}}$ & $\mathbf{15.4}$ & $\mathbf{1306.1}$ & $\mathbf{837.7}$ & $\mathbf{734.6}$ & $\mathbf{29.7\%}$ & $\mathbf{38.4\%}$ & $\mathbf{0.000}$ & $\mathbf{5{,}925}$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{-0.6em}
+\end{table*}
+
+Three findings stand out from Table~\ref{tab:exp7_titan} and Figure~\ref{fig:exp7}:
+\begin{enumerate}
+  \item \textbf{Zero-Touch Multi-Setup \& B-Rep Generalization:} Six side-authored parts (\texttt{M2, M3, M5, M6, M9, M10}) automatically rotate $+Y \mapsto +Z$ under Eq.~\eqref{eq:setup_score}. Four parts (\texttt{M4, M7, M8, M10}) automatically detect underside occlusion or carrier-hat profiling and synthesize full \texttt{Op1 (G54)} $\to$ \texttt{T99} probe $\to$ \texttt{M00} flip $\to$ \texttt{Op2 (G55)} \texttt{OMP40-2} re-probe programs ($10\text{--}15$ operations). Two sculptured parts (\texttt{M9, M10}) isolate 3D B-spline domes/airfoils and finish them via clamped $1/4''$ ball-endmill scallop passes (Eq.~\eqref{eq:ball_cl}).
+  \item \textbf{Safe Crib Fallbacks Under Finite Magazines:} TAMP sequences $7$--$12$ tools per part (mean $8.8\text{ T} / 10.2\text{ Ops}$ including \texttt{T99}), automatically invoking \texttt{helical\_bore} counterboring prior to drilling and, on \texttt{Titan-M1}, substituting a \texttt{\#47} ($0.0785''$) pilot drill while flagging the missing \texttt{\#2-56} micro-thread cutter clearly to the operator.
+  \item \textbf{Substantial Speedups with Strict Zero-Gouge Certification:} Across all $10/10$ parts and $60/60$ compiled 6-dialect programs, gouge volume is identically $\mathbf{0.000\text{ mm}^3}$ with zero vise, holder, or rapid collisions. Fair same-speed stay-down clearing and verified \texttt{G0} air shortcutting cut mean shop cycle time by $\mathbf{29.7\%}$ ($1306.1\text{ s} \to 837.7\text{ s}$), while joint CWE chipload and \texttt{G187} junction optimization reaches $\mathbf{734.6\text{ s}}$ ($\mathbf{-38.4\%}$ mean, up to $\mathbf{-48.7\%}$ on \texttt{Titan-M7} and \texttt{Titan-M10}) at $15.4\text{ s}$ mean planning time per part.
+\end{enumerate}
+
+\section{Practical Implications, Limitations, and Conclusion}
+\label{sec:conclusion}
+
+\textbf{Implications for Small-Batch Shop-Floor Automation.}
+Most machine shops running 3-axis Haas, FANUC, or similar VMCs face a high-mix, low-volume bottleneck: writing, simulating, and proving out CAM programs for 1-off prototypes or 10-part research batches costs more engineering time than machining metal. DiffCAM shows that combining classical geometric CAM invariants ($0.010\text{ in}$ roughing skins plus contour finishing, $\ge 0.050\text{ in}$ Kurt DX6 jaw clearances, and analytical 6-cap feed bounds) with differentiable IPW engagement optimization and native \textbf{WIPS-R} probing closes that workflow without sacrificing transparency. Rather than asking a machinist to trust opaque neural G-code, DiffCAM surfaces its exact stock assumptions, handle-jog pre-position window, tool crib substitutions, and synchronized 3-pane 3D assembly cut simulation before metal is touched.
+
+\textbf{Current Scope and Remaining Frontiers.}
+Four engineering and research frontiers remain open: (1) extending beyond indexed $180^\circ$ \texttt{G54+G55} flips to $3+2$ trunnion indexing or simultaneous 5-axis toolpaths for compound off-axis undercuts; (2) modeling frequency-domain regenerative chatter lobes and thin-wall workpiece compliance alongside static cantilever deflection~\cite{altintas2012manufacturing}; (3) multi-pass 3D stepover co-optimization on freeform NURBS surfaces; and (4) closing the loop with live spindle-load telemetry and coordinate-measuring verification during sustained physical production runs on the Haas Mini Mill.
+
+\textbf{Conclusion.}
+By unifying direct \texttt{.step}/\texttt{.stl} B-Rep ingestion, $SO(3)$ setup and vise workholding, crib-constrained bi-level TAMP, stay-down clearing with $0.010\text{ in}$ finishing skins, differentiable CWE + \texttt{G187} co-optimization, and automated \textbf{Haas WIPS-R} datum probing with operator setup sheets, \textbf{DiffCAM} brings desktop-slicer accessibility to shop-floor 3-axis CNC milling—certifying $10/10$ complex \texttt{TITAN} aerospace solids at $0.000\text{ mm}^3$ gouge with $38.4\%$ faster cycle times.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

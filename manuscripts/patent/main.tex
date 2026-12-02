@@ -1,0 +1,1042 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1.0in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+
+\hypersetup{
+  pdftitle={United States Utility Patent Application: Automated Bi-Level Multi-Setup Subtractive Manufacturing Planning, Dual-Mode Straight-Through Differentiable Cutting Simulation, Joint CWE and Blended-Kinematics Trajectory Co-Optimization, and Hardware-Grounded Controller Qualification},
+  pdfauthor={Nathan Tsoi; Joydeep Biswas}
+}
+
+\Urlmuskip=0mu plus 2mu\relax
+\emergencystretch=2em
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+
+% USPTO 4-digit bracketed paragraph numbering per 37 C.F.R. 1.52(b)(6)
+\newcounter{patpar}
+\newcommand{\ppar}{%
+  \par\refstepcounter{patpar}%
+  \textbf{[\ifnum\value{patpar}<10 000\else\ifnum\value{patpar}<100 00\else\ifnum\value{patpar}<1000 0\fi\fi\fi\arabic{patpar}]}\enspace\ignorespaces%
+}
+
+% Patent section formatting per 37 C.F.R. 1.77
+\newcommand{\patsec}[1]{%
+  \vspace{0.9em}%
+  \begin{center}\textbf{\large\MakeUppercase{#1}}\end{center}%
+  \vspace{0.2em}%
+}
+\newcommand{\patsubsec}[1]{%
+  \vspace{0.55em}%
+  \noindent\textbf{#1}\par\vspace{0.15em}%
+}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+
+\begin{document}
+
+% ============================================================================
+% USPTO UTILITY PATENT APPLICATION HEADER BLOCK (37 C.F.R. 1.71--1.77)
+% ============================================================================
+\begin{center}
+  {\footnotesize \textbf{UNITED STATES PATENT AND TRADEMARK OFFICE}\\
+  NON-PROVISIONAL UTILITY PATENT APPLICATION UNDER 35 U.S.C.\ \S\ 111(a) \& 37 C.F.R.\ \S\ 1.53(b)}\\[0.8em]
+  \rule{\textwidth}{1.2pt}\\[0.6em]
+  {\large \textbf{SYSTEMS, METHODS, AND APPARATUS FOR AUTOMATED BI-LEVEL MULTI-SETUP SUBTRACTIVE MANUFACTURING PLANNING, DUAL-MODE STRAIGHT-THROUGH DIFFERENTIABLE CUTTING SIMULATION, JOINT CUTTER-WORKPIECE ENGAGEMENT AND BLENDED-KINEMATICS TRAJECTORY CO-OPTIMIZATION, AND HARDWARE-GROUNDED CONTROLLER CONFIGURATION AND QUALIFICATION}}\\[0.6em]
+  \rule{\textwidth}{0.6pt}
+\end{center}
+
+\vspace{0.3em}
+{\small
+\begin{tabular}{@{}p{1.85in}p{4.45in}@{}}
+  \textbf{Inventors:} & Nathan Tsoi (Austin, TX, US); Joydeep Biswas (Austin, TX, US) \emph{[Subject to final Application Data Sheet (37 C.F.R.\ \S\ 1.76) inventorship confirmation per 35 U.S.C.\ \S\ 115]} \\
+  \textbf{Applicant / Assignee:} & \emph{[To be designated via Assignment / Application Data Sheet, e.g., Board of Regents, The University of Texas System, or Applicant Entity]} \\
+  \textbf{Suggested CPC Classes:} & G05B 19/4097; G05B 19/416; G05B 19/4069; G05B 19/4103; G06F 30/17; G06T 17/10; G06N 3/084; G06N 3/092; B23Q 15/00 \\
+  \textbf{Drawing Sheets:} & 7 Sheets (\textbf{FIG.\ 1} -- \textbf{FIG.\ 7}; Black-and-White Line Art per 37 C.F.R.\ \S\ 1.84) \\
+  \textbf{Total Claims:} & 30 Claims (5 Independent Claims: \textbf{1}, \textbf{10}, \textbf{17}, \textbf{21}, \textbf{28}; 25 Dependent Claims) \\
+\end{tabular}
+}
+\vspace{0.4em}
+\hrule
+\vspace{0.8em}
+
+% ============================================================================
+% SPECIFICATION
+% ============================================================================
+
+\patsec{Cross-Reference to Related Applications}
+
+\ppar This application claims priority to any applicable provisional patent application identified in the accompanying Application Data Sheet (37 C.F.R.\ \S\ 1.76), the entire disclosure of which is incorporated herein by reference.
+
+\patsec{Statement Regarding Federally Sponsored Research or Development}
+
+\ppar \emph{[Practitioner Note: Confirm funding provenance prior to filing. If no federal grant funds supported reduction to practice, replace with: ``Not applicable.'' If supported in whole or in part by federal grant funding under 35 U.S.C.\ \S\S\ 200--212, insert standard 37 C.F.R.\ \S\ 401.14(f)(4) clause: ``This invention was made with government support under Grant No.\ [XXXXXXX] awarded by [Agency]. The government has certain rights in the invention.'']}
+
+\patsec{Technical Field}
+
+\ppar The present disclosure relates generally to computer-aided manufacturing (CAM), computer numerical control (CNC) machine-tool configuration, physical simulation of subtractive material removal, differentiable programming, and machine learning.
+
+\ppar More specifically, disclosed embodiments provide automated bi-level task-and-motion planning (TAMP) from three-dimensional (3D) boundary-representation (B-Rep) or tessellated solid models, dual-mode smooth-to-hard Straight-Through Estimator (STE) volumetric and chronological dexel cutting simulation, joint spatial-waypoint and per-station feedrate co-optimization coupling stadium-endcap Martellotti cutter-workpiece engagement (CWE) with reverse-mode corner-blended CNC junction kinematics, amortized differentiable-policy warm-starting with graph-detached test-time trajectory overfitting, and bidirectional configuration compilation, digital-twin qualification, and virtual-time microcontroller execution on CNC machine tools.
+
+\patsec{Background}
+
+\ppar Subtractive Computer Numerical Control (CNC) milling, drilling, boring, and surfacing remain foundational manufacturing processes for aerospace, automotive, medical, robotics, and defense hardware. Despite decades of computer-aided design (CAD) and CAM software development, converting a 3D solid blueprint (such as an ISO~10303-21 \texttt{STEP} boundary-representation model or tessellated mesh) into collision-free, gouge-free, cycle-time-optimal multi-setup G-code remains heavily bottlenecked by manual engineering configuration and decoupled geometric heuristics.
+
+\ppar First, conventional declarative CAM systems require human machinists or bespoke scripts to manually configure work coordinate systems (such as \texttt{G54} and \texttt{G55}), fixture clamping envelopes, operation trees, height chains, tool selections, and cutting presets. Static algebraic parameter defaults (for example, setting stepover to a fixed fraction of tool diameter) ignore shop-specific tool-magazine availability, automatic tool changer (ATC) swap latency, alloy-specific cutting force mechanics, spindle power and torque envelopes, cantilevered flute-core bending deflection, and underside feature occlusion requiring flipped soft-jaw workholding. Conversely, emerging data-driven sequence predictors output only high-level operation labels without synthesizing fallback boring or pilot-drilling cycles when exact tools are absent from a shop crib, and without propagating an exact carved in-process workpiece (IPW) across setups into continuous physics-grounded trajectory optimization.
+
+\ppar Second, existing NC verification and toolpath optimization engines suffer from a fundamental mathematical dichotomy between exact Boolean feasibility and differentiability. Hard Constructive Solid Geometry (CSG), octree, and Z-buffer/dexel verifiers apply piecewise-constant Boolean subtraction ($\phi_{t+1} = \max(\phi_t, -d_{\text{tool}})$ or $z_{\text{after}} = \min(z_{\text{before}}, z_{\text{cut}})$), producing identically zero spatial gradients ($\nabla = \mathbf{0}$) whenever a cutter moves through air and undefined gradients at surface kinks. Attempting to bypass Boolean non-differentiability by replacing the geometric cutting kernel with a learned neural-network surrogate introduces out-of-distribution (OOD) approximation errors when trajectories deform into thin ribs or self-overlapping passes, destroying exact zero-gouge blueprint guarantees. Conversely, naive smooth CSG relaxations suffer numerical exponential overflow in single-precision (\texttt{float32}) arithmetic at sharp stiffnesses, accumulate systematic surface-band over-erosion across dozens of sequential passes, exhibit linear-in-horizon \texttt{float32} reverse-mode adjoint truncation drift across multi-hundred-segment toolpaths, and permit false ``self-clearing'' collision escapes if tool-holder clearance is evaluated against post-cut rather than pre-cut stock.
+
+\ppar Third, physics-based post-processing feedrate schedulers treat the spatial toolpath polyline $(\mathbf{p}_0, \dots, \mathbf{p}_M)$ as frozen input and modulate only block feedrates $F_k$ from forward dexel intersections. Because spatial coordinates are frozen, such schedulers cannot deform lateral XY passes to equalize radial immersion in concave corners, nor collapse chronological zero-material-removal cutting loops into verified rapid bridges. Worse, on finely discretized CAM polylines (chord lengths $\ell_k \sim 0.5\text{--}2.5\text{ mm}$), two severe physical errors arise: (a) normalizing engaged dexel area solely by rectangular chord area $\ell_{xy,k} D$ ignores the cutter's semicircular endcaps ($\pi R^2$), artificially inflating estimated radial immersion on short segments and starving feedrates; and (b) greedily raising block feedrates $s_k$ on light cuts inflates velocity-vector discontinuities $\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2$ at adjacent polyline junctions under CNC corner-blending interpolators (such as \texttt{G64}, \texttt{G187}, \texttt{G05.1}, or polynomial corner rounding), triggering severe axis deceleration that paradoxically \emph{increases} physical cycle time.
+
+\ppar Fourth, model-free reinforcement learning (RL) and black-box evolutionary optimizers scale poorly on multi-hundred-segment trajectories because scalar reward estimators exhibit gradient variance scaling linearly with parameter dimension ($\mathcal{O}(D/\sigma^2)$). Zero-shot deployment of a fixed neural policy on unseen part geometries suffers residual spindle overloads or suboptimal chip loads due to finite network capacity, while episode-level RL fine-tuning at test time requires hundreds of rollouts and multiple seconds of latency without converging.
+
+\ppar Fifth, offline CAM optimizers are typically disconnected from the live configuration files, kinematic trees, tool tables, trajectory planners, and real-time microcontroller step generators of physical CNC controllers. Micro-segmented producer CAM toolpaths degrade gradient conditioning when fed directly into long-horizon optimizers, while unverified G-code edits risk violating controller height-chain, holder-frustum, or servo-acceleration invariants on physical hardware. Accordingly, there exists a compelling need for a unified, mathematically rigorous, self-contained CAM and CNC control architecture that overcomes these technical limitations.
+
+\patsec{Summary}
+
+\ppar Aspects of the present disclosure solve the foregoing technical problems by providing computer-implemented methods, systems, CNC controller apparatus, and non-transitory computer-readable media for automated bi-level subtractive manufacturing planning, dual-mode Straight-Through Estimator (STE) differentiable cutting simulation, joint cutter-workpiece engagement (CWE) and corner-blended junction-kinematics trajectory co-optimization, hybrid differentiable-policy warm-starting with detached inference-time trajectory overfitting, and hardware-grounded CNC configuration compilation and qualification.
+
+\ppar In a first aspect, a computer-implemented method optimizes a multi-segment subtractive machining toolpath for machining a target part geometry from a workpiece billet on a CNC machine tool. A seed toolpath is parameterized using wall-pinned drift-free spatial parameters bounded by analytical blueprint wall clearance together with bounded per-station cutting speeds. Across optimization iterations executed in double-precision floating-point arithmetic, a forward pass computes exact Boolean material removal against an evolving in-process workpiece (via exact 3D swept-cylinder signed distance subtraction with vertical-admissibility clamping or chronological dexel clipping) to evaluate exact blueprint gouge, uncut residual, and pre-cut assembly collisions. Simultaneously, a reverse-mode automatic differentiation pass propagates analytical gradients through a Straight-Through Estimator (STE) surrogate coupling stabilized smooth spatial cutting derivatives, stadium-endcap-normalized regularized Martellotti radial chip-thinning physics, chronological pre-cut safety barriers, and coupled tri-diagonal velocity and spatial-chord pullbacks of acceleration-bounded corner-blended CNC junction durations. Chronological zero-removal cutting detours are collapsed into full-cutter-radius-verified rapid bridges or direct chords, and verified numerical control instructions are emitted or executed to machine the physical workpiece.
+
+\ppar In a second aspect, an automated bi-level task-and-motion planning (TAMP) method compiles a 3D boundary-representation (\texttt{STEP}) or mesh solid model, stock alloy specification, and active shop tool-crib inventory directly into multi-setup CNC programs. Trimmed $(u,v)$ parametric faces and coaxial hole/counterbore/countersink/thread topologies are extracted; six cardinal $SO(3)$ setup orientations are scored; sacrificial bottom carrier-hat stock is synthesized when lateral clamping faces are absent; and $+Z$ roof raycast-occlusion analysis automatically partitions occluded underside features into a $180^\circ$ X-flipped second setup (\texttt{G55}) held in contoured soft jaws via stock inversion $\mathcal{F}(x,y,z) = (x, -y, -L_z - z)$ following a programmed stop (\texttt{M00}). Discrete tools are selected from the active shop crib across a ten-stage technological precedence directed acyclic graph (DAG) under an ATC-swap-amortized cycle-time objective with automatic helical-bore and pilot-drill fallback synthesis and closed-form six-constraint affine feedrate clamping (including cantilevered flute-core deflection). A persistent carved IPW heightfield is propagated chronologically across operations and setup flips into facet-safe Euclidean-distance-transform (EDT) pocket clearing, inverse-offset 3D ball/bull-nose scallop surfacing, and downstream STE CWE/junction trajectory co-optimization.
+
+\ppar In a third aspect, a hybrid amortized inference and test-time trajectory refinement system trains a compact, local scale-invariant neural policy offline over per-station CWE immersion, wall-clearance, corner-cosine, and target chip-thickness features using truncated analytical STE cutting gradients. Upon receiving an unseen part geometry at inference time, the system executes a single millisecond-scale forward pass to warm-start residual trajectory and feedrate parameters $\boldsymbol{\theta}^{(0)}$, explicitly detaches the neural network computation graph from the autodiff tape, and executes $K$ direct parameter-space STE gradient updates (for example, $K \in [4, 32]$) followed by chronological air-shortcut collapse and hard-oracle safety gating---achieving near-optimal chip-thickness compliance in sub-second wall time.
+
+\ppar In a fourth aspect, a hardware-grounded CNC configuration compiler, digital-twin qualification engine, and virtual-time motion controller ingests controller initialization parameters (\texttt{.ini}), tool-table entries (\texttt{.tbl}), and a cryptographically SHA-256-verified \texttt{MachineDefinition} kinematic/spindle/ATC/holder/fixture sidecar directly into the TAMP and differentiable kinematics/CWE loss; compiles raw CAD solids into schema-validated \texttt{CamDocument}/\texttt{CamJob} structures satisfying strict \texttt{HeightChain} and \texttt{HolderSpec} frustum invariants without manual algebraic expression authoring; qualifies emitted G-code through a headless real-interpreter and trajectory-planner digital twin computing certified \texttt{[lower, upper]} material-removal volume brackets and multi-tier assembly clearances; and streams fixed-point virtual-time $\tau$ trajectory samples over a bounded lookahead window to a hardware microcontroller step generator governed by a real-time playback scalar $s(t) \in [0, 1]$.
+
+\ppar In a fifth aspect, a non-transitory computer-readable storage medium stores instructions executing the double-precision dual-mode STE TAMP/CWE compiler, generating SHA-256-pinned bidirectional segment-to-line \texttt{ProgramMap}s across multiple commercial CNC controller dialects, and driving a synchronized multi-pane 3D assembly inspection interface.
+
+\patsec{Brief Description of the Drawings}
+
+\ppar The accompanying drawings, which are incorporated into and constitute part of this specification, illustrate exemplary embodiments of the invention in accordance with 37 C.F.R.\ \S\ 1.84 and, together with the Detailed Description, serve to explain the principles of the disclosure:
+
+\ppar \textbf{FIG.\ 1} depicts a system-level block diagram (\textbf{100}) of an autonomous bi-level CAD-to-G-code compiler, dual-mode STE trajectory co-optimizer, and hardware-grounded CNC digital-twin and virtual-time microcontroller execution system.
+
+\ppar \textbf{FIG.\ 2} illustrates the computational graph and geometric cross-section (\textbf{200}) of the 3D swept-cylinder dual-mode smooth-to-hard Straight-Through Estimator (STE) cutting simulator, including vertical-admissibility clamping $[\lambda_{\text{lo}}, \lambda_{\text{hi}}]$, chronological pre-cut assembly barriers, stiffness continuation $k(n)$, and surface-band median bias calibration.
+
+\ppar \textbf{FIG.\ 3} illustrates the chronological 2.5D/multi-axis dexel cutter-workpiece engagement (CWE) and corner-blended junction kinematics architecture (\textbf{300}), detailing stadium-endcap swept-area normalization, smooth Martellotti chip thinning, wall-pinned vertical-column waypoint grouping, and coupled tri-diagonal velocity and chord pullbacks across stations $(k-1, k, k+1)$.
+
+\ppar \textbf{FIG.\ 4} depicts a process and geometric transformation diagram (\textbf{400}) of the upstream bi-level multi-setup \texttt{STEP} B-Rep TAMP engine, showing $+Z$ roof raycast-occlusion partitioning, sacrificial carrier-hat \texttt{Op1 (G54)} parallel-jaw clamping, $180^\circ$ X-axis stock inversion $\mathcal{F}$ into \texttt{Op2 (G55)} contoured soft jaws, and ATC-amortized ten-stage precedence DAG fallback synthesis.
+
+\ppar \textbf{FIG.\ 5} depicts the hybrid amortized differentiable policy warm-start (\texttt{SHAC}) and graph-detached $K$-step inference-time trajectory overfitting (\texttt{Overfit-$K$}) pipeline (\textbf{500}) with chronological full-cutter-radius-verified air-detour collapse.
+
+\ppar \textbf{FIG.\ 6} illustrates the bidirectional hardware-grounded configuration synthesis, cryptographic \texttt{MachineDefinition} sidecar binding, digital-twin \texttt{PlanQualification} volume-bracket gate, and 1~kHz virtual-time $\tau$ microcontroller playback governor loop (\textbf{600}).
+
+\ppar \textbf{FIG.\ 7} presents empirical reduction-to-practice performance characteristics (\textbf{700}), comparing soft-to-hard occupancy drift and gradient SNR across stiffness $k$, \texttt{float32} versus \texttt{float64} horizon adjoint drift, test-time \texttt{Overfit-$K$} versus zero-order RL fine-tuning on unseen parts, and multi-setup aerospace \texttt{STEP} cycle-time reductions.
+
+% ============================================================================
+% PATENT DRAWING SHEETS (SHEETS 1/7 TO 7/7 --- USPTO BLACK & WHITE LINE ART)
+% ============================================================================
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 1 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >=Latex,
+  box/.style={draw, thick, rectangle, rounded corners=2pt, align=center, minimum height=0.72cm, inner sep=4pt},
+  dbox/.style={draw, thick, dashed, rectangle, rounded corners=3pt, inner sep=6pt}
+]
+  % Inputs
+  \node[box, minimum width=3.6cm] (cad) at (0, 8.6) {\textbf{102} 3D B-Rep (\texttt{.step}) /\\Watertight Mesh (\texttt{.stl})};
+  \node[box, minimum width=3.6cm] (crib) at (4.4, 8.6) {\textbf{104} Alloy Stock Spec \&\\Active Shop Tool Crib $\mathcal{C}$};
+  \node[box, minimum width=4.2cm] (mach) at (9.1, 8.6) {\textbf{106} Controller \texttt{.ini}/\texttt{.tbl} \&\\SHA-256 \texttt{MachineDefinition}};
+
+  % Upstream TAMP (110)
+  \node[box, minimum width=12.6cm, minimum height=1.55cm] (tamp) at (4.65, 6.6) {
+    \textbf{110} \textbf{Upstream Bi-Level Multi-Setup Task-and-Motion Planner (TAMP) \& Config Compiler}\\
+    \textbf{112} $(u,v)$ Trim B-Rep \& Coaxial Feature Graph $\;\rightarrow\;$ \textbf{114} 6-Cardinal $SO(3)$ Score \& $+Z$ Occlusion Flip (\texttt{G54}/\texttt{G55})\\
+    \textbf{116} 10-Stage DAG, ATC Crib Fallbacks \& 6-Cap Deflection Clamp $\;\rightarrow\;$ \textbf{118} Schema-Valid \texttt{CamJob} + Facet-Safe EDT/Scallop Seeds
+  };
+
+  % Persistent IPW (120)
+  \node[box, minimum width=3.5cm, minimum height=2.5cm] (ipw) at (-0.05, 3.85) {
+    \textbf{120} \textbf{Chronological}\\
+    \textbf{Persistent IPW}\\
+    $z_{\text{IPW}}^{(o+1)} \leftarrow z_{\text{final}}^{(o)}$\\
+    Flip $\mathcal{F}$ at \texttt{M00}\\
+    3D SDF $\phi_t$ / Dexels
+  };
+
+  % Warm start (122)
+  \node[box, minimum width=3.5cm, minimum height=1.1cm] (shac) at (4.1, 4.55) {
+    \textbf{122} Local Scale-Invariant\\STE Policy $\boldsymbol{\pi}_{\psi^\star}$ (\texttt{<3.5ms})
+  };
+  \node[box, minimum width=3.5cm, minimum height=1.0cm] (detach) at (4.1, 3.15) {
+    \textbf{124} Graph Detach $\operatorname{sg}[\boldsymbol{\theta}^{(0)}]$\\+ Wall-Pinned Basis
+  };
+
+  % Core STE Co-Optimizer (130)
+  \node[box, minimum width=4.8cm, minimum height=2.5cm] (ste) at (8.8, 3.85) {
+    \textbf{130} \textbf{Dual-Mode \texttt{float64} STE}\\
+    \textbf{Trajectory \& Feed Co-Optimizer}\\
+    \textbf{132} Hard Forward $\phi_{t+1}^{\text{hard}}$ / Dexels\\
+    \textbf{134} Annealed LSE + Pre-Cut Barriers\\
+    \textbf{136} Endcap Martellotti CWE +\\Tri-Diagonal \texttt{G187}/\texttt{G64} Pullbacks
+  };
+
+  % Air Shortcut + Post + Twin (140)
+  \node[box, minimum width=5.9cm, minimum height=1.35cm] (air) at (1.35, 1.35) {
+    \textbf{138} \textbf{Chronological Air-Detour Collapse}\\
+    Full-Radius Inflated Disk Verified\\
+    \texttt{rapid\_bridge} (\texttt{G0}) / \texttt{g1\_chord} + Line Search
+  };
+  \node[box, minimum width=6.1cm, minimum height=1.35cm] (twin) at (7.95, 1.35) {
+    \textbf{140} \textbf{6-Dialect Post \& Digital-Twin Gate}\\
+    SHA-256 \texttt{ProgramMap} + 3-Tier Assembly Oracle\\
+    + Certified \texttt{[lower, upper]} \texttt{PlanQualification}
+  };
+
+  % Physical Hardware / UI (144, 146, 148)
+  \node[box, minimum width=5.9cm, minimum height=1.1cm] (ui) at (1.35, -0.35) {
+    \textbf{144} 3-Pane Synchronized 3D Stock, Fixture,\\\& 3-Tier Tool-Assembly Inspection UI
+  };
+  \node[box, minimum width=6.1cm, minimum height=1.1cm] (mcu) at (7.95, -0.35) {
+    \textbf{146} Physical CNC Spindle/Axes \& \textbf{148} 1~kHz\\\texttt{Q16.16} Virtual-Time $\tau$ MCU Governor $s(t)\in[0,1]$
+  };
+
+  % Arrows
+  \draw[->, thick] (cad.south) -- (cad.south |- tamp.north);
+  \draw[->, thick] (crib.south) -- (crib.south |- tamp.north);
+  \draw[->, thick] (mach.south) -- (mach.south |- tamp.north);
+  \draw[->, thick] (mach.east) -- ++(0.35,0) |- (ste.east);
+  \draw[->, thick] (tamp.south -| ipw.north) -- (ipw.north);
+  \draw[->, thick] (tamp.south -| shac.north) -- (shac.north);
+  \draw[->, thick] (tamp.south -| ste.north) -- (ste.north);
+  \draw[->, thick] (shac.south) -- (detach.north);
+  \draw[->, thick] (detach.east) -- (ste.west |- detach.east);
+  \draw[<->, thick] (ipw.east) -- (shac.west |- ipw.east);
+  \draw[->, thick] (ipw.south) |- ([yshift=0.2cm]ste.south west) -- (ste.south west);
+  \draw[->, thick] (ste.south) -- (ste.south |- twin.north);
+  \draw[->, thick] (ste.south -| air.north) -- (air.north);
+  \draw[->, thick] (air.east) -- (twin.west);
+  \draw[->, thick] (twin.south -| ui.north) -- (ui.north);
+  \draw[->, thick] (twin.south) -- (mcu.north);
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 1} --- End-to-End Autonomous CAM, Differentiable STE Optimization, and CNC Controller Architecture (\textbf{100}).}
+\end{figure}
+
+% ------------------------- FIG. 2 -------------------------
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 2 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >=Latex,
+  box/.style={draw, thick, rectangle, rounded corners=2pt, align=center, inner sep=4pt}
+]
+  % Left Panel: 3D Swept Cylinder & Pre-Cut Holder Geometry
+  \draw[thick] (-0.2, 4.2) rectangle (6.1, 9.5);
+  \node[anchor=north west] at (-0.1, 9.4) {\textbf{202} Swept Cutter \& Pre-Cut Holder SDF};
+
+  % Stock profile before cut t
+  \draw[thick, fill=gray!12] (0.2, 4.5) -- (0.2, 7.3) -- (2.5, 7.3) -- (2.5, 6.2) -- (5.7, 6.2) -- (5.7, 4.5) -- cycle;
+  \node at (1.35, 5.2) {\textbf{204} Pre-Cut Stock $\phi_t \le 0$};
+
+  % Holder frustum at t
+  \draw[thick] (3.0, 8.9) -- (4.6, 8.9) -- (4.35, 7.8) -- (3.25, 7.8) -- cycle;
+  \node[anchor=west] at (4.62, 8.45) {\textbf{206} Holder};
+  % Shank
+  \draw[thick] (3.5, 7.8) rectangle (4.1, 7.05);
+  \node[anchor=west] at (4.15, 7.45) {\textbf{208} Shank};
+  % Swept cutter a -> b
+  \draw[thick, dashed] (2.0, 5.5) rectangle (2.8, 6.8);
+  \draw[thick] (3.4, 5.2) rectangle (4.2, 6.5);
+  \draw[->, thick] (2.4, 5.5) -- (3.8, 5.2) node[midway, below] {\textbf{210} Sweep $\mathbf{a}\!\to\!\mathbf{b}$};
+  \draw[<->, densely dotted, thick] (2.5, 7.3) -- (3.25, 7.8) node[midway, above left, inner sep=1pt] {\textbf{212} $m_h$};
+  \node[align=left, anchor=west] at (0.25, 8.45) {\textbf{214} Exact Vertical\\Interval $[\lambda_{\text{lo}},\lambda_{\text{hi}}]$\\$\lambda = \operatorname{clip}(\lambda_{xy},\lambda_{\text{lo}},\lambda_{\text{hi}})$};
+
+  % Right Panel: Dual-Mode STE Graph
+  \node[box, minimum width=5.6cm] (theta) at (9.6, 9.0) {\textbf{216} Parameters $\boldsymbol{\theta} \in \mathbb{R}^D$ (\texttt{float64})};
+
+  \node[box, minimum width=2.65cm, minimum height=1.7cm] (hard) at (8.05, 7.1) {
+    \textbf{218} \textbf{Hard Forward}\\
+    $\phi_{t+1}^{\text{hard}} = \max(\phi_t^{\text{hard}},$\\
+    $-d_{\text{tool}}^{\text{sharp}})$
+  };
+  \node[box, minimum width=2.65cm, minimum height=1.7cm] (soft) at (11.15, 7.1) {
+    \textbf{220} \textbf{Smooth LSE}\\
+    $m + \frac{1}{\kappa}\ln(e^{\kappa(a-m)}$\\
+    $+ e^{\kappa(b-m)})$
+  };
+
+  \node[box, minimum width=2.65cm, minimum height=1.35cm] (hloss) at (8.05, 5.05) {
+    \textbf{222} Exact Loss $\mathcal{L}_{\text{hard}}$\\
+    \& Lexicographic Rank
+  };
+  \node[box, minimum width=2.65cm, minimum height=1.35cm] (sloss) at (11.15, 5.05) {
+    \textbf{224} Soft Loss $\mathcal{L}_k$\\
+    + Pre-Cut $\phi_t$ Barriers
+  };
+
+  \node[box, minimum width=5.75cm, minimum height=1.15cm] (steop) at (9.6, 3.25) {
+    \textbf{226} \textbf{STE Surrogate Operator}\\
+    $\mathcal{L}_{\text{STE}}(\boldsymbol{\theta};k) = \mathcal{L}_{\text{hard}}(\boldsymbol{\theta}) + (\mathcal{L}_k(\boldsymbol{\theta}) - \operatorname{sg}[\mathcal{L}_k(\boldsymbol{\theta})])$
+  };
+
+  \node[box, minimum width=4.0cm, minimum height=1.1cm] (cal) at (2.0, 2.55) {
+    \textbf{228} \textbf{Surface-Band Calibrator}\\
+    $\widehat{\delta}_{\text{bias}} = \operatorname{median}_{x\in\mathcal{B}}(\phi_T^{\text{hard}} - \widetilde{\phi}_T)$
+  };
+  \node[box, minimum width=4.0cm, minimum height=1.1cm] (sched) at (2.0, 1.05) {
+    \textbf{230} \textbf{Continuation \& Backtrack}\\
+    Anneal $k(n): k_{\min}\!\to\!k_{\max}$; LR $/2$
+  };
+  \node[box, minimum width=5.75cm, minimum height=1.1cm] (grad) at (9.6, 1.45) {
+    \textbf{232} Forward Value $= \mathcal{L}_{\text{hard}}(\boldsymbol{\theta})$ \quad|\quad Reverse $\nabla_{\boldsymbol{\theta}}\mathcal{L}_{\text{STE}} = \nabla_{\boldsymbol{\theta}}\mathcal{L}_k(\boldsymbol{\theta})$
+  };
+
+  \draw[->, thick] (theta.south -| hard.north) -- (hard.north);
+  \draw[->, thick] (theta.south -| soft.north) -- (soft.north);
+  \draw[->, thick] (hard.south) -- (hloss.north);
+  \draw[->, thick] (soft.south) -- (sloss.north);
+  \draw[->, thick] (hloss.south) -- (hloss.south |- steop.north);
+  \draw[->, thick] (sloss.south) -- (sloss.south |- steop.north);
+  \draw[->, thick] (steop.south) -- (grad.north);
+  \draw[->, thick, dashed] (grad.east) -- ++(0.35,0) |- (theta.east) node[pos=0.25, right, align=left] {\textbf{234}\\Adam\\Step};
+  \draw[->, thick] (hloss.west) -| (cal.north);
+  \draw[->, thick] (cal.east) -- (sloss.west |- cal.east);
+  \draw[->, thick] (sched.east) -- (grad.west |- sched.east);
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 2} --- Dual-Mode Smooth-to-Hard STE Cutting Computational Graph and Pre-Cut Assembly Geometry (\textbf{200}).}
+\end{figure}
+
+% ------------------------- FIG. 3 -------------------------
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 3 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >=Latex,
+  box/.style={draw, thick, rectangle, rounded corners=2pt, align=center, inner sep=4pt}
+]
+  % Top-Left: Stadium Endcap Swept CWE Footprint
+  \draw[thick] (0.0, 5.2) rectangle (6.1, 9.4);
+  \node[anchor=north west] at (0.1, 9.3) {\textbf{302} Stadium-Endcap Swept Dexel CWE};
+  \draw[thick, fill=gray!15] (1.9, 6.2) -- (4.1, 6.2) arc (-90:90:0.95) -- (1.9, 8.1) arc (90:270:0.95);
+  \draw[dashed, thick] (1.9, 6.2) rectangle (4.1, 8.1);
+  \fill (1.9, 7.15) circle (2pt) node[below left] {$\mathbf{p}_k$};
+  \fill (4.1, 7.15) circle (2pt) node[below right] {$\mathbf{p}_{k+1}$};
+  \draw[<->, thick] (1.9, 5.85) -- (4.1, 5.85) node[midway, below] {\textbf{304} $\ell_{xy,k}$};
+  \node at (5.05, 7.85) {\textbf{306} $+\pi R^2$};
+  \node[align=center] at (3.05, 7.45) {\textbf{308} $A_{\text{swept},k} =$\\$\ell_{xy,k}D + \pi R^2$};
+
+  % Top-Right: Wall-Pinned Vertical-Column Grouping
+  \draw[thick] (6.5, 5.2) rectangle (12.6, 9.4);
+  \node[anchor=north west] at (6.6, 9.3) {\textbf{310} Vertical-Column Waypoint Grouping};
+  \draw[ultra thick] (7.1, 5.5) -- (7.1, 8.5);
+  \node[rotate=90] at (6.82, 7.0) {\textbf{312} Blueprint Wall};
+  \draw[->, thick] (8.8, 8.5) -- (8.8, 6.0) node[midway, right] {\textbf{314} Shared Plunge Group $g$};
+  \fill (8.8, 8.5) circle (2.2pt);
+  \fill (8.8, 7.25) circle (2.2pt);
+  \fill (8.8, 6.0) circle (2.2pt);
+  \draw[<->, densely dashed, thick] (7.1, 6.0) -- (8.8, 6.0) node[midway, below] {\textbf{316} $r_g = d_{\text{wall}} - \delta_m$};
+  \node[align=left] at (10.75, 6.6) {$\Delta\mathbf{p}_{xy,g} =$\\$r_g\tanh(\mathbf{u}_{xy}[g])$};
+
+  % Bottom: Coupled Martellotti CWE + Tri-Diagonal Junction Pullback
+  \node[box, minimum width=3.8cm, minimum height=1.65cm] (mart) at (1.95, 3.65) {
+    \textbf{318} \textbf{Smooth Martellotti}\\
+    $u_k \!\to\! \psi_{\text{thin}}(u_k)$\\
+    $h_{\text{ex},k} = \frac{60 s_k}{N_{\text{RPM}}z_f}\psi_{\text{thin}}(u_k)$
+  };
+  \node[box, minimum width=3.9cm, minimum height=1.65cm] (junc) at (6.35, 3.65) {
+    \textbf{320} \textbf{Blended Junctions (\texttt{G187})}\\
+    $\tau_k = \frac{\ell_{\text{eff},k}}{s_k} + \frac{\sqrt{\|\mathbf{v}_k-\mathbf{v}_{k-1}\|_2^2+\varepsilon_v^2}-\varepsilon_v}{2 a_{\max}}$
+  };
+  \node[box, minimum width=3.8cm, minimum height=1.65cm] (loss) at (10.7, 3.65) {
+    \textbf{322} \textbf{Joint CWE-Cycle Loss}\\
+    $\mathcal{L} = T_{\text{cycle}} + w_{\text{chip}}\mathcal{L}_{\text{chip}}$\\
+    $+ \mathcal{L}_{\text{mrr}} + \mathcal{L}_{\text{smooth}}$
+  };
+
+  \node[box, minimum width=5.9cm, minimum height=1.55cm] (sgrad) at (3.0, 1.35) {
+    \textbf{324} \textbf{Tri-Diagonal Speed Adjoint} $(k\!-\!1, k, k\!+\!1)$\\
+    $\frac{\partial \mathcal{L}}{\partial s_k} = -\frac{\ell_{\text{eff},k}}{s_k^2}g_{\tau,k} + \frac{(\mathbf{g}_{\Delta v,k} - \mathbf{g}_{\Delta v,k+1})\cdot\mathbf{d}_k}{\ell_{\varepsilon,k}} + \frac{\partial\mathcal{L}_{\text{chip}}}{\partial s_k}$
+  };
+  \node[box, minimum width=5.9cm, minimum height=1.55cm] (dgrad) at (9.65, 1.35) {
+    \textbf{326} \textbf{Spatial Chord \& Immersion Adjoint}\\
+    $\frac{\partial \mathcal{L}}{\partial \mathbf{d}_k} = \frac{s_k}{\ell_{\varepsilon,k}}\mathbf{g}_{v,k} + \big(\frac{g_{\tau,k}}{s_k}-\frac{s_k(\mathbf{g}_{v,k}\cdot\mathbf{d}_k)}{\ell_{\varepsilon,k}^2}\big)\frac{\mathbf{d}_k}{\ell_{\varepsilon,k}} + \frac{\partial\mathcal{L}_{\text{CWE}}}{\partial\mathbf{d}_k}$
+  };
+
+  \draw[->, thick] (3.05, 5.2) -- (mart.north -| 3.05, 5.2);
+  \draw[->, thick] (9.55, 5.2) -- (junc.north -| 9.55, 5.2);
+  \draw[->, thick] (mart.east) -- (junc.west);
+  \draw[->, thick] (junc.east) -- (loss.west);
+  \draw[->, thick] (loss.south -| sgrad.north) -- (sgrad.north);
+  \draw[->, thick] (loss.south -| dgrad.north) -- (dgrad.north);
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 3} --- Stadium-Endcap CWE, Wall-Pinned Columns, and Tri-Diagonal Blended-Junction Pullbacks (\textbf{300}).}
+\end{figure}
+
+% ------------------------- FIG. 4 -------------------------
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 4 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >=Latex,
+  box/.style={draw, thick, rectangle, rounded corners=2pt, align=center, inner sep=4pt}
+]
+  % Row 1: STEP Parsing & SO(3) Scoring
+  \node[box, minimum width=3.9cm, minimum height=1.25cm] (step) at (2.0, 8.6) {
+    \textbf{402} ISO~10303-21 \texttt{STEP}\\$(u,v)$ Gauss--Newton Trim\\+ $2\pi$ Seam Unwrap
+  };
+  \node[box, minimum width=3.9cm, minimum height=1.25cm] (feat) at (6.3, 8.6) {
+    \textbf{404} Coaxial Feature Graph\\Holes, Counterbores,\\Countersinks, Tap-Threads
+  };
+  \node[box, minimum width=3.9cm, minimum height=1.25cm] (so3) at (10.6, 8.6) {
+    \textbf{406} 6-Cardinal $SO(3)$\\Setup Score $S(\mathbf{d})$ \&\\$+Z$ Roof Raycast Test
+  };
+
+  % Middle Left: Op1 G54 Carrier Hat & Op2 G55 Soft Jaw Flip
+  \draw[thick] (0.05, 4.15) rectangle (6.15, 7.45);
+  \node[anchor=north west] at (0.15, 7.38) {\textbf{408} \texttt{Op1 (G54)} $\rightarrow$ \texttt{M00} $\rightarrow$ \texttt{Op2 (G55)} Flip $\mathcal{F}$};
+  % Op1 sketch
+  \draw[thick, fill=gray!25] (0.35, 4.45) rectangle (0.85, 5.35);
+  \draw[thick, fill=gray!25] (2.35, 4.45) rectangle (2.85, 5.35);
+  \draw[thick] (0.85, 4.55) rectangle (2.35, 6.45);
+  \draw[thick, dashed] (0.85, 5.15) -- (2.35, 5.15);
+  \node[align=center] at (1.6, 4.85) {\scriptsize \textbf{410} Hat $\delta_{\text{grip}}$};
+  \node[align=center] at (1.6, 5.85) {\scriptsize \texttt{Op1 G54}};
+  % Flip arrow
+  \draw[->, thick] (2.92, 5.6) -- (3.55, 5.6) node[midway, above] {\scriptsize \textbf{412} $180^\circ$ X};
+  % Op2 sketch
+  \draw[thick, fill=gray!25] (3.65, 4.45) rectangle (4.2, 5.85);
+  \draw[thick, fill=gray!25] (5.45, 4.45) rectangle (6.0, 5.85);
+  \draw[thick] (4.2, 4.85) rectangle (5.45, 6.45);
+  \node[align=center] at (4.82, 5.95) {\scriptsize Deck Hat};
+  \node[align=center] at (4.82, 5.25) {\scriptsize \textbf{414} Soft Jaw};
+  \node[align=center] at (3.1, 6.8) {\scriptsize $\mathcal{F}(x,y,z) = (x, -y, -L_z - z)$};
+
+  % Middle Right: ATC-Penalized Crib & 6-Cap Clamp
+  \node[box, minimum width=5.9cm, minimum height=1.45cm] (crib) at (9.55, 6.65) {
+    \textbf{416} \textbf{ATC-Amortized Shop Crib Search}\\
+    $J_{\text{task}}(\mathcal{S}) = \sum_o \widehat{V}_o/\operatorname{MRR}(\tau_o) + (|\mathcal{U}|-1)t_{\text{ATC}}$\\
+    Auto Fallbacks: \texttt{helical\_bore} \& \texttt{pilot\_drill}
+  };
+  \node[box, minimum width=5.9cm, minimum height=1.45cm] (caps) at (9.55, 4.9) {
+    \textbf{418} \textbf{Closed-Form 6-Cap Affine Feed Clamp}\\
+    Machine, Power, Torque, Core Shear $\propto d_{\text{core}}^3$,\\
+    Frame Force, Cantilever $\delta = F_c L_{\text{stick}}^3/(3EI) \le \delta_{\max}$
+  };
+
+  % Bottom: 10-Stage Technological Precedence DAG
+  \node[box, minimum width=12.5cm, minimum height=2.2cm] (dag) at (6.3, 2.35) {
+    \textbf{420} \textbf{10-Stage Technological Precedence DAG with Chronological Persistent-IPW Propagation}\\
+    \texttt{(1) wips\_probe} $\prec$ \texttt{(2) facing} $\prec$ \texttt{(3) levelset\_rough (+0.55$\Delta x$ EDT + A* Stay-Down)} $\prec$\\
+    \texttt{(4) levelset\_rest\_finish} $\prec$ \texttt{(5) 3d\_ball\_scallop (Inverse-Offset Clamped)} $\prec$\\
+    \textbf{422} \texttt{(6) helical\_bore [Before Drill!]} $\prec$ \texttt{(7) spot\_drill} $\prec$ \texttt{(8) peck\_drill (\texttt{G83})} $\prec$ \texttt{(9) chamfer} $\prec$ \texttt{(10) thread\_mill}
+  };
+
+  \draw[->, thick] (step.east) -- (feat.west);
+  \draw[->, thick] (feat.east) -- (so3.west);
+  \draw[->, thick] (so3.south) -- (crib.north -| so3.south);
+  \draw[->, thick] (feat.south) |- (4.5, 7.65) -| (3.1, 7.45);
+  \draw[->, thick] (crib.south) -- (caps.north);
+  \draw[->, thick] (3.1, 4.15) -- (3.1, 3.45);
+  \draw[->, thick] (caps.south) -- (caps.south |- dag.north);
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 4} --- Bi-Level Multi-Setup \texttt{STEP} TAMP, Soft-Jaw Stock Inversion, and 10-Stage Crib DAG (\textbf{400}).}
+\end{figure}
+
+% ------------------------- FIG. 5 -------------------------
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 5 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >=Latex,
+  box/.style={draw, thick, rectangle, rounded corners=2pt, align=center, inner sep=4pt}
+]
+  % Offline Phase
+  \draw[thick, dashed] (-0.1, 6.55) rectangle (12.6, 9.35);
+  \node[anchor=north west] at (0.05, 9.28) {\textbf{502} \textbf{Phase I: Offline First-Order Analytical STE Policy Training (\texttt{DiffPolicy-SHAC})}};
+  \node[box, minimum width=3.6cm, minimum height=1.3cm] (dev) at (2.0, 7.75) {\textbf{504} Training Parts\\Local CWE Features $\mathbf{s}_k$};
+  \node[box, minimum width=3.6cm, minimum height=1.3cm] (mlp) at (6.25, 7.75) {\textbf{506} Scale-Invariant MLP\\$\boldsymbol{\pi}_\psi(\mathbf{s}_k)$ ($\tanh$ Heads)};
+  \node[box, minimum width=3.8cm, minimum height=1.3cm] (shacg) at (10.45, 7.75) {\textbf{508} Analytical STE Cut\\Backprop $\nabla_\psi \mathcal{L}_{\text{STE}}$};
+  \draw[->, thick] (dev.east) -- (mlp.west);
+  \draw[->, thick] (mlp.east) -- (shacg.west);
+  \draw[->, thick] (shacg.south) -- ++(0,-0.4) -| (mlp.south) node[pos=0.25, below] {\scriptsize Update $\psi \to \psi^\star$};
+
+  % Online Inference + Detached Overfit-K
+  \draw[thick] (-0.1, 0.8) rectangle (12.6, 6.1);
+  \node[anchor=north west] at (0.05, 6.02) {\textbf{510} \textbf{Phase II: Sub-Second Inference Warm-Start \& Graph-Detached $K$-Step Trajectory Overfitting}};
+
+  \node[box, minimum width=3.3cm, minimum height=1.35cm] (testp) at (1.85, 4.65) {\textbf{512} Unseen Test Part\\$\mathcal{P}_{\text{new}}$ ($M$ Stations)};
+  \node[box, minimum width=3.5cm, minimum height=1.35cm] (zshot) at (5.85, 4.65) {\textbf{514} Single Forward Pass\\$\boldsymbol{\theta}^{(0)} = \boldsymbol{\pi}_{\psi^\star}(\mathbf{S}(\mathcal{P}_{\text{new}}))$\\(\texttt{< 3.5 ms})};
+  \node[box, minimum width=4.0cm, minimum height=1.35cm] (cutg) at (10.2, 4.65) {\textbf{516} \textbf{Detach Neural Graph}\\$\boldsymbol{\theta} \leftarrow \operatorname{stop\_gradient}[\boldsymbol{\theta}^{(0)}]$\\($\psi^\star$ Frozen / Dropped)};
+
+  \node[box, minimum width=4.1cm, minimum height=1.5cm] (kloop) at (2.25, 2.2) {
+    \textbf{518} \textbf{$K$-Step Direct STE-Adam}\\
+    $K \in [4, 32]$ Steps on $\boldsymbol{\theta} \in \mathbb{R}^D$\\
+    (\texttt{0.48--0.93 s}; Zero $\mathcal{O}(D/\sigma^2)$ Noise)
+  };
+  \node[box, minimum width=4.0cm, minimum height=1.5cm] (airc) at (6.75, 2.2) {
+    \textbf{520} \textbf{Verified Air Shortcut}\\
+    $\Delta V_k \le 10^{-6}\text{ mm}^3 \Rightarrow$ Disk-Safe\\
+    \texttt{rapid\_bridge} / \texttt{g1\_chord}
+  };
+  \node[box, minimum width=3.3cm, minimum height=1.5cm] (gate) at (10.8, 2.2) {
+    \textbf{522} \textbf{Hard Oracle Gate}\\
+    $\min\{\text{Seed}, \boldsymbol{\theta}^{(0)}, \boldsymbol{\theta}^{(K)}\}$\\
+    $0.000\text{ mm}^3$ Gouge
+  };
+
+  \draw[->, thick] (mlp.south) -- (zshot.north -| mlp.south);
+  \draw[->, thick] (testp.east) -- (zshot.west);
+  \draw[->, thick] (zshot.east) -- (cutg.west);
+  \draw[->, thick] (cutg.south) -- ++(0,-0.55) -| (kloop.north);
+  \draw[->, thick] (kloop.east) -- (airc.west);
+  \draw[->, thick] (airc.east) -- (gate.west);
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 5} --- Hybrid Amortized STE Policy Warm-Start and Detached $K$-Step Trajectory Overfitting (\textbf{500}).}
+\end{figure}
+
+% ------------------------- FIG. 6 -------------------------
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 6 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >=Latex,
+  box/.style={draw, thick, rectangle, rounded corners=2pt, align=center, inner sep=4pt}
+]
+  \node[box, minimum width=5.8cm, minimum height=1.55cm] (sidecar) at (3.0, 8.3) {
+    \textbf{602} \textbf{Cryptographic \texttt{MachineDefinition}}\\
+    \texttt{ControllerRef.ini\_sha256} + Kinematic Tree\\
+    (\texttt{Side::Head}/\texttt{Table}), \texttt{SpindleSpec}, \texttt{Atc.dwell\_s}
+  };
+  \node[box, minimum width=5.8cm, minimum height=1.55cm] (initbl) at (9.5, 8.3) {
+    \textbf{604} \textbf{Controller \texttt{.ini} \& \texttt{CanonToolTable}}\\
+    \texttt{TrajIniConfig} ($v_{\max}, a_{\max}$, \texttt{ARC\_BLEND\_*}),\\
+    \texttt{HolderSpec} Frustum Stack, \texttt{FixtureSpec}
+  };
+
+  \node[box, minimum width=12.3cm, minimum height=1.65cm] (comp) at (6.25, 6.1) {
+    \textbf{606} \textbf{Zero-Click Declarative \texttt{CamDocument}/\texttt{CamJob} Compiler \& Horizon Adapter}\\
+    \textbf{608} Auto-Populates \texttt{SetupSpec}, \texttt{WorkFrame} ($\det=+1$), Validated \texttt{HeightChain} (\texttt{clearance > retract > feed >= top > bottom})\\
+    \textbf{610} Decouples Low-D Spatial Knots ($K_{\text{pos}}$) from $\le 2.5\text{ mm}$ Subsegments + Co-Optimizes \texttt{G64 P} / \texttt{G187 P,E}
+  };
+
+  \node[box, minimum width=5.8cm, minimum height=1.7cm] (eval) at (3.0, 3.8) {
+    \textbf{612} \textbf{Headless Controller Twin (\texttt{evaluate})}\\
+    Real RS274 Interpreter + Trapezoidal /\\
+    Jerk-Limited S-Curve Trajectory Planner
+  };
+  \node[box, minimum width=5.8cm, minimum height=1.7cm] (ver) at (9.5, 3.8) {
+    \textbf{614} \textbf{Certified Volume \& Assembly Verifier}\\
+    Voxel Brackets \texttt{[lower\_mm3, upper\_mm3]}\\
+    + $0.125\text{ mm}$ \texttt{cutter}/\texttt{shank}/\texttt{holder} Gate
+  };
+
+  \node[box, minimum width=5.8cm, minimum height=1.55cm] (qual) at (3.0, 1.55) {
+    \textbf{616} \textbf{\texttt{ExecutionPlan::qualify} Interlock}\\
+    Verifies \texttt{ProgramMap} SHA-256 \& Snapshot\\
+    Tracks 3-Domain \texttt{RemovalFrontier}
+  };
+  \node[box, minimum width=5.8cm, minimum height=1.55cm] (gov) at (9.5, 1.55) {
+    \textbf{618} \textbf{1~kHz \texttt{Q16.16} Virtual-Time $\tau$ MCU}\\
+    Lookahead $\tau_{\text{host}} - \tau_{\text{mcu}} \in [L_{\min},L_{\max}]$\\
+    Playback Governor $s(t)\!\in\![0,1]$, $|\dot{s}|\!\le\!A_{\text{hold}}/V_{\text{peak}}$
+  };
+
+  \draw[<->, thick] (sidecar.east) -- (initbl.west) node[midway, above] {\scriptsize \textbf{605} Digest Match};
+  \draw[->, thick] (sidecar.south) -- (sidecar.south |- comp.north);
+  \draw[->, thick] (initbl.south) -- (initbl.south |- comp.north);
+  \draw[->, thick] (comp.south -| eval.north) -- (eval.north);
+  \draw[->, thick] (comp.south -| ver.north) -- (ver.north);
+  \draw[<->, thick] (eval.east) -- (ver.west);
+  \draw[->, thick] (eval.south) -- (qual.north);
+  \draw[->, thick] (ver.south) -- (gov.north);
+  \draw[->, thick] (qual.east) -- (gov.west) node[midway, above] {\scriptsize Arm};
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 6} --- Hardware-Grounded Configuration Compiler, Digital-Twin Gate, and Virtual-Time MCU Loop (\textbf{600}).}
+\end{figure}
+
+% ------------------------- FIG. 7 -------------------------
+\newpage
+\begin{figure}[p]
+\centering
+{\footnotesize \textbf{Sheet 7 of 7}}\\[0.4em]
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Latex]
+  % Plot A: Stiffness k Continuation Trade-off (702)
+  \begin{scope}[shift={(0, 5.2)}]
+    \draw[thick, ->] (0,0) -- (5.4,0) node[below left] {Stiffness $k$};
+    \draw[thick, ->] (0,0) -- (0,3.4) node[above right] {\textbf{702} Soft-Hard Gap / Grad SNR};
+    % Drift curve (72.6% -> 8.7% -> 3.2%)
+    \draw[very thick] (0.4, 3.0) -- (1.3, 1.85) -- (2.5, 0.95) -- (3.8, 0.42) -- (5.0, 0.18);
+    \node[anchor=west] at (1.45, 2.05) {\scriptsize \textbf{704} $L_1$ Drift ($72.6\%\!\to\!3.2\%$)};
+    % SNR curve (62.2 -> 30.5)
+    \draw[thick, dashed] (0.4, 2.75) -- (1.3, 2.45) -- (2.5, 2.05) -- (3.8, 1.65) -- (5.0, 1.35);
+    \node[anchor=west] at (1.8, 2.55) {\scriptsize \textbf{706} Grad SNR ($62.2\!\to\!30.5$)};
+    \draw[dotted, thick] (1.0, 0) rectangle (3.4, 3.1);
+    \node at (2.2, -0.42) {\scriptsize Annealed Window $k: 25 \to 90$};
+  \end{scope}
+
+  % Plot B: float32 vs float64 Adjoint Drift (710)
+  \begin{scope}[shift={(6.8, 5.2)}]
+    \draw[thick, ->] (0,0) -- (5.4,0) node[below left] {Horizon Steps $T$};
+    \draw[thick, ->] (0,0) -- (0,3.4) node[above left] {\textbf{710} Adjoint Rel.\ Bias (\%)};
+    \draw[very thick, dashed] (0.5, 0.25) -- (2.2, 1.25) -- (4.8, 2.95);
+    \node[anchor=east] at (4.7, 2.55) {\scriptsize \textbf{712} \texttt{float32} ($0.24\%\!\to\!4.1\%$)};
+    \draw[very thick] (0.5, 0.05) -- (4.8, 0.06);
+    \node[anchor=west] at (1.1, 0.35) {\scriptsize \textbf{714} \texttt{float64} ($<10^{-5}\%$)};
+    \node at (2.7, -0.42) {\scriptsize Horizon Scaling ($8 \to 75+$ Cuts)};
+  \end{scope}
+
+  % Plot C: Inference-Time Overfit-K vs PPO-Overfit (716)
+  \begin{scope}[shift={(0, 0.4)}]
+    \draw[thick, ->] (0,0) -- (5.4,0) node[below left] {Inference Wall Time (s)};
+    \draw[thick, ->] (0,0) -- (0,3.5) node[above right] {\textbf{716} Optimal Chip $h_{\text{ex}}$ (\%)};
+    % SHAC + Overfit-K (3.5ms: 42.7%, 0.48s: 80.7%, 0.68s: 95.6%, 0.93s: 97.0%)
+    \draw[very thick] (0.15, 1.45) -- (0.75, 2.75) -- (1.15, 3.22) -- (1.55, 3.32);
+    \fill (0.15, 1.45) circle (2pt);
+    \fill (1.15, 3.22) circle (2pt);
+    \fill (1.55, 3.32) circle (2pt);
+    \node[anchor=west] at (1.62, 3.15) {\scriptsize \textbf{718} \texttt{Overfit-K} ($97.0\%$ @ $0.93\text{ s}$)};
+    % PPO-Overfit (3.52s: 41.0%)
+    \draw[thick, dashed] (0.15, 1.38) -- (2.4, 1.40) -- (4.7, 1.39);
+    \fill (4.7, 1.39) circle (2pt);
+    \node[anchor=south] at (3.45, 1.45) {\scriptsize \textbf{720} \texttt{PPO-Overfit} ($41.0\%$ @ $3.52\text{ s}$)};
+  \end{scope}
+
+  % Panel D: Summary Benchmark Table (722)
+  \node[draw, thick, align=left, inner sep=5pt] at (9.55, 2.15) {
+    \textbf{722} \textbf{Verified Multi-Benchmark Summary}\\
+    \rule{5.2cm}{0.4pt}\\
+    $\bullet$ \textbf{2.5D Suite (64 calls):} \texttt{STE-Adam} $-42.0\%$\\
+    \hspace*{0.7em}(\texttt{CMA-ES} $-11.3\%$; \texttt{Hard-PPO} $-18.5\%$)\\
+    $\bullet$ \textbf{Test CWE Suite:} $97.7\%$ Opt.\ $h_{\text{ex}}$, $0.000$ Gouge\\
+    $\bullet$ \textbf{10 \texttt{TITAN} \texttt{.step} Solids (60/60 Dialects):}\\
+    \hspace*{0.7em}$-36.3\%$ Same-Speed; $\mathbf{-41.6\%}$ Opt.-Chipload\\
+    \hspace*{0.7em}$4$ Dual-Setup (\texttt{G54}+\texttt{G55}); $0.000\text{ mm}^3$ Gouge
+  };
+\end{tikzpicture}%
+}
+\par\vspace{0.6em}{\small \textbf{FIG.\ 7} --- Empirical Continuation, \texttt{float64} Adjoint, \texttt{Overfit-$K$}, and Aerospace \texttt{STEP} Results (\textbf{700}).}
+\end{figure}
+\clearpage
+% ============================================================================
+% DETAILED DESCRIPTION OF ILLUSTRATIVE EMBODIMENTS (35 U.S.C. 112(a))
+% ============================================================================
+\patsec{Detailed Description of Illustrative Embodiments}
+
+\ppar Embodiments of the present disclosure will now be described in detail with reference to \textbf{FIG.\ 1} through \textbf{FIG.\ 7}. While illustrative embodiments are described in the context of 2.5D, 3-axis, indexed 3+2-axis, and simultaneous 5-axis CNC milling, drilling, boring, chamfering, and thread-milling machine tools, persons of ordinary skill in the art will appreciate that the disclosed mathematical operators, data structures, and control loops apply broadly to turn-mill centers, robotic machining cells, router gantries, and hybrid additive-subtractive manufacturing cells without departing from the scope of the appended claims.
+
+% ----------------------------------------------------------------------------
+\patsubsec{I. System Architecture, Coordinate Conventions, and Double-Precision Execution}
+% ----------------------------------------------------------------------------
+
+\ppar Referring to \textbf{FIG.\ 1}, autonomous manufacturing compilation and control system \textbf{100} accepts three primary engineering inputs: (i) a digital 3D target part geometry \textbf{102}, provided either as an exact boundary-representation (B-Rep) solid model (such as an ISO~10303-21 \texttt{STEP} file in \texttt{AP203}, \texttt{AP214}, or \texttt{AP242} schema) or a watertight triangulated surface mesh (\texttt{.stl} or \texttt{.obj}); (ii) a workpiece billet material and active shop tool-crib specification \textbf{104}, specifying stock alloy cutting-force constants $(k_c, m_c)$, recommended surface speeds $V_c$, target undeformed chip thicknesses $h_{\text{opt}}$, billet envelope dimensions $(L_x, L_y, L_z)$ in millimeters, and the discrete subset of cutting tools $\mathcal{C} \subseteq \mathcal{T}$ physically loaded in the machine's tool magazine; and (iii) a hardware-grounded machine and controller configuration \textbf{106}, comprising controller initialization parameters (\texttt{.ini}), canonical tool-table records (\texttt{.tbl}), and a cryptographically digest-pinned \texttt{MachineDefinition} kinematic sidecar.
+
+\ppar Computing and control operations across modules \textbf{110}--\textbf{148} execute on one or more general-purpose or accelerated processors (such as multi-core x86-64 or ARM64 CPUs coupled to SIMD vector units or GPUs executing automatic differentiation tapes in JAX, PyTorch, XLA, or compiled Rust/C++ kernels) operatively coupled to non-transitory memory, network/bus interfaces, a visual inspection display \textbf{144}, a physical CNC spindle and multi-axis servo/stepper drive system \textbf{146}, and/or a real-time microcontroller unit (MCU) step generator \textbf{148}.
+
+\ppar To maintain exact dimensional consistency between differentiable simulation arrays and physical NC code, system \textbf{100} maps normalized simulation coordinates $\mathbf{p} = (p_x, p_y, p_z) \in [0, 1]^3$ bijectively onto physical millimeter Workpiece Coordinate System (WCS, e.g., \texttt{G54} top-center) coordinates $\mathbf{x}_{\text{mm}}$ according to:
+\begin{equation}
+  \mathbf{x}_{\text{mm}}(\mathbf{p}) = \bigl((p_x - 0.5)L_x,\; (p_y - 0.5)L_y,\; (p_z - 1.0)L_z\bigr),
+  \label{eq:wcs_map}
+\end{equation}
+where $z_{\text{mm}} = 0$ corresponds to the top stock face ($p_z = 1.0$), $z_{\text{mm}} = -L_z$ corresponds to the bottom stock face ($p_z = 0.0$), and volumetric Signed Distance Fields (SDFs) $\phi(\mathbf{x})$ use an isotropic millimeter pitch $v = L_x / N_x = L_y / N_y = L_z / N_z$ so Euclidean metric distances remain undistorted along all three orthogonal axes. By convention, $\phi(\mathbf{x}) \le 0$ denotes interior solid material and $\phi(\mathbf{x}) > 0$ denotes exterior air.
+
+\ppar A critical, non-obvious numerical architecture enforced throughout trajectory co-optimizer \textbf{130} (validated empirically in \textbf{FIG.\ 7}, plot \textbf{710}) is uniform IEEE-754 64-bit double-precision floating-point (\texttt{float64}) forward and reverse-mode automatic differentiation. In sequential subtractive horizon loops $\phi_0 \to \phi_1 \to \dots \to \phi_T$, every pass composes localized exponential or sigmoid boundary weights over thousands of grid cells or dexel columns. In 32-bit single-precision (\texttt{float32}, curve \textbf{712}), mantissa rounding accumulates linearly in horizon length $T$, introducing $0.24\%$ relative adjoint bias at $T = 8$ segments and growing past $4.1\%$ at $T = 75$ segments, which corrupts line-search descent directions on multi-hundred-segment pockets. Executing the forward state mutation and reverse-mode vector-Jacobian product (VJP) uniformly in \texttt{float64} (curve \textbf{714}) reduces horizon adjoint bias below $10^{-5}\%$ while incurring negligible wall-time overhead on modern 64-bit CPUs and GPUs.
+
+% ----------------------------------------------------------------------------
+\patsubsec{II. Dual-Mode Smooth-to-Hard STE 3D Volumetric Cutting Simulation}
+% ----------------------------------------------------------------------------
+
+\ppar Referring now to \textbf{FIG.\ 2} (\textbf{200}), volumetric cutting module \textbf{132}/\textbf{134} models a 3-axis machining operation as an ordered sequence of $T$ tool-tip waypoints $\mathbf{P} = (\mathbf{p}_0, \mathbf{p}_1, \dots, \mathbf{p}_T) \in \mathbb{R}^{(T+1)\times 3}$ partitioned into cutting feeds ($\mathcal{I}_{\text{cut}}$, e.g., \texttt{G1}/\texttt{G2}/\texttt{G3}) and non-cutting rapid traverses ($\mathcal{I}_{\text{rapid}}$, e.g., \texttt{G0}), together with per-segment feedrates $\mathbf{f} = (f_0, \dots, f_{T-1}) \in \mathbb{R}_{>0}^T$.
+
+\ppar At transition step $t \in \{0, \dots, T-1\}$, a rotary tool of cutting radius $R$ and active axial engagement height $h \in \{h_{\text{cut}}, h_{\text{tool}}\}$ sweeps linearly from $\mathbf{a} = \mathbf{p}_t$ to $\mathbf{b} = \mathbf{p}_{t+1}$ with displacement $\boldsymbol{\Delta} = \mathbf{b} - \mathbf{a} = (\boldsymbol{\Delta}_{xy}, \Delta_z)$ (\textbf{210}). Unlike naive capsule approximations that sphericalize flat endmill bottoms, simulator \textbf{202} computes the exact vertical-admissibility parameter interval $[\lambda_{\text{lo}}(\mathbf{x}), \lambda_{\text{hi}}(\mathbf{x})] \subseteq [0, 1]$ (\textbf{214}) over which spatial query point $\mathbf{x} = (\mathbf{x}_{xy}, x_z)$ lies axially within the moving cylinder $[a_z + \lambda \Delta_z,\; a_z + \lambda \Delta_z + h]$:
+\begin{align}
+  \lambda_{\text{lo}}(\mathbf{x}) &= \begin{cases}
+    \operatorname{clip}\!\left(\dfrac{x_z - a_z - h}{\Delta_z}, 0, 1\right), & \Delta_z > \varepsilon_\Delta, \\[6pt]
+    \operatorname{clip}\!\left(\dfrac{x_z - a_z}{\Delta_z}, 0, 1\right), & \Delta_z < -\varepsilon_\Delta, \\[6pt]
+    0, & |\Delta_z| \le \varepsilon_\Delta,
+  \end{cases} \nonumber \\[4pt]
+  \lambda_{\text{hi}}(\mathbf{x}) &= \begin{cases}
+    \operatorname{clip}\!\left(\dfrac{x_z - a_z}{\Delta_z}, 0, 1\right), & \Delta_z > \varepsilon_\Delta, \\[6pt]
+    \operatorname{clip}\!\left(\dfrac{x_z - a_z - h}{\Delta_z}, 0, 1\right), & \Delta_z < -\varepsilon_\Delta, \\[6pt]
+    1, & |\Delta_z| \le \varepsilon_\Delta,
+  \end{cases}
+  \label{eq:lambda_interval}
+\end{align}
+where $\varepsilon_\Delta = 10^{-12}$. Unconstrained planar projection $\lambda_{xy}(\mathbf{x}) = \frac{(\mathbf{x}_{xy} - \mathbf{a}_{xy})\cdot \boldsymbol{\Delta}_{xy}}{\max(\|\boldsymbol{\Delta}_{xy}\|_2^2, \varepsilon_\Delta)}$ is clamped onto this admissible axial window whenever $\lambda_{\text{lo}} \le \lambda_{\text{hi}}$, and onto $[0,1]$ otherwise:
+\begin{equation}
+  \lambda^\star(\mathbf{x}) = \begin{cases}
+    \operatorname{clip}\bigl(\lambda_{xy}(\mathbf{x}),\, \lambda_{\text{lo}}(\mathbf{x}),\, \lambda_{\text{hi}}(\mathbf{x})\bigr), & \lambda_{\text{lo}}(\mathbf{x}) \le \lambda_{\text{hi}}(\mathbf{x}), \\
+    \operatorname{clip}\bigl(\lambda_{xy}(\mathbf{x}),\, 0,\, 1\bigr), & \text{otherwise}.
+  \end{cases}
+  \label{eq:lambda_clamped}
+\end{equation}
+With closest centerline point $\mathbf{c}(\mathbf{x}) = \mathbf{a} + \lambda^\star(\mathbf{x})\boldsymbol{\Delta}$, radial signed distance is $d_{xy}(\mathbf{x}) = \sqrt{\|\mathbf{x}_{xy} - \mathbf{c}_{xy}(\mathbf{x})\|_2^2 + \varepsilon_r} - R$ (with $\varepsilon_r = 10^{-12}$ on the exact forward path and $10^{-8}$ on the smooth reverse path). On hard forward path \textbf{218}, axial slab distance is $d_z^{\text{hard}}(\mathbf{x}) = \max(c_z(\mathbf{x}) - x_z,\, x_z - (c_z(\mathbf{x}) + h))$ and exact swept-cutter SDF is $d_{\text{tool}}^{\text{sharp}}(\mathbf{x}) = \max(d_{xy}(\mathbf{x}), d_z^{\text{hard}}(\mathbf{x}))$, which is exact simultaneously for pure-Z plunges, sloped helical/linear ramps, and planar XY passes. General cutter profiles replace $d_{xy}, d_z$ with their exact meridians: toroidal bull-nose cutters of corner radius $r_c \in (0, R)$ evaluate $\bigl[(\max(\|\mathbf{x}_{xy}-\mathbf{c}_{xy}\|_2 - (R-r_c), 0))^2 + (\max(c_z + r_c - x_z, 0))^2\bigr]^{1/2} - r_c$ below $c_z + r_c$; spherical ball-endmills set $r_c = R$; and chamfer/tapered tools scale radius linearly with axial height $z - c_z$.
+
+\ppar On smooth reverse path \textbf{220}, to guarantee $C^\infty$ axial gradients when ramping or plunging in $Z$, axial distance uses a centered smooth slab $d_z^{\text{smooth}}(\mathbf{x}) = \sqrt{(x_z - \bar{c}_z)^2 + 10^{-8}} - \frac{1}{2}e_z$, where $\bar{c}_z = \frac{1}{2}(a_z + b_z + h)$ and $e_z = h + \sqrt{\Delta_z^2 + 10^{-8}}$, combined with $d_{xy}$ via exterior Euclidean distance $\sqrt{\max(d_{xy},0)^2 + \max(d_z^{\text{smooth}},0)^2 + 10^{-8}}$ plus interior $\min(0, \operatorname{smooth\_max}_\kappa(d_{xy}, d_z^{\text{smooth}}))$.
+
+\ppar Boolean stock subtraction $\phi_{t+1}^{\text{hard}}(\mathbf{x}) = \max(\phi_t^{\text{hard}}(\mathbf{x}), -d_{\text{tool}}^{\text{sharp}}(\mathbf{x}))$ (\textbf{218}) is relaxed on reverse path \textbf{220} via an overflow-free stabilized log-sum-exp operator:
+\begin{equation}
+  \operatorname{smooth\_max}(a, b; \kappa) = m + \frac{1}{\kappa}\ln\!\Bigl(\exp\bigl(\kappa(a - m)\bigr) + \exp\bigl(\kappa(b - m)\bigr)\Bigr),
+  \qquad m = \max(a, b),
+  \label{eq:smooth_max}
+\end{equation}
+where grid-normalized stiffness $\kappa = k / \max(N_x, N_y, N_z)$ scales dimensionless sharpness $k > 0$ by voxel resolution. Because $a - m \le 0$ and $b - m \le 0$ identically at every voxel, both exponential arguments in Eq.~\eqref{eq:smooth_max} are non-positive for all $k \in (0, \infty)$, eliminating floating-point exponential overflow and bounding single-step approximation error uniformly by $0 < \operatorname{smooth\_max}(a,b;\kappa) - \max(a,b) \le \frac{\ln 2}{\kappa}$ (and cumulative $M$-overlap shrinkage by $\frac{\ln(M+1)}{\kappa}$).
+
+\ppar Even with bounded $\frac{\ln M}{\kappa}$ error, directly selecting checkpoints or certifying feasibility on soft field $\widetilde{\phi}_T$ causes soft-to-hard rank inversions and surface shrinkage (\textbf{FIG.\ 7}, curve \textbf{704}). System \textbf{100} eliminates this defect via three synergistic mechanisms in \textbf{FIG.\ 2}:
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Straight-Through Estimator (STE) Surrogate (\textbf{226}, \textbf{232}):} At every optimization step $n$, both exact Boolean simulation $\mathcal{L}_{\text{hard}}(\boldsymbol{\theta})$ (\textbf{222}) and annealed smooth simulation $\mathcal{L}_{k(n)}(\boldsymbol{\theta})$ (\textbf{224}) are evaluated, and combined via stop-gradient operator $\operatorname{sg}[\cdot]$:
+  \begin{equation}
+    \mathcal{L}_{\text{STE}}(\boldsymbol{\theta}; k) = \mathcal{L}_{\text{hard}}(\boldsymbol{\theta}) + \Bigl(\mathcal{L}_k(\boldsymbol{\theta}) - \operatorname{sg}\bigl[\mathcal{L}_k(\boldsymbol{\theta})\bigr]\Bigr),
+    \label{eq:ste_loss}
+  \end{equation}
+  so forward objective values and line-search evaluations equal exact Boolean physics $\mathcal{L}_{\text{hard}}(\boldsymbol{\theta})$ while reverse-mode autodiff yields $\nabla_{\boldsymbol{\theta}} \mathcal{L}_{\text{STE}} = \nabla_{\boldsymbol{\theta}} \mathcal{L}_k(\boldsymbol{\theta})$.
+  \item \textbf{Surface-Band Median Bias Calibrator (\textbf{228}):} Across zero-isosurface band $\mathcal{B} = \{\mathbf{x} : |\phi_{\text{target}}(\mathbf{x})| \le b_{\text{band}}\}$ (illustratively $b_{\text{band}} = 2v$), calibrator \textbf{228} computes empirical soft-to-hard signed-distance shift $\widehat{\delta}_{\text{bias}} = \operatorname{median}_{\mathbf{x}\in\mathcal{B}}\bigl(\phi_T^{\text{hard}}(\mathbf{x}) - \widetilde{\phi}_T(\mathbf{x})\bigr)$ and updates a running exponential moving average $\delta_{\text{shift}} \leftarrow (1 - \beta_{\text{cal}})\delta_{\text{shift}} + \beta_{\text{cal}}\widehat{\delta}_{\text{bias}}$ subtracted from $\widetilde{\phi}_T$ prior to evaluating soft gouge and residual penalties.
+  \item \textbf{Stiffness Continuation, Lexicographic Feasibility Selection, and Backtracking (\textbf{230}):} Stiffness $k(n)$ anneals monotonically from wide-basin $k_{\min} \in [15, 35]$ (illustratively $25$) to crisp $k_{\max} \in [75, 160]$ (illustratively $90$) via linear, exponential, or multi-stage continuation. Best checkpoints $\boldsymbol{\theta}^\star$ are selected strictly by lexicographic comparison on exact hard tuple
+  \begin{equation}
+    \mathcal{R}_{\text{hard}}(\boldsymbol{\theta}) = \bigl(\mathbb{I}_{\text{infeasible}}(\boldsymbol{\theta}),\; v_{\text{holder}}(\boldsymbol{\theta}),\; v_{\text{gouge}}(\boldsymbol{\theta}),\; v_{\text{residual}}(\boldsymbol{\theta}),\; \mathcal{L}_{\text{hard}}(\boldsymbol{\theta})\bigr),
+    \label{eq:lex_rank}
+  \end{equation}
+  and whenever hard rank $\mathcal{R}_{\text{hard}}$ fails to improve over $N_{\text{stall}}$ iterations, backtracking controller \textbf{230} restores $\boldsymbol{\theta}^\star$ and halves step size $\eta \leftarrow 0.5\eta$.
+\end{enumerate}
+
+\ppar Furthermore, to prevent catastrophic assembly crashes, module \textbf{224} enforces chronological \emph{pre-cut} safety barriers at every step $t$. Specifically, stacked-frustum tool holder \textbf{206} and un-fluted shank \textbf{208} signed distance $\widetilde{d}_{\text{holder}}(\mathbf{x}, t)$ (with minimum safety clearance margin $m_h > 0$, \textbf{212}) is penalized strictly against \emph{pre-cut} stock occupancy $\sigma(-\widetilde{\phi}_t(\mathbf{x})/\tau_{\text{occ}})$ \emph{before} cutter sweep $t$ mutates $\widetilde{\phi}_t \to \widetilde{\phi}_{t+1}$:
+\begin{equation}
+  \mathcal{L}_{\text{holder},t} = \frac{w_{\text{holder}}}{|\Omega|} \sum_{\mathbf{x}\in\Omega} \sigma\!\left(-\frac{\widetilde{\phi}_t(\mathbf{x})}{\tau_{\text{occ}}}\right) \max\bigl(0,\, m_h - \widetilde{d}_{\text{holder}}(\mathbf{x}, t)\bigr)^2.
+  \label{eq:precut_holder}
+\end{equation}
+Evaluating Eq.~\eqref{eq:precut_holder} against $\widetilde{\phi}_t$ rather than $\widetilde{\phi}_{t+1}$ closes a subtle causal loophole in which a plunge deeper than flute length $h_{\text{cut}}$ would otherwise erase upper stock voxels before checking holder collision. Analogously, rapid traverses $t \in \mathcal{I}_{\text{rapid}}$ freeze stock mutation ($\widetilde{\phi}_{t+1} = \widetilde{\phi}_t$) while accumulating a quadratic pre-cut stock-engagement barrier $w_{\text{rapid}}\bigl(\sum_{\mathbf{x}} \sigma(-\widetilde{\phi}_t(\mathbf{x})/\tau_{\text{occ}})\sigma(-d_{\text{tool}}(\mathbf{x},t)/\tau_{\text{occ}})\bigr)^2$, vise-jaw exclusion AABBs $\mathcal{B}_{\text{jaw}}$ repel all assembly tiers, and cutting moves penalize instantaneous material removal rate (MRR) overload via $\frac{w_{\text{mrr}}}{|\mathcal{I}_{\text{cut}}|} \sum_{t\in\mathcal{I}_{\text{cut}}} \max\bigl(0,\, \frac{\Delta V_t / \Delta \tau_t}{\text{MRR}_{\lim}} - 1\bigr)^2$.
+
+% ----------------------------------------------------------------------------
+\patsubsec{III. Chronological Dexel CWE, Stadium-Endcap Immersion, Smooth Martellotti Chip Thinning, Wall-Pinned Parameterization, Blended Junction Pullbacks, and Air Shortcutting}
+% ----------------------------------------------------------------------------
+
+\ppar Referring to \textbf{FIG.\ 3} (\textbf{300}), for 2.5D, 3-axis, and indexed 3+2-axis operations comprising hundreds to thousands of segments, trajectory and feedrate co-optimizer \textbf{130} achieves sub-second per-step analytical gradients by coupling wall-pinned drift-free spatial parameterizations, chronological dexel STE engagement, stadium-endcap Martellotti chip thinning, and exact reverse-mode CNC corner-blending pullbacks.
+
+\ppar \textbf{Wall-Pinned Drift-Free Trajectory Parameterizations (\textbf{310}--\textbf{316}):} Optimizing raw per-segment displacement vectors $\Delta\mathbf{p}_t$ directly allows cumulative endpoint drift and blueprint wall gouging. Disclosed embodiments enforce exact boundary pinning and zero wall gouging by construction via two complementary parameterizations:
+\begin{enumerate}[leftmargin=1.6em]
+  \item \emph{Blueprint-Clearance-Weighted Clamped B-Spline Basis (\nolinkurl{PositionSpline} / \nolinkurl{JointPathFeedSpline}):} Given seed waypoints $\bar{\mathbf{P}} \in \mathbb{R}^{(T+1)\times 3}$, a clamped cubic Cox--de Boor B-spline matrix $B \in \mathbb{R}^{(T-1)\times K_{\text{pos}}}$ ($K_{\text{pos}} \ll T$, illustratively $K_{\text{pos}} \in [12, 40]$) maps unconstrained latent control knots $\mathbf{U}_{\text{pos}} \in \mathbb{R}^{K_{\text{pos}}\times d_{\text{pos}}}$ to interior waypoint offsets while pinning endpoints $\delta\mathbf{p}_0 = \delta\mathbf{p}_T = \mathbf{0}$. Each interior waypoint $i \in \{1, \dots, T-1\}$ is gated by a precomputed analytical blueprint wall-clearance weight
+  \begin{equation}
+    w_i = m_{\text{move}}(i)\cdot \operatorname{clip}\!\left(\frac{d_{\text{clear}}(\bar{\mathbf{p}}_i) - \delta_0}{s_{\text{mm}}},\, 0,\, 1\right),
+    \label{eq:wall_weight}
+  \end{equation}
+  where $d_{\text{clear}}(\bar{\mathbf{p}}_i)$ is Euclidean distance from seed cutter perimeter to the finished part boundary, $\delta_0 \approx 0.08\text{ mm}$ freezes finish-wall contact points, $s_{\text{mm}}$ is max lateral excursion, and $m_{\text{move}}(i) = 0$ on rapid and vertical-plunge endpoints. Segment displacements are recovered without cumulative drift via first-difference operator $D$: $\mathbf{P}(\mathbf{U}_{\text{pos}}) = \bar{\mathbf{P}} + \operatorname{diag}(\mathbf{w})\,\widetilde{B}\,\tanh(\mathbf{U}_{\text{pos}})$.
+  \item \emph{Subsegmented Vertical-Column Waypoint Grouping (\texttt{SubsegmentedCWEModel}, \textbf{310}):} Long cutting moves are uniformly subdivided to chord threshold $\ell_{\max} \in [1.5, 2.5]\text{ mm}$ into $M$ stations. Critically, consecutive waypoints sharing identical seed $(x,y)$ coordinates along pure-vertical plunges, helical entries, or retracts (\textbf{314}) are merged into a single vertical-column group $g \in \{0, \dots, G-1\}$ with group clearance radius
+  \begin{equation}
+    r_g = \min_{i \in g} \max\bigl(0,\, d_{\text{wall}}(\bar{\mathbf{p}}_i) - \delta_{\text{margin}}\bigr), \qquad \Delta\mathbf{p}_{xy,g} = r_g \tanh\bigl(\mathbf{u}_{xy}[g]\bigr),
+    \label{eq:vertical_group}
+  \end{equation}
+  (\textbf{316}, $\delta_{\text{margin}} \in [0.02, 0.10]\text{ mm}$). Grouping vertical columns guarantees by construction that vertical plunges never tilt into diagonal wall-gouging ramps and never cross target walls \textbf{312} for any $\mathbf{u}_{xy} \in \mathbb{R}^{G\times 2}$, while per-station cutting speeds are smoothly bounded inside physical machine limits via $s_k = f_{\min} + (0.995\,v_{\max} - f_{\min})\sigma(u_{f,k})$.
+\end{enumerate}
+
+\ppar \textbf{Chronological Dexel STE \& Stadium-Endcap Immersion Normalization (\textbf{302}--\textbf{308}):} Across uniform dexel grid pitch $\Delta x \in [0.10, 0.50]\text{ mm}$ (illustratively $0.25\text{ mm}$), station $k$ sweeps tool bottom $z_{\text{cut},k}(x,y)$ over bounding-box ROI cells. On the forward pass, stock height updates via exact hard clipping $z_{\text{after}}(x,y) = \min(z_{\text{before}}(x,y), z_{\text{cut},k}(x,y))$ inside exact disk $\text{dist}_k(x,y) \le R$, yielding exact carved volume $\Delta V_k = \Delta x^2 \sum \max(0, z_{\text{before}} - z_{\text{cut},k})\mathbb{I}_{\text{dist}_k \le R}$. On the reverse pass, spatial gradients with respect to segment endpoints $(\mathbf{p}_k, \mathbf{p}_{k+1})$ propagate through smooth radial boundary weights $w_{\text{soft},k}(x,y) = \sigma\bigl((R - \text{dist}_k(x,y))/\tau_r\bigr)$ ($\tau_r \approx 0.35\Delta x$), while heightfield state adjoints propagate backward chronologically via $\bar{z}_{\text{before}} = \mathbb{I}_{\neg\text{cut\_mask}}\,\bar{z}_{\text{after}}$, accurately capturing downstream rest-stock starvation whenever an upstream pass shifts laterally! (In full 3-axis undercut or 5-axis embodiments, the single $+Z$ dexel grid is augmented with orthogonal $X$- and $Y$-axis ray grids forming a chronological tri-dexel field, or rotated into the local 3+2 tilted workplane $+Z'$.)
+
+\ppar Crucially, as depicted at \textbf{302}--\textbf{308} of \textbf{FIG.\ 3}, a rotary cutter of diameter $D = 2R$ advancing by planar chord $\ell_{xy,k} = \|\mathbf{p}_{k+1,xy} - \mathbf{p}_{k,xy}\|_2$ (\textbf{304}) sweeps a geometric \emph{stadium} of total planform area $A_{\text{stadium},k} = \ell_{xy,k} D + \pi R^2$ (\textbf{308}), including semicircular leading and trailing endcaps \textbf{306}. Conventional CWE estimators that divide engaged footprint area or volume by rectangular chord area $\ell_{xy,k} D$ explode as $\ell_{xy,k} \to 0$, falsely reporting $100\%$ radial slotting on tiny curved segments and collapsing feedrates. Disclosed embodiments compute endcap-corrected effective radial immersion $u_k = (a_{e,k}/D) \in [0, 1]$ via stadium normalization:
+\begin{equation}
+  u_k = \operatorname{clip}\!\left(\frac{A_{\text{eng},k}}{\max\bigl(A_{\text{swept},k},\; \ell_{xy,k} D + \pi R^2\bigr)},\; 0,\; 1\right)
+  \quad \text{or} \quad
+  u_k = \operatorname{clip}\!\left(\frac{\Delta V_k}{\bar{a}_{p,k}\, D\, (\ell_{xy,k} + \gamma_{\text{cap}} D)},\; 0,\; 1\right),
+  \label{eq:stadium_immersion}
+\end{equation}
+with endcap factor $\gamma_{\text{cap}} \in [0.50, \pi/4]$ (illustratively $0.60$).
+
+\ppar \textbf{Differentiable Regularized Martellotti Radial Chip Thinning (\textbf{318}):} Below $50\%$ radial immersion ($u_k < 0.5$), maximum undeformed chip thickness $h_{\text{ex},k}$ is thinner than feed per tooth $f_{z,k} = \frac{60 s_k}{N_{\text{RPM}} z_f}$ by Martellotti's geometric factor $\sin\arccos(1 - 2u_k) = 2\sqrt{u_k(1 - u_k)}$, whose derivative diverges at $u_k \to 0^+$. Module \textbf{318} introduces a $C^\infty$-regularized Martellotti thinning operator:
+\begin{equation}
+  \psi_{\text{thin}}(u_k) = \frac{2\sqrt{\max\bigl(u_{\text{eff}}(1 - u_{\text{eff}}),\, 0\bigr) + \varepsilon_{\text{thin}}^2}}{\sqrt{1 + 4\varepsilon_{\text{thin}}^2}},
+  \qquad u_{\text{eff}} = \min(u_k, 0.5),
+  \label{eq:martellotti}
+\end{equation}
+($\varepsilon_{\text{thin}} = 10^{-3}$, satisfying $\psi_{\text{thin}}(0.5) = 1$ exactly and finite $\psi'_{\text{thin}}(0)$), yielding instantaneous maximum chip thickness $h_{\text{ex},k} = \frac{60 s_k}{N_{\text{RPM}} z_f}\psi_{\text{thin}}(u_k)$. Gated by smooth active-cut indicator $\omega_k = \frac{\Delta V_k}{\Delta V_k + V_{\text{gate}}}$ ($V_{\text{gate}} \approx 10^{-3}\text{ mm}^3$), chip-load loss $\mathcal{L}_{\text{chip}} = \frac{\sum_k \omega_k \ell_k \rho(h_{\text{ex},k} - h_{\text{opt}})}{\sum_k \omega_k \ell_k + 10^{-9}} + w_{\text{over}}\sum_k \omega_k \max(0, h_{\text{ex},k}/h_{\max} - 1)^2$ drives $h_{\text{ex},k} \to h_{\text{opt}}$ simultaneously by raising feed $s_k$ on thin peripheral cuts and shifting XY waypoints $\mathbf{p}_{xy}$ to equalize $u_k$ in corners.
+
+\ppar \textbf{Exact Reverse-Mode Blended CNC Junction-Velocity and Spatial-Chord Pullbacks (\textbf{320}--\textbf{326}):} Modern CNC interpolators operating under corner-blending or smoothing modes (\texttt{G64 P}, Haas \texttt{G187 P/E}, FANUC \texttt{G05.1}, Siemens \texttt{CYCLE832}) bound axis acceleration $a_{\max}$ across polyline junctions: transitioning from segment velocity vector $\mathbf{v}_{k-1}$ to $\mathbf{v}_k = \frac{s_k}{\ell_{\varepsilon,k}}\mathbf{d}_k$ (where $\mathbf{d}_k = \mathbf{p}_{k+1} - \mathbf{p}_k$ and $\ell_{\varepsilon,k} = \sqrt{\|\mathbf{d}_k\|_2^2 + \varepsilon_\ell^2}$, $\varepsilon_\ell = 10^{-9}$) incurs blended junction deceleration duration:
+\begin{equation}
+  \tau_k = \frac{\ell_{\text{eff},k}}{s_k} + \frac{\sqrt{\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2^2 + \varepsilon_v^2} - \varepsilon_v}{2 a_{\max}} + \mathbb{I}_{k = M-1}\frac{\sqrt{\|\mathbf{v}_{M-1}\|_2^2 + \varepsilon_v^2} - \varepsilon_v}{2 a_{\max}},
+  \label{eq:junction_tau}
+\end{equation}
+($\varepsilon_v = 10^{-6}\text{ mm/s}$, $\mathbf{v}_{-1} = \mathbf{0}$). Differentiating total cycle time $T_{\text{cycle}} = \sum_{k=0}^{M-1} \tau_k$ in reverse mode with upstream scalar sensitivity $g_{\tau,k} = \partial\mathcal{L}/\partial\tau_k$ produces velocity-jump adjoints $\mathbf{g}_{\Delta v,k} = \frac{g_{\tau,k}(\mathbf{v}_k - \mathbf{v}_{k-1})}{2 a_{\max}\sqrt{\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2^2 + \varepsilon_v^2}}$ and net velocity adjoint $\mathbf{g}_{v,k} = \mathbf{g}_{\Delta v,k} - \mathbb{I}_{k < M-1}\mathbf{g}_{\Delta v,k+1} + \mathbb{I}_{k = M-1}\frac{g_{\tau,M-1}\mathbf{v}_{M-1}}{2 a_{\max}\sqrt{\|\mathbf{v}_{M-1}\|_2^2 + \varepsilon_v^2}}$, yielding exact coupled tri-diagonal speed gradient \textbf{324} and spatial chord pullback \textbf{326}:
+\begin{align}
+  \frac{\partial \mathcal{L}_{\text{kin}}}{\partial s_k} &= -\frac{\ell_{\text{eff},k}}{s_k^2} g_{\tau,k} + \frac{\mathbf{g}_{v,k} \cdot \mathbf{d}_k}{\ell_{\varepsilon,k}}, \label{eq:pullback_speed} \\
+  \frac{\partial \mathcal{L}_{\text{kin}}}{\partial \mathbf{d}_k} &= \frac{s_k}{\ell_{\varepsilon,k}}\mathbf{g}_{v,k} + \left(\frac{g_{\tau,k}}{s_k} - \frac{s_k(\mathbf{g}_{v,k} \cdot \mathbf{d}_k)}{\ell_{\varepsilon,k}^2}\right)\frac{\mathbf{d}_k}{\ell_{\varepsilon,k}}. \label{eq:pullback_chord}
+\end{align}
+Equations~\eqref{eq:pullback_speed}--\eqref{eq:pullback_chord} resolve the frozen-path corner-blending paradox: Eq.~\eqref{eq:pullback_speed} couples station $k$ directly to neighboring velocities $\mathbf{v}_{k-1}$ and $\mathbf{v}_{k+1}$ so the optimizer suppresses high-frequency feedrate chatter across short chords, while Eq.~\eqref{eq:pullback_chord} pulls interior XY waypoints to smooth sharp geometric kinks in cutting corners! (When the target controller employs jerk-limited S-curve planning with maximum jerk $j_{\max}$, $\Delta t_{\text{blend},k}$ optionally includes smooth jerk term $\sqrt{\|\Delta\mathbf{v}_k\|_2 / j_{\max}}$ differentiated identically in reverse mode.)
+
+\ppar \textbf{Chronological Full-Cutter-Radius-Verified Air-Detour Shortcutting (\textbf{138}):} After continuous gradient updates converge, module \textbf{138} replays chronological dexel subtraction across the optimized trajectory and identifies maximal contiguous horizontal cutting runs $[i_{\text{start}}, i_{\text{end}}]$ having zero material removal ($\Delta V_k \le \epsilon_{\text{air}} = 10^{-6}\text{ mm}^3$, constant $Z$, length $\ge 2$). Each air detour is tested against the exact intermediate IPW heightfield $z_{\text{IPW}}^{(i_{\text{start}})}$ at that chronological instant over an inflated safety disk $R_{\text{safe}} = R + \max(0.85\text{ mm},\, \frac{\sqrt{3}}{2}\Delta x + 0.35\text{ mm})$ accounting for worst-case diagonal rasterization:
+\begin{enumerate}[leftmargin=1.6em]
+  \item If a lifted rapid bridge ($z_{\text{safe}} \to \texttt{G0 XY} \to \texttt{G0 Z}_{\text{plunge}} \to \texttt{G1}$ feed-in) clears $z_{\text{IPW}}^{(i_{\text{start}})}$ everywhere inside $R_{\text{safe}}$ and saves at least $\eta_{\text{save}} = 20\%$ of run duration under physical rapid/feed kinematics, the detour is collapsed into a \texttt{rapid\_bridge};
+  \item Otherwise, if the straight XY chord clears both $z_{\text{IPW}}^{(i_{\text{start}})}$ and blueprint target walls inside $R_{\text{safe}}$ while saving time, the multi-segment loop is collapsed into a single \texttt{g1\_chord};
+  \item Finally, high-resolution ($0.125\text{ mm}$) 3-tier assembly simulation verifies $0.000\text{ mm}^3$ gouge and zero rapid/holder collisions, falling back gracefully via line search $\alpha \in \{1.0, 0.7, 0.4, 0.2, 0.0\}$ if any sub-grid interference is detected.
+\end{enumerate}
+
+% ----------------------------------------------------------------------------
+\patsubsec{IV. Bi-Level Persistent-IPW Multi-Setup STEP B-Rep TAMP, Shop Crib Fallbacks, and 6-Cap Physics}
+% ----------------------------------------------------------------------------
+
+\ppar Referring to \textbf{FIG.\ 4} (\textbf{400}), upstream TAMP compiler \textbf{110} transforms raw ISO~10303-21 \texttt{STEP} B-Rep models or meshes into complete multi-setup machining plans without proprietary CAD kernels or manual CAM programming.
+
+\ppar \textbf{Trimmed $(u,v)$ STEP B-Rep Parsing \& Coaxial Feature Recognition (\textbf{402}, \textbf{404}):} Self-contained STEP parser \textbf{402} tokenizes ISO~10303-21 entity graphs in linear $\mathcal{O}(N)$ time, resolving \texttt{ADVANCED\_FACE}, \texttt{FACE\_OUTER\_BOUND}, \texttt{FACE\_BOUND}, analytic surfaces (\texttt{PLANE}, \texttt{CYLINDRICAL\_SURFACE}, \texttt{CONICAL\_SURFACE}, \texttt{SPHERICAL\_SURFACE}, \texttt{TOROIDAL\_SURFACE}), and rational/non-rational \texttt{B\_SPLINE\_SURFACE\_WITH\_KNOTS}. Outer and inner trim loops (\texttt{EDGE\_LOOP} over lines, circles, ellipses, and B-spline curves) are projected into 2D surface parameter space $(u,v)$ via analytic inverses or damped Gauss--Newton iteration minimizing $\|\mathbf{S}(u,v) - \mathbf{x}_{\text{3D}}\|_2^2$, unwrapping $2\pi$ periodic seams on closed cylinders/cones/spheres, splicing inner hole loops via mutually visible bridge cuts, and tessellating via ear-clipping plus interior Steiner Delaunay refinement to strict chordal sag $\le 0.08\text{ mm}$. Simultaneously, feature recognizer \textbf{404} groups coaxial concave cylindrical and conical faces by shared axis $(\hat{\mathbf{a}}, \mathbf{p}_0)$ to extract exact analytical through-holes, blind flat-bottom bores, counterbores, countersinks/chamfers, and pitch-matched tap-drill threads (matching minor-to-nominal diameter ratios across UNC, UNF, and ISO Metric thread standards, e.g., \texttt{10-32 UNF}, \texttt{1/4-20 UNC}, \texttt{M6x1.0}), alongside planar islands, pockets, fillets, and 3D freeform B-spline roofs.
+
+\ppar \textbf{Cardinal $SO(3)$ Setup Scoring and Raycast-Occluded Carrier-Hat Soft-Jaw Flipping (\textbf{406}--\textbf{414}):} Setup module \textbf{406} scores the six cardinal $SO(3)$ spindle-access directions $\mathbf{d} \in \{\pm\hat{\mathbf{x}}, \pm\hat{\mathbf{y}}, \pm\hat{\mathbf{z}}\}$ via:
+\begin{equation}
+  S(\mathbf{d}) = w_{\text{face}} A_{\text{planar}}(+\mathbf{d}) + w_{\text{axis}} N_{\text{coaxial}}(\pm\mathbf{d}) + w_{\text{jaw}} A_{\text{parallel}}(\perp\!\mathbf{d}) - w_{\text{aspect}} \frac{H(\mathbf{d})}{\min(L_{x'}(\mathbf{d}), L_{y'}(\mathbf{d}))},
+  \label{eq:so3_score}
+\end{equation}
+rotating the part by $R^\star \in SO(3)$ ($\det R^\star = +1$) so $+Z_{\text{new}} = \mathbf{d}^\star$ and $+X_{\text{new}}$ aligns parallel clamping faces along stationary/movable vise jaws (such as a $6\text{-inch}$ Kurt DX6 vise). When lateral exterior walls require full-depth peripheral contouring, TAMP \textbf{408} synthesizes raw stock with a sacrificial bottom ``carrier hat'' allowance $\delta_{\text{grip}} \in [3.0, 5.0]\text{ mm}$ (\textbf{410}) clamped securely below the finished part bottom in \texttt{Op1 (G54)}. Module \textbf{406} then executes $+Z$ roof visibility raycasting across every downward-facing floor, pocket, counterbore, blind hole, and chamfer: if solid overhanging part geometry occludes $+Z$ tool access to any underside feature (or if carrier hat \textbf{410} must be decked off), TAMP \textbf{408} automatically partitions the plan into two setups separated by programmed stop \texttt{M00}: \texttt{Op1 (G54)} machines all $+Z$-accessible geometry and outer profiles above the carrier hat; the operator flips the semi-finished part $180^\circ$ about the X-axis (\textbf{412}) into contoured \texttt{Op2 (G55)} soft jaws \textbf{414} conforming to the machined \texttt{Op1} perimeter; and the persistent IPW heightfield transforms via orientation-preserving rigid map
+\begin{equation}
+  \mathcal{F}(x, y, z) = (x,\; -y,\; -L_z - z),
+  \label{eq:g55_flip}
+\end{equation}
+so \texttt{Op2} decks off the sacrificial carrier hat and machines all formerly occluded underside pockets, bores, chamfers, and threads with exact stock awareness!
+
+\ppar \textbf{10-Stage Precedence DAG, ATC-Amortized Shop Crib Fallbacks, and 6-Cap Affine Feed Clamping (\textbf{416}--\textbf{422}):} Within each setup, candidate operations follow strict ten-stage technological precedence DAG \textbf{420}: (1) \texttt{wips\_probe} (\texttt{G65 P9811/P9814}) $\prec$ (2) \texttt{facing} $\prec$ (3) \texttt{levelset\_rough} $\prec$ (4) \texttt{levelset\_rest\_finish} $\prec$ (5) \texttt{3d\_ball\_scallop} $\prec$ (6) \texttt{helical\_bore} $\prec$ (7) \texttt{spot\_drill} $\prec$ (8) \texttt{peck\_drill} (\texttt{G83}/\texttt{G81}) $\prec$ (9) \texttt{chamfer}/\texttt{countersink} $\prec$ (10) \texttt{thread\_mill}. Notably, scheduling \texttt{helical\_bore} (\textbf{422}) \emph{prior to} \texttt{spot\_drill} and \texttt{peck\_drill} ensures counterbores clear a flat perpendicular floor before coaxial twist drills enter, preventing drill wander on uneven roofs! Given active shop crib $\mathcal{C} \subseteq \mathcal{T}$ (selected from a self-contained catalog of 673+ US Fractional/Letter/Number and Metric carbide endmills, ball-mills, spot/twist drills, chamfer mills, and single-point thread mills), discrete solver \textbf{416} minimizes ATC-penalized cycle time:
+\begin{equation}
+  J_{\text{task}}(\mathcal{S}) = \sum_{o \in \mathcal{O}} \frac{\widehat{V}_o}{\operatorname{MRR}(\tau_o)} + \bigl(|\mathcal{U}(\mathcal{S})| - 1\bigr) t_{\text{ATC}},
+  \label{eq:atc_objective}
+\end{equation}
+where $\mathcal{U}(\mathcal{S}) \subseteq \mathcal{C}$ is the set of distinct tools loaded and $t_{\text{ATC}}$ is physical tool-change dwell time (e.g., $6.0\text{ s}$). Whenever an exact twist-drill diameter $D_h$ or tap is absent from $\mathcal{C}$, fallback synthesizer \textbf{416} automatically substitutes either a \texttt{helical\_bore} cycle using the largest crib flat endmill satisfying $D_{\text{mill}} \le D_h - 0.30\text{ mm}$ and $L_{\text{flute}} \ge z_{\text{depth}}$, or a \texttt{pilot\_drill} + helical-enlargement sequence!
+
+\ppar For every assigned tool $\tau_o$ and alloy $(k_c, m_c, V_c, E)$, physics engine \textbf{418} clamps spindle speed $N_{\text{RPM}} = \min\bigl(N_{\max}, \max(N_{\min}, \frac{1000 V_c}{\pi D})\bigr)$ and solves a closed-form \emph{six-constraint affine feedrate bound}:
+\begin{equation}
+  v_{f,\max} = \min\Bigl(v_{\text{mach}},\; v_{\text{power}},\; v_{\text{torque}},\; v_{\text{shear}},\; v_{\text{frame}},\; v_{\text{deflect}}\Bigr),
+  \label{eq:six_caps}
+\end{equation}
+where $v_{\text{power}}$ enforces spindle power $\eta_{\text{sp}} P_{\max} \ge \frac{k_{\text{eff}} a_p a_e v_f}{60\times 10^3}$; $v_{\text{torque}}$ enforces low-RPM spindle torque $T_{\max}(N_{\text{RPM}})$; $v_{\text{shear}}$ bounds torsional flute-core shear stress $\tau = \frac{16 T_{\text{cut}}}{\pi d_{\text{core}}^3} \le \tau_{\text{allow}}$ ($d_{\text{core}} = \gamma_{\text{core}} D$, $\gamma_{\text{core}} \approx 0.58$); $v_{\text{frame}}$ bounds peak radial axis thrust $F_{\max}$; and $v_{\text{deflect}}$ bounds cantilevered endmill tip bending deflection $\delta = \frac{F_c L_{\text{stick}}^3}{3 E I} \le \delta_{\max}$ with $I = \frac{\pi}{64}d_{\text{core}}^4$ (e.g., $\delta_{\max} = 0.025\text{ mm}$ roughing, $0.008\text{ mm}$ finishing). Drilling operations evaluate Shaw chisel-edge + lip thrust and trigger \texttt{G83} chip-breaking peck cycles whenever hole aspect ratio $L_h / D > 2.2$.
+
+\ppar \textbf{Facet-Safe Euclidean-EDT Clearing \& Clamped Inverse-Offset 3D Scallop Seeds (\textbf{118}, \textbf{120}):} Each operation $o$ receives the exact chronological post-cut IPW heightfield $z_{\text{IPW}}^{(o)} = z_{\text{final}}^{(o-1)}$ (\textbf{120}), restricting cuts strictly to regions where $z_{\text{IPW}}^{(o)}(x,y) > z_{\text{target}}(x,y) + \epsilon_z$. Roughing/finishing generator \textbf{118} computes a 2D Euclidean Distance Transform (EDT) from uncut island walls inflated by a raster-facet safety margin $R_{\text{offset}} = R + \delta_{\text{stock}} + \gamma_{\text{facet}}\Delta x$ ($\gamma_{\text{facet}} = 0.55$, guaranteeing zero corner-facet nicking on $0.125\text{ mm}$ verification grids!), extracts Marching-Squares iso-offset rings ordered outside-in, enters enclosed pockets via collision-checked helical ramps ($\theta_{\text{ramp}} \le 2.5^\circ$), and links disconnected contours at cutting depth via 2D A* shortest paths through already-cleared IPW corridors before retracting. On curved 3D B-spline/fillet surfaces, ball/bull-nose scallop generator \textbf{118} computes an exact gouge-free inverse cutter-location envelope $z_{\text{CL}}(x,y) = \max_{(u,v)\in\mathcal{D}_R}\bigl[z_{\text{target}}(x+u, y+v) - R + \sqrt{R^2 - u^2 - v^2}\bigr]$ clamped at adjacent flat pocket floors with stepover $a_e = \sqrt{8 R h_{\text{scallop}}}$, feeding directly into STE co-optimizer \textbf{130}.
+
+% ----------------------------------------------------------------------------
+\patsubsec{V. Hybrid Amortized Differentiable Policy Warm-Start and Graph-Detached $K$-Step Inference-Time Trajectory Overfitting}
+% ----------------------------------------------------------------------------
+
+\ppar Referring to \textbf{FIG.\ 5} (\textbf{500}), to bridge millisecond neural inference and exact per-part trajectory optimality on previously unseen CAD geometries, system \textbf{100} implements a two-phase amortized warm-start and graph-detached $K$-step test-time trajectory overfitting architecture (\texttt{SHAC + Overfit-$K$}).
+
+\ppar \textbf{Phase I --- Offline First-Order Analytical STE Policy Training (\textbf{502}--\textbf{508}):} Unlike global voxel/mesh encoders fixed to a single trajectory length $T$, policy \textbf{506} ($\boldsymbol{\pi}_\psi$) operates locally and equivariantly across arbitrary station/group count $M$ using scale-invariant per-station physical feature vectors $\mathbf{s}_k \in \mathbb{R}^{d_s}$ ($d_s \in [12, 24]$, \textbf{504}) encoding: normalized XY chord vector $\mathbf{d}_{xy,k}/D$, chord-to-diameter ratio $\ell_{xy,k}/D$, pre-computed initial stadium immersion $u_k^{\text{init}}$, local normalized wall clearance $r_{g(k)}/D$, local corner-turning cosine $\cos\theta_k = \hat{\mathbf{d}}_{k-1}\cdot\hat{\mathbf{d}}_k$, upstream/downstream immersion context $(u_{k-1}^{\text{init}}, u_{k+1}^{\text{init}})$, and normalized alloy target chip ratio $h_{\text{opt}}/D$. A compact multi-layer perceptron $\boldsymbol{\pi}_\psi : \mathbb{R}^{d_s} \to \mathbb{R}^3$ (illustratively two hidden layers of $32$--$64$ $\tanh$ units) outputs bounded residual spatial and feedrate logits $(\mathbf{u}_{xy,g}^{(0)}, u_{f,k}^{(0)})$. During offline training on a corpus of training parts, weights $\psi$ are optimized directly by backpropagating analytical first-order STE cutting, Martellotti CWE, and blended-junction gradients $\nabla_\psi \mathcal{L}_{\text{STE}}(\boldsymbol{\pi}_\psi(\mathbf{S}))$ (\textbf{508}, Short-Horizon Actor-Critic / differentiable policy optimization), achieving $2\times$ greater cycle-time reduction than model-free PPO under identical simulation budgets.
+
+\ppar \textbf{Phase II --- Millisecond Warm-Start, Neural Graph Detachment, and $K$-Step Parameter-Space Overfitting (\textbf{510}--\textbf{522}):} When an unseen part $\mathcal{P}_{\text{new}}$ (\textbf{512}) arrives at test time, finite neural capacity leaves residual chip-load error if $\boldsymbol{\pi}_{\psi^\star}$ is executed zero-shot. Conversely, fine-tuning neural weights $\psi$ via zero-order RL (\texttt{PPO-Overfit}, \textbf{FIG.\ 7} curve \textbf{720}) suffers $\mathcal{O}(D/\sigma^2)$ policy-gradient variance and stalls at $41.0\%$ optimal chip compliance even after $160$ rollouts ($3.52\text{ s}$). System \textbf{510} resolves both bottlenecks:
+\begin{enumerate}[leftmargin=1.6em]
+  \item Module \textbf{514} executes a single forward pass $\boldsymbol{\theta}^{(0)} = \boldsymbol{\pi}_{\psi^\star}(\mathbf{S}(\mathcal{P}_{\text{new}}))$ in $<\!3.5\text{ ms}$ to place trajectory/feed parameters immediately inside a favorable basin;
+  \item Module \textbf{516} \emph{explicitly detaches} neural network $\boldsymbol{\pi}_{\psi^\star}$ from the automatic differentiation graph via $\boldsymbol{\theta} \leftarrow \operatorname{stop\_gradient}[\boldsymbol{\theta}^{(0)}]$, discarding MLP weight Jacobians $\partial\boldsymbol{\theta}/\partial\psi$;
+  \item Module \textbf{518} executes $K \in [4, 32]$ direct parameter-space analytical STE-Adam updates $\boldsymbol{\theta}^{(j+1)} = \operatorname{Adam}\bigl(\boldsymbol{\theta}^{(j)}, \nabla_{\boldsymbol{\theta}}\mathcal{L}_{\text{STE}}(\boldsymbol{\theta}^{(j)})\bigr)$ directly on $\boldsymbol{\theta} \in \mathbb{R}^D$ ($0.48\text{--}0.93\text{ s}$ wall time, \textbf{FIG.\ 7} curve \textbf{718});
+  \item Module \textbf{520} applies chronological disk-verified air-detour collapse; and
+  \item Hard oracle gate \textbf{522} evaluates exact Boolean feasibility across $\{\boldsymbol{\theta}_{\text{seed}}, \boldsymbol{\theta}^{(0)}, \boldsymbol{\theta}^{(K)}\}$ and emits the fastest strictly zero-gouge program, guaranteeing monotonic improvement over both the CAM seed and zero-shot policy!
+\end{enumerate}
+
+% ----------------------------------------------------------------------------
+\patsubsec{VI. Hardware-Grounded Configuration Compilation, Cryptographic Machine-Sidecar Binding, Digital-Twin Qualification, and Virtual-Time MCU Execution}
+% ----------------------------------------------------------------------------
+
+\ppar Referring to \textbf{FIG.\ 6} (\textbf{600}), disclosed embodiments establish a closed, self-contained bidirectional configuration and qualification loop between the autonomous DiffCAM planner/optimizer and a declarative CNC controller and CAM document architecture (exemplified by the \texttt{RustCNC-MIT} / \texttt{SolidCraft-CAM} stack).
+
+\ppar \textbf{Cryptographic Machine-Sidecar \& Controller Ingestion (\textbf{602}--\textbf{605}):} Rather than optimizing against idealized unit-cube constants, system \textbf{600} ingests live controller configuration \textbf{604} (\nolinkurl{TrajIniConfig} specifying \nolinkurl{MAX_LINEAR_VELOCITY}, \nolinkurl{MAX_LINEAR_ACCELERATION}, \nolinkurl{ARC_BLEND_ENABLE}, \nolinkurl{ARC_BLEND_KINK_RATIO}, and trapezoidal or jerk-limited S-curve \nolinkurl{MAX_LINEAR_JERK}; per-axis \nolinkurl{JointIniConfig}; \nolinkurl{SpindleIniConfig}; and 1000-pocket \nolinkurl{CanonToolTable} \texttt{.tbl}) paired with a JSON \nolinkurl{MachineDefinition} digital-twin sidecar \textbf{602}. Sidecar \textbf{602} carries a \texttt{ControllerRef} containing SHA-256 digests (\texttt{ini\_sha256} and \texttt{hal\_files} digests), a root-first kinematic chain (\texttt{Side::Head} vs.\ \texttt{Side::Table}, rotary axis wrap limits, and 5-axis tool-center-point transforms), \texttt{SpindleSpec} (\texttt{min\_rpm}, \texttt{max\_rpm}, \texttt{power\_kw}), \texttt{ToolChangeSpec} (\texttt{Atc}, \texttt{pocket\_count}, \texttt{dwell\_s}), stacked-frustum \texttt{HolderSpec} envelopes, and \texttt{FixtureSpec} workholding volumes. Digest gate \textbf{605} verifies cryptographic SHA-256 equality against the live controller snapshot before binding $v_{\max}, a_{\max}, j_{\max}, P_{\max}, t_{\text{ATC}}, \mathcal{C}, \widetilde{d}_{\text{holder}}$, and $\mathcal{B}_{\text{jaw}}$ directly into TAMP \textbf{110} and differentiable STE/CWE/junction loss \textbf{130}.
+
+\ppar \textbf{Zero-Click Declarative \texttt{CamDocument}/\texttt{CamJob} Compilation \& Horizon Conditioning (\textbf{606}--\textbf{610}):} Conventional declarative CAM models require human operators to invoke imperative authoring commands and write static parameter expressions (\texttt{tool\_diameter * 0.3}) subject to strict schema invariants. Compiler \textbf{606} compiles raw B-Rep/mesh solids directly into schema-valid \texttt{CamDocument}/\texttt{CamJob} structures \textbf{608} with zero manual parameter entry, automatically synthesizing right-handed \texttt{WorkFrame}s ($\det = +1$), \texttt{SetupSpec}s, stacked-frustum \texttt{HolderSpec}s validated to never intrude into \texttt{flute\_length\_mm}, and local IPW-referenced \texttt{HeightChain}s provably satisfying strict ordering:
+\begin{equation}
+  z_{\text{clearance}} > z_{\text{retract}} > z_{\text{feed}} \ge z_{\text{top}} > z_{\text{bottom}}.
+  \label{eq:height_chain}
+\end{equation}
+Furthermore, addressing the empirical micro-segmentation horizon pathology discovered on dense producer toolpaths, horizon adapter \textbf{610} decouples low-dimensional wall-pinned spatial control knots ($K_{\text{pos}} \le 40$) from uniformly subsegmented ($\le 2.5\text{ mm}$) CWE evaluation stations while jointly selecting or co-optimizing modal controller corner-smoothing directives (\texttt{G64 P}$p$, Haas \texttt{G187 P}$p$\texttt{ E}$e$, FANUC \texttt{G05.1 Q1}, Makino \texttt{G05.1 Q1}, Mazak \texttt{G61.1}) and, on multi-axis machines, indexed 3+2 tilted-workplane blocks (\texttt{G68.2} / \texttt{G53.1}) or simultaneous 5-axis TCP blocks (\texttt{G43.4}) synthesized from the \texttt{MachineDefinition} kinematic tree.
+
+\ppar \textbf{Multi-Dialect Post-Processing, Certified Volume-Bracket Digital-Twin Qualification, and Virtual-Time MCU Execution (\textbf{612}--\textbf{618}):} Deterministic post-processor \textbf{140} emits syntax-verified NC programs across six commercial dialects (\texttt{Haas NGC}, \texttt{LinuxCNC RS274NGC}, \texttt{FANUC 31i}, \texttt{FANUC Robodrill}, \texttt{Makino Pro 5}, and \texttt{Mazak SmoothG}), emitting safe modal headers (\texttt{G90 G94 G17 G40 G49 G80}), \texttt{Tn M6} + \texttt{G43 Hn} tool-length compensation, \texttt{G65 P9811/P9814} probing cycles, and a SHA-256-hashed bidirectional \texttt{ProgramMap} linking every trajectory segment $k$ to exact emitted NC line numbers. Before physical motion is armed, headless controller digital twin \textbf{612} executes the actual RS274NGC interpreter and trapezoidal/S-curve trajectory planner over the emitted G-code while verifier \textbf{614} computes both $0.125\text{ mm}$ 3-tier (\texttt{cutter}/\texttt{shank}/\texttt{holder}) assembly clearances and dual-representation certified voxel volume brackets \texttt{[lower\_mm3, upper\_mm3]} bounding exact material removal. Qualification interlock \textbf{616} (\texttt{ExecutionPlan::qualify}) issues a cryptographic arming token only when zero gouges, zero holder/fixture collisions, zero axis/spindle limit violations, and exact \texttt{ControllerSnapshot}/\texttt{ProgramMap} SHA-256 matches hold.
+
+\ppar During physical machining on MCU-backed motion hardware \textbf{618}, the host streams 1~kHz fixed-point (\texttt{Q16.16}) virtual-time $\tau_{\text{host}}$ trajectory samples over a bounded lookahead window $\tau_{\text{host}} - \tau_{\text{mcu}} \in [L_{\min}, L_{\max}]$ (e.g., $[20, 100]\text{ ms}$) to a hardware timer step generator governed by a real-time playback scalar $s(t) \in [0, 1]$ with bounded deceleration $|\dot{s}(t)| \le A_{\text{hold}} / V_{\text{peak}}$. On feed-hold, probe trigger, spindle stall, or lookahead underrun, governor $s(t)$ ramps smoothly to $0$ along the exact qualified geometric path without axis following error, while 3-domain \texttt{RemovalFrontier} tracker \textbf{616} reconciles \texttt{Queued}, \texttt{Commanded}, and encoder-\texttt{Measured} cut frontiers in real time and updates synchronized 3-pane 3D inspection interface \textbf{144}.
+
+% ----------------------------------------------------------------------------
+\patsubsec{VII. Working Examples and Experimental Reduction-to-Practice Validation}
+% ----------------------------------------------------------------------------
+
+\ppar The following working examples summarize experimental reductions to practice illustrated in \textbf{FIG.\ 7} (\textbf{700}), demonstrating concrete, unexpected engineering performance improvements across volumetric 3D SDF simulation, 2.5D dexel CWE/junction co-optimization, sub-second detached test-time overfitting, and multi-setup aerospace \texttt{STEP} manufacturing.
+
+\ppar \textbf{Working Example 1 --- Stiffness Continuation, Bias Calibration, and \texttt{float64} Horizon Fidelity (\textbf{702}, \textbf{710}):} Across smoothness stiffnesses $k \in \{10, 20, 40, 80, 160\}$ on $N = 48^3$ swept-cylinder grids, soft-to-hard $L_1$ occupancy drift drops from $72.6\%$ at $k = 10$ to $8.7\%$ at $k = 80$ and $3.2\%$ at $k = 160$ (\textbf{704}), while gradient signal-to-noise ratio (SNR) transitions smoothly from $62.2$ to $30.5$ (\textbf{706}) with positive hard finite-difference cosine alignment ($0.76 \to 0.47$). On perturbed pocket-clearing trajectories, \texttt{STE-Continuation-Adam} ($k: 25 \to 90$) recovers $38.7\%\text{--}41.1\%$ objective reduction versus only $5.1\%\text{--}6.9\%$ for zero-order \texttt{Hard-CMA-ES} under equal simulator evaluations. Across multi-pass horizons $T \in [8, 75]$, switching autodiff precision from \texttt{float32} (\textbf{712}) to \texttt{float64} (\textbf{714}) eliminates the linear-in-horizon $0.24\% \to 4.1\%$ truncation drift completely.
+
+\ppar \textbf{Working Example 2 --- Sample-Matched 64-Call 2.5D Benchmark, MRR Barrier Ablation, and External \texttt{CAMotics} STL Cross-Verification:} Across 16 multi-feature 2.5D tasks ($8$ \texttt{dev}, $8$ held-out \texttt{test}) under a strict 64-call simulator parity budget, \texttt{STE-Continuation-Adam} reduces cycle time by $-42.0 \pm 13.5\%$ with $100\%$ hard feasibility ($0.000$ gouge, $0.000$ holder collision), outperforming evolutionary \texttt{Hard-CMA-ES} ($-11.3\%$) and \texttt{Hard-CEM} ($-9.3\%$) by nearly $4\times$, while first-order \texttt{DiffPolicy-SHAC} ($-37.0 \pm 12.7\%$) doubles zero-order \texttt{Hard-PPO} ($-18.5 \pm 6.6\%$). Ablating the instantaneous MRR barrier causes $+136.7\%$ spindle overload, confirming the necessity of coupled physics barriers. All $48/48$ emitted 6-dialect test programs pass strict syntax/assembly gates, and $8/8$ Haas programs independently simulated through external open-source octree verifier \texttt{CAMotics v1.2.0} produce $100\%$ watertight manifold meshes matching target part volumes to $\Delta V = 0.000\%$ ($39.5\%$ mean cycle time saved).
+
+\ppar \textbf{Working Example 3 --- Endcap-Corrected Martellotti CWE + \texttt{G187} Co-Optimization and Sub-Second \texttt{SHAC + Overfit-$K$} (\textbf{716}):} On 8 unseen multi-feature test parts evaluated under acceleration-bounded \texttt{G187} corner blending ($a_{\max} = 2500\text{ mm/s}^2$, $N_{\text{RPM}} = 10{,}000$, $z_f = 3$, $h_{\text{opt}} = 0.060\text{ mm}$), full \texttt{DiffCAM-Chipload} achieves $97.7\%$ optimal chip-thickness compliance (RMSE $0.0053\text{ mm}$, $0.0\%$ overload, $0.000$ gouge) and $-14.9\%$ cycle-time reduction even against a rigorously calibrated first-principles baseline (versus only $41.1\%$ optimal chip compliance for 3D MRR-only optimization lacking Martellotti $\psi_{\text{thin}}$). At test time (\textbf{716}), zero-shot \texttt{SHAC} executes in $3.5\text{ ms}$ ($42.7\%$ optimal $h_{\text{ex}}$); graph-detached \texttt{SHAC + Overfit-$K$} lifts optimal chip compliance to $80.7\%$ ($K=8$, $0.48\text{ s}$), $95.6\%$ ($K=16$, $0.68\text{ s}$), and $97.0\%$ ($K=32$, $0.93\text{ s}$, curve \textbf{718}), whereas 160-rollout \texttt{PPO-Overfit} ($3.52\text{ s}$, curve \textbf{720}) stagnates at $41.0\%$.
+
+\ppar \textbf{Working Example 4 --- Autonomous Multi-Setup Aerospace ISO~10303-21 \texttt{STEP} Benchmark (\textbf{722}):} Evaluated end-to-end across four multi-alloy meshes (\texttt{6061-T6}, \texttt{7075-T6}, \texttt{1018 Steel}: $4/4$ pass, $0.00\text{ mm}^3$ gouge, up to $43.7\%$ cutting time saved) and all ten \texttt{TITAN-1M..10M} aerospace \texttt{.step} B-Rep solids (spanning planar islands, blind O-ring grooves, counterbores, countersinks, \texttt{10-32}/\texttt{1/4-20}/\texttt{3/8-16} tapped threads, 3D B-spline airfoil domes on \texttt{9M}/\texttt{10M}, and underside occluded features triggering automatic \texttt{G54}+\texttt{G55} carrier-hat soft-jaw flips on \texttt{4M, 7M, 8M, 10M}; 6--11 tools/part), the system compiles $60/60$ valid 6-dialect NC programs ($103{,}155$ Haas lines, $17.0\text{ s}$ mean total planning wall time) with $10/10$ zero-gouge ($0.000\text{ mm}^3$), zero-holder-collision verification, achieving $-36.3\%$ cycle-time reduction at identical cutting speeds via chronological verified air shortcutting alone and $\mathbf{-41.6\%}$ mean cycle-time reduction ($532.0\text{ s} \to 310.7\text{ s}$ per part) with joint CWE and \texttt{G187} co-optimization.
+
+% ============================================================================
+% CLAIMS (35 U.S.C. 112(b) & 37 C.F.R. 1.75 --- 30 CLAIMS TOTAL)
+% ============================================================================
+\newpage
+\patsec{Claims}
+
+\noindent What is claimed is:
+
+\begin{enumerate}[label=\textbf{\arabic*.}, leftmargin=2.2em, itemsep=0.65em, topsep=0.5em]
+
+  % ==================== CLUSTER I: CLAIMS 1--9 ====================
+  \item A computer-implemented method for generating a physically qualified subtractive machining program for machining a target part geometry from a workpiece billet using a rotary cutting tool assembly mounted on a computer numerical control (CNC) machine tool, the computer-implemented method comprising:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.25em]
+    \item receiving, by one or more processors, a three-dimensional (3D) geometric representation of the target part geometry, an initial stock representation of the workpiece billet, geometric dimensions of the rotary cutting tool assembly comprising a fluted cutter of diameter $D$ and radius $R$, an un-fluted shank, and a tool holder, alloy cutting-mechanics parameters specifying a target undeformed chip thickness $h_{\text{opt}}$, and kinematic limits of the CNC machine tool specifying at least a maximum feedrate $v_{\max}$ and a maximum axis acceleration $a_{\max}$;
+    \item initializing, by the one or more processors, a multi-segment seed toolpath comprising a sequence of cutting stations $k \in \{0, \dots, M-1\}$ traversing waypoints $(\bar{\mathbf{p}}_0, \dots, \bar{\mathbf{p}}_M)$ and parameterizing candidate toolpath deformations via unconstrained latent spatial variables mapped through a wall-pinned, cumulative-drift-free spatial basis bounded by precomputed Euclidean clearances from the target part geometry together with unconstrained latent speed variables mapped smoothly into bounded per-station cutting speeds $s_k$;
+    \item iteratively updating, by the one or more processors executing automatic differentiation in double-precision floating-point arithmetic, the unconstrained latent spatial variables and the unconstrained latent speed variables across a plurality of optimization steps by, at each optimization step:
+    \begin{enumerate}[label=(\roman*), leftmargin=1.8em, itemsep=0.2em]
+      \item executing a forward material-removal pass that mutates an evolving in-process workpiece (IPW) state chronologically across the sequence of cutting stations using exact Boolean geometric subtraction of the fluted cutter to evaluate an exact hard objective comprising blueprint gouge volume, uncut residual volume, pre-cut assembly collision clearance, and corner-blended cycle time,
+      \item computing per-station effective radial immersion ratios $u_k$ normalized by a swept stadium footprint incorporating semicircular cutter endcaps of area $\pi R^2$ so short-chord discretizations do not overestimate radial engagement,
+      \item evaluating a smooth regularized Martellotti radial chip-thinning factor $\psi_{\text{thin}}(u_k)$ over $u_{\text{eff}} = \min(u_k, 1/2)$ to determine instantaneous maximum undeformed chip thicknesses $h_{\text{ex},k}$ and a differentiable chip-load tracking penalty relative to the target undeformed chip thickness $h_{\text{opt}}$,
+      \item evaluating acceleration-bounded corner-blended transition durations $\tau_k$ across adjacent velocity vectors $\mathbf{v}_{k-1}$ and $\mathbf{v}_k = (s_k / \ell_{\varepsilon,k})\mathbf{d}_k$ along station chord vectors $\mathbf{d}_k$, and
+      \item executing a reverse-mode automatic differentiation pass through a Straight-Through Estimator (STE) surrogate objective $\mathcal{L}_{\text{STE}}(\boldsymbol{\theta}) = \mathcal{L}_{\text{hard}}(\boldsymbol{\theta}) + (\mathcal{L}_{\text{soft}}(\boldsymbol{\theta}) - \operatorname{sg}[\mathcal{L}_{\text{soft}}(\boldsymbol{\theta})])$ whose forward value equals the exact hard objective $\mathcal{L}_{\text{hard}}(\boldsymbol{\theta})$ and whose reverse-mode gradient simultaneously propagates smooth spatial cutting derivatives, chronological pre-cut safety barrier derivatives, Martellotti chip-thinning derivatives, and coupled tri-diagonal junction-velocity and spatial-chord pullbacks across adjacent stations $(k-1, k, k+1)$;
+    \end{enumerate}
+    \item collapsing, by the one or more processors replaying chronological IPW subtraction across an optimized trajectory, one or more contiguous zero-material-removal horizontal cutting detours into collision-verified rapid bridges or direct cutting chords verified clear of intermediate IPW stock over an inflated cutter-radius safety disk; and
+    \item outputting, by the one or more processors, a verified numerical control (NC) program encoding the optimized trajectory and per-station feedrates, or transmitting motion commands derived therefrom to drive a spindle and axes of the CNC machine tool to machine the workpiece billet into the target part geometry.
+  \end{enumerate}
+
+  \item The computer-implemented method of claim 1, wherein the evolving IPW state comprises an isotropic 3D volumetric signed distance field (SDF), and wherein:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.2em]
+    \item for each linear 3D tool sweep from $\mathbf{a}$ to $\mathbf{b}$ with axial engagement height $h$, planar centerline projection parameters $\lambda_{xy}$ are clamped onto an exact vertical-admissibility interval $[\lambda_{\text{lo}}, \lambda_{\text{hi}}] \subseteq [0, 1]$ over which each query voxel lies axially within the moving fluted cutter;
+    \item the reverse-mode automatic differentiation pass relaxes Boolean subtraction via a numerically stabilized overflow-free log-sum-exp operator $\operatorname{smooth\_max}(a, b; \kappa) = m + \kappa^{-1}\ln(\exp(\kappa(a - m)) + \exp(\kappa(b - m)))$ with $m = \max(a, b)$ so all exponential arguments are non-positive across an annealed stiffness continuation schedule $k(n)$ increasing monotonically from $k_{\min}$ to $k_{\max}$; and
+    \item a surface-band bias calibrator computes a median signed-distance discrepancy between the exact Boolean SDF and a smooth relaxed SDF within a narrow band surrounding a zero-isosurface of the target part geometry and subtracts an exponentially smoothed estimate of the median signed-distance discrepancy prior to evaluating soft gouge and residual penalties.
+  \end{enumerate}
+
+  \item The computer-implemented method of claim 1, wherein at each station $k$, collision penetration of the tool holder and the un-fluted shank, together with non-cutting rapid-traverse cutter engagement, is evaluated strictly against a pre-cut IPW stock state prior to applying material removal of station $k$, thereby preventing false self-clearing collision escapes during deep plunges.
+
+  \item The computer-implemented method of claim 1, wherein the evolving IPW state comprises at least one chronological dexel heightfield grid of cell pitch $\Delta x$, wherein the forward material-removal pass updates dexel heights via exact pointwise minimum clipping $z_{\text{after}} = \min(z_{\text{before}}, z_{\text{cut},k})$ within cutter radius $R$, wherein the reverse-mode automatic differentiation pass zeros heightfield state adjoints on overwritten dexel cells while propagating spatial endpoint gradients through smooth sigmoid radial boundary weights around cutter perimeter $R$, and wherein the swept stadium footprint normalizes engaged volume or area using an effective planar chord length $\ell_{\text{eff},k}^{xy} = \ell_{xy,k} + \gamma_{\text{cap}} D$ with endcap coefficient $\gamma_{\text{cap}} \in [1/2, \pi/4]$.
+
+  \item The computer-implemented method of claim 1, wherein the smooth regularized Martellotti radial chip-thinning factor is computed as
+  \[
+    \psi_{\text{thin}}(u_k) = \frac{2\sqrt{\max\bigl(u_{\text{eff}}(1 - u_{\text{eff}}),\, 0\bigr) + \varepsilon_{\text{thin}}^2}}{\sqrt{1 + 4\varepsilon_{\text{thin}}^2}},
+    \qquad u_{\text{eff}} = \min(u_k, 1/2),
+  \]
+  with regularization constant $\varepsilon_{\text{thin}} > 0$ providing finite gradients as $u_k \to 0^+$ and exact unity scaling at $u_k \ge 1/2$, and wherein active chip-load tracking penalties are gated smoothly by per-station carved volume $\Delta V_k / (\Delta V_k + V_{\text{gate}})$.
+
+  \item The computer-implemented method of claim 1, wherein the acceleration-bounded corner-blended transition durations $\tau_k$ model CNC corner-smoothing interpolation via
+  \[
+    \tau_k = \frac{\ell_{\text{eff},k}}{s_k} + \frac{\sqrt{\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2^2 + \varepsilon_v^2} - \varepsilon_v}{2 a_{\max}} + \mathbb{I}_{k = M-1}\frac{\sqrt{\|\mathbf{v}_{M-1}\|_2^2 + \varepsilon_v^2} - \varepsilon_v}{2 a_{\max}},
+  \]
+  and wherein the reverse-mode automatic differentiation pass computes velocity-difference adjoints $\mathbf{g}_{\Delta v,k}$ and net velocity adjoints $\mathbf{g}_{v,k} = \mathbf{g}_{\Delta v,k} - \mathbb{I}_{k < M-1}\mathbf{g}_{\Delta v,k+1} + \mathbb{I}_{k = M-1}\mathbf{g}_{\text{stop}}$ to apply both a coupled tri-diagonal speed gradient $\partial \mathcal{L} / \partial s_k = -(\ell_{\text{eff},k}/s_k^2)g_{\tau,k} + (\mathbf{g}_{v,k}\cdot\mathbf{d}_k)/\ell_{\varepsilon,k}$ suppressing inter-segment feedrate oscillation and a spatial chord gradient $\partial \mathcal{L} / \partial \mathbf{d}_k$ smoothing geometric corner tangents.
+
+  \item The computer-implemented method of claim 1, wherein the wall-pinned, cumulative-drift-free spatial basis comprises at least one of:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.2em]
+    \item a subsegmented vertical-column grouping model that subdivides cutting moves exceeding a maximum chord threshold into uniform subsegments while merging consecutive pure-vertical plunge or retract waypoints sharing planar $(x,y)$ coordinates into a shared column group $g$ displaced horizontally by $\Delta\mathbf{p}_{xy,g} = r_g \tanh(\mathbf{u}_{xy}[g])$, where $r_g$ is a minimum analytical blueprint wall clearance minus safety margin across all waypoints in group $g$, thereby preserving strictly vertical plunges and guaranteeing zero wall gouging for all finite $\mathbf{u}_{xy}$; or
+    \item a clamped cubic Cox--de Boor B-spline basis mapping $K_{\text{pos}} < M$ interior control knots to interior waypoint offsets weighted by analytical blueprint clearance while pinning start and end trajectory waypoints identically to zero displacement.
+  \end{enumerate}
+
+  \item The computer-implemented method of claim 1, wherein collapsing the one or more contiguous zero-material-removal horizontal cutting detours comprises testing each maximal zero-removal run against the chronological intermediate IPW state at run entry over an inflated disk radius $R + \delta_{\text{grid}}$ accounting for grid diagonal rasterization, replacing the maximal zero-removal run with a lifted rapid-traverse bridge when safe and saving at least a predetermined fraction of run duration, else replacing the maximal zero-removal run with a single straight cutting chord when safe against both the intermediate IPW state and blueprint walls, followed by a multi-tier cutter-shank-holder verification line search.
+
+  \item The computer-implemented method of claim 1, further comprising maintaining checkpoint selection strictly under a lexicographic hard-feasibility ordering tuple $\bigl(\mathbb{I}_{\text{infeasible}},\allowbreak\, v_{\text{holder}},\allowbreak\, v_{\text{gouge}},\allowbreak\, v_{\text{residual}},\allowbreak\, \mathcal{L}_{\text{hard}}\bigr)$ evaluated on the exact Boolean forward pass and halving an optimizer learning rate while restoring a best feasible checkpoint whenever hard lexicographic rank fails to improve over a stall window.
+
+  % ==================== CLUSTER II: CLAIMS 10--16 ====================
+  \item A computer-implemented method for autonomous bi-level multi-setup task-and-motion planning (TAMP) from a three-dimensional (3D) solid model to multi-setup numerical control (NC) machining programs, the computer-implemented method comprising:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.25em]
+    \item parsing, by one or more processors, the 3D solid model to extract trimmed parametric or tessellated boundary surfaces together with an analytical feature graph identifying planar faces, pockets, freeform 3D surfaces, through-holes, blind bores, counterbores, countersinks, and threaded holes;
+    \item scoring, by the one or more processors, candidate spindle-access orientations in $SO(3)$, aligning a primary setup coordinate frame (\texttt{Op1}) with a highest-scoring orientation and vise clamping direction, testing downward-facing and recessed features for $+Z$ roof occlusion by overhanging solid part geometry, and responsive to detecting $+Z$ roof occlusion or a sacrificial bottom carrier-hat stock allowance, automatically partitioning machining operations across the primary setup frame and a $180^\circ$-flipped secondary contoured soft-jaw setup frame (\texttt{Op2}) separated by a programmed stop via orientation-preserving stock inversion $\mathcal{F}(x, y, z) = (x, -y, -L_z - z)$;
+    \item selecting, by the one or more processors, discrete cutting tools from a configurable active shop tool crib $\mathcal{C}$ and sequencing operations according to a technological precedence directed acyclic graph (DAG) by minimizing an automatic-tool-changer (ATC)-penalized cycle-time objective $J_{\text{task}}(\mathcal{S}) = \sum_o \widehat{V}_o / \operatorname{MRR}(\tau_o) + (|\mathcal{U}(\mathcal{S})| - 1)t_{\text{ATC}}$ while automatically synthesizing helical-bore or pilot-drill fallback operations whenever exact-diameter drills or taps required by the analytical feature graph are absent from the active shop tool crib $\mathcal{C}$;
+    \item clamping, by the one or more processors, nominal spindle speeds and cutting feedrates for each selected operation via a closed-form multi-constraint physics solver simultaneously bounding machine velocity, spindle power, spindle torque, flute-core torsional shear stress, machine frame thrust, and cantilevered endmill bending deflection;
+    \item propagating, by the one or more processors, a persistent carved in-process workpiece (IPW) chronologically across every sequenced operation and across the stock inversion $\mathcal{F}$ to synthesize stock-aware, facet-margin-inflated seed toolpaths restricted to remaining uncut stock; and
+    \item refining at least one synthesized milling seed toolpath via double-precision dual-mode Straight-Through Estimator (STE) spatial-waypoint and per-station feedrate co-optimization coupling Martellotti radial chip thinning with corner-blended CNC junction kinematics, and emitting verified multi-setup NC code.
+  \end{enumerate}
+
+  \item The computer-implemented method of claim 10, wherein parsing the 3D solid model comprises tokenizing an ISO~10303-21 \texttt{STEP} boundary-representation entity graph, projecting outer and inner 3D trim loops onto 2D surface parameter domains $(u,v)$ of analytic and rational B-spline surfaces via Gauss--Newton iteration with $2\pi$ periodic seam unwrapping, connecting inner hole trim loops via mutually visible bridge cuts, and tessellating parameter domains with interior Steiner Delaunay point insertion to a bounded chordal sag tolerance, while matching minor-to-nominal cylindrical diameter ratios to standard screw-thread pitch tables.
+
+  \item The computer-implemented method of claim 10, wherein whenever exterior lateral walls of the 3D solid model require full-depth peripheral profiling in the primary setup frame, raw stock dimensions are synthesized with the sacrificial bottom carrier-hat stock allowance $\delta_{\text{grip}}$ gripped between parallel vise jaws during \texttt{Op1}, and wherein \texttt{Op2} clamps a finished \texttt{Op1} outer profile inside custom-contoured soft jaws to deck off the sacrificial bottom carrier-hat stock allowance and machine formerly occluded underside features.
+
+  \item The computer-implemented method of claim 10, wherein the technological precedence DAG strictly orders work-offset probing prior to top stock facing, top stock facing prior to pocket roughing, pocket roughing prior to rest finishing and 3D ball-endmill scallop surfacing, and counterbore helical boring prior to coaxial spot drilling, deep-hole peck drilling, chamfering, and single-point helical thread milling so counterbores establish flat perpendicular entry floors prior to twist-drill entry.
+
+  \item The computer-implemented method of claim 10, wherein the closed-form multi-constraint physics solver computes cantilevered endmill tip bending deflection $\delta = F_c L_{\text{stick}}^3 / (3 E I) \le \delta_{\max}$ using flute-core second moment of area $I = (\pi / 64)(\gamma_{\text{core}} D)^4$ and tool stickout $L_{\text{stick}}$, bounds torsional shear stress inversely with $(\gamma_{\text{core}} D)^3$, and automatically selects chip-breaking peck-drilling cycles whenever hole depth-to-diameter aspect ratio exceeds a threshold.
+
+  \item The computer-implemented method of claim 10, wherein synthesizing the stock-aware, facet-margin-inflated seed toolpaths comprises:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.2em]
+    \item computing a 2D Euclidean Distance Transform (EDT) inflated from target island walls by cutter radius $R$ plus finishing allowance plus a sub-grid raster-facet safety margin $\gamma_{\text{facet}}\Delta x$ preventing diagonal grid-facet nicking, extracting outside-in iso-contour clearing rings with helical pocket entry, and linking disconnected clearing rings via 2D A* shortest-path stay-down glides routed strictly through already-cleared IPW corridors; and
+    \item for curved 3D freeform surfaces, computing an inverse cutter-location envelope $z_{\text{CL}}(x,y) = \max_{(u,v)\in\mathcal{D}_R}[z_{\text{target}}(x+u, y+v) - R + \sqrt{R^2 - u^2 - v^2}]$ clamped above adjacent flat pocket floors at iso-scallop stepover $\sqrt{8 R h_{\text{scallop}}}$.
+  \end{enumerate}
+
+  \item The computer-implemented method of claim 10, further comprising post-processing the verified multi-setup NC code simultaneously into a plurality of distinct commercial CNC controller dialects with dialect-specific work-offset probing macros, corner-smoothing modal codes, canned peck-drilling cycles, and tool-length compensation blocks verified by a multi-tier cutter-shank-holder sweep evaluator.
+
+  % ==================== CLUSTER III: CLAIMS 17--20 ====================
+  \item A system for sub-second amortized warm-starting and test-time trajectory refinement of subtractive CNC machining operations on unseen part geometries, the system comprising:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.25em]
+    \item one or more processors; and
+    \item non-transitory memory storing weights $\psi^\star$ of a compact, station-equivariant neural policy network $\boldsymbol{\pi}_{\psi^\star}$ trained offline across a corpus of training machining tasks via first-order analytical Straight-Through Estimator (STE) cutting and blended-junction trajectory gradients, together with instructions that, when executed by the one or more processors for an unseen target part geometry having a seed toolpath of $M$ cutting stations, cause the system to:
+    \begin{enumerate}[label=(\roman*), leftmargin=1.8em, itemsep=0.2em]
+      \item extract scale-invariant local physical observation vectors $\mathbf{s}_k$ for each cutting station $k \in \{0, \dots, M-1\}$ encoding normalized planar chord geometry, initial stadium-endcap radial immersion, normalized analytical blueprint wall clearance, local corner-turning cosine, and normalized alloy optimal chip thickness,
+      \item execute a single forward inference pass of the compact, station-equivariant neural policy network $\boldsymbol{\pi}_{\psi^\star}$ across the scale-invariant local physical observation vectors to initialize residual wall-pinned spatial and per-station feedrate parameters $\boldsymbol{\theta}^{(0)} \in \mathbb{R}^D$,
+      \item explicitly detach the compact, station-equivariant neural policy network $\boldsymbol{\pi}_{\psi^\star}$ from an automatic differentiation computation graph via a stop-gradient boundary $\boldsymbol{\theta} \leftarrow \operatorname{sg}[\boldsymbol{\theta}^{(0)}]$ so neural network weights $\psi^\star$ are excluded from test-time backpropagation,
+      \item execute $K$ direct parameter-space analytical STE gradient-descent steps on $\boldsymbol{\theta} \in \mathbb{R}^D$ through chronological stadium-endcap Martellotti chip-thinning and acceleration-bounded corner-blended junction pullbacks without zero-order policy-gradient sampling noise, and
+      \item evaluate exact Boolean feasibility across the seed toolpath, the zero-shot initialization $\boldsymbol{\theta}^{(0)}$, and the $K$-step refined trajectory $\boldsymbol{\theta}^{(K)}$ to emit a fastest zero-gouge CNC machining program.
+    \end{enumerate}
+  \end{enumerate}
+
+  \item The system of claim 17, wherein the compact, station-equivariant neural policy network $\boldsymbol{\pi}_{\psi^\star}$ comprises a multi-layer perceptron shared across arbitrary trajectory station counts $M$ with hyperbolic-tangent output heads mapping local station features directly into bounded vertical-column XY group logits and sigmoid cutting-speed logits.
+
+  \item The system of claim 17, wherein $K$ is configured between $4$ and $32$ gradient steps executed in double-precision arithmetic, completing test-time trajectory refinement in sub-second wall-clock latency while eliminating residual spindle and chip-thickness overloads present in the zero-shot initialization $\boldsymbol{\theta}^{(0)}$.
+
+  \item The system of claim 17, wherein the instructions further cause the system, following the $K$ direct parameter-space analytical STE gradient-descent steps, to collapse chronological zero-material-removal horizontal cutting runs into full-cutter-radius-verified rapid bridges or direct chords prior to applying exact Boolean multi-tier assembly safety gating.
+
+  % ==================== CLUSTER IV: CLAIMS 21--27 ====================
+  \item A hardware-grounded CNC configuration compilation, digital-twin qualification, and motion-control apparatus comprising:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.25em]
+    \item a configuration ingestion and cryptographic verification interface configured to read a machine controller configuration snapshot comprising axis velocity, acceleration, jerk, blend, spindle, and canonical tool-table parameters together with a declarative \texttt{MachineDefinition} digital-twin sidecar specifying a kinematic chain, spindle power curve, automatic-tool-changer (ATC) dwell time, stacked-frustum tool-holder envelopes, and workholding fixture geometry;
+    \item an automated bi-level CAM configuration compiler and differentiable trajectory co-optimizer configured to:
+    \begin{enumerate}[label=(\roman*), leftmargin=1.8em, itemsep=0.2em]
+      \item bind the verified axis velocity, acceleration, spindle power, ATC dwell time, canonical tool-table pockets, stacked-frustum tool-holder envelopes, and workholding fixture geometry directly into multi-setup task-and-motion planning and into a double-precision Straight-Through Estimator (STE) CWE and corner-blended junction-kinematics objective, and
+      \item compile a raw 3D solid part model without manual parameter-expression authoring into a schema-validated declarative CAM job specification satisfying strict height-chain ordering ($z_{\text{clearance}} > z_{\text{retract}} > z_{\text{feed}} \ge z_{\text{top}} > z_{\text{bottom}}$) and stacked-frustum holder flute-exclusion invariants, together with optimized G-code instructions and a bidirectional segment-to-line \texttt{ProgramMap};
+    \end{enumerate}
+    \item a headless controller digital-twin qualification gate configured to execute a real G-code interpreter and trajectory planner over the optimized G-code instructions, compute dual-representation certified material-removal volume brackets \texttt{[lower\_mm3, upper\_mm3]} and multi-tier cutter-shank-holder clearances, and issue an execution qualification token only upon verifying zero blueprint gouge, zero assembly/fixture collision, and cryptographic digest equality with the machine controller configuration snapshot; and
+    \item a motion execution interface configured, responsive to the execution qualification token, to drive physical CNC servo or stepper axes in accordance with the qualified G-code instructions.
+  \end{enumerate}
+
+  \item The apparatus of claim 21, wherein the declarative \texttt{MachineDefinition} digital-twin sidecar stores SHA-256 cryptographic digests of controller initialization and hardware-abstraction-layer configuration files, and wherein the headless controller digital-twin qualification gate blocks physical machine arming whenever a live controller digest or \texttt{ProgramMap} SHA-256 digest diverges from the qualified execution plan.
+
+  \item The apparatus of claim 21, wherein the automated bi-level CAM configuration compiler populates orientation-preserving right-handed setup work frames ($\det = +1$), physics-clamped cutting presets, and ATC-consolidated tool assignments directly into reactive CAM document schemas without requiring user selection of boundary loops or algebraic default expressions.
+
+  \item The apparatus of claim 21, wherein the automated bi-level CAM configuration compiler decouples low-dimensional wall-pinned spatial control knots ($K_{\text{pos}}$) from bounded-chord CWE evaluation subsegments to preserve gradient conditioning on densely discretized toolpaths while jointly selecting or co-optimizing modal controller corner-smoothing tolerance parameters (\texttt{G64 P}, \texttt{G187 P/E}, or \texttt{G05.1}) alongside per-station feedrates.
+
+  \item The apparatus of claim 21, wherein the headless controller digital-twin qualification gate maintains three-domain in-process workpiece removal frontiers tracking \texttt{Queued} interpreter blocks, \texttt{Commanded} interpolator waypoints, and encoder-\texttt{Measured} physical tool positions to reconcile predicted and physical material removal in real time.
+
+  \item The apparatus of claim 21, wherein the motion execution interface streams fixed-point virtual-time $\tau_{\text{host}}$ trajectory samples at a servo rate over a bounded lookahead horizon $\tau_{\text{host}} - \tau_{\text{mcu}} \in [L_{\min}, L_{\max}]$ to a microcontroller step generator governed by a real-time playback rate scalar $s(t) \in [0, 1]$ constrained by $|\dot{s}(t)| \le A_{\text{hold}} / V_{\text{peak}}$, smoothly decelerating motion along the qualified toolpath geometry without path deviation upon feed-hold, probe contact, or lookahead underrun.
+
+  \item The apparatus of claim 21, wherein the declarative \texttt{MachineDefinition} digital-twin sidecar defines a root-first multi-axis kinematic tree distinguishing spindle-side (\texttt{Head}) and workpiece-side (\texttt{Table}) rotary axes, and wherein the automated bi-level CAM configuration compiler synthesizes indexed 3+2 tilted-workplane blocks (\texttt{G68.2}) or simultaneous 5-axis tool-center-point control blocks (\texttt{G43.4}) consistent with rotary-axis wrap limits of the root-first multi-axis kinematic tree.
+
+  % ==================== CLUSTER V: CLAIMS 28--30 ====================
+  \item A non-transitory computer-readable storage medium storing instructions that, when executed by one or more processors, cause a computing system to perform operations comprising:
+  \begin{enumerate}[label=(\alph*), leftmargin=1.8em, itemsep=0.25em]
+    \item ingesting a three-dimensional (3D) boundary-representation or mesh part model, a workpiece billet specification, an active shop tool-crib inventory, and machine kinematic and spindle constraints;
+    \item synthesizing a persistent-IPW multi-setup machining plan across one or more setup orientations using $+Z$ roof occlusion raycasting, automatic tool-changer (ATC)-amortized crib selection with helical-bore or pilot-drill fallbacks, and six-constraint deflection-aware feedrate clamping;
+    \item co-optimizing wall-pinned drift-free spatial waypoints and per-station cutting speeds in double-precision arithmetic via a dual-mode Straight-Through Estimator (STE) that evaluates exact Boolean material removal on a forward pass while backpropagating smooth spatial cutting gradients, stadium-endcap-normalized regularized Martellotti radial chip-thinning gradients, chronological pre-cut assembly collision barriers, and coupled tri-diagonal corner-blended junction-velocity and chord pullbacks on a reverse pass;
+    \item collapsing chronological zero-material-removal horizontal cutting detours into full-cutter-radius-verified rapid bridges or direct chords; and
+    \item emitting multi-tier-assembly-verified numerical control (NC) programs ready for execution on a CNC machine tool.
+  \end{enumerate}
+
+  \item The non-transitory computer-readable storage medium of claim 28, wherein the operations further comprise compiling the multi-tier-assembly-verified NC programs simultaneously across at least six distinct CNC controller dialects together with a cryptographically SHA-256-pinned \texttt{ProgramMap} mapping each optimized trajectory station to corresponding emitted dialect line numbers.
+
+  \item The non-transitory computer-readable storage medium of claim 28, wherein the operations further comprise generating synchronized three-dimensional visual inspection assets for simultaneous multi-pane rendering of: (i) initial stock billet, workholding vise or contoured soft jaws, and seed toolpaths, (ii) chronological post-operation carved IPW meshes overlaid on target part geometry, and (iii) optimized cutting trajectories, verified rapid-bridge shortcuts, and three-tier cutter-shank-holder swept envelopes.
+
+\end{enumerate}
+
+% ============================================================================
+% ABSTRACT OF THE DISCLOSURE (37 C.F.R. 1.72(b) --- STRICTLY <= 150 WORDS)
+% ============================================================================
+\newpage
+\patsec{Abstract of the Disclosure}
+
+\noindent Automated manufacturing systems, methods, and controllers compile three-dimensional solid models, shop tool cribs, and cryptographically verified machine configurations into physically qualified numerical control programs. An upstream planner scores setup orientations, partitions raycast-occluded underside features across parallel-jaw and flipped soft-jaw setups, sequences precedence-constrained operations with tool-change-amortized fallback synthesis and deflection-aware feedrate clamping, and propagates a persistent in-process workpiece across setups. A double-precision trajectory co-optimizer updates wall-pinned waypoints and station speeds via a dual-mode Straight-Through Estimator evaluating exact Boolean swept-cutter or dexel subtraction forward while backpropagating stabilized smooth spatial, stadium-endcap Martellotti chip-thinning, pre-cut holder, and coupled corner-blended junction-velocity gradients, optionally warm-started by a detached differentiable policy, followed by verified air-detour collapse, digital-twin qualification, and virtual-time microcontroller execution.
+
+\end{document}

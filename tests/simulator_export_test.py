@@ -536,6 +536,56 @@ assert(sjGcode.text.includes("P9812"), "Soft-jaw client G-code must probe preloa
 assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x__softjaws" }), false);
 assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x", is_soft_jaw_fixture: true }), false);
 assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x" }), true);
+
+// 7. Part-contoured soft jaws & inward-curve relief on concave hourglass 3D mesh
+const hourglassPosArr = [];
+function halfYHourglass(x) {
+  const u = Math.min(1.0, Math.abs(x) / 25.0);
+  return 10.0 + 8.0 * u * u;
+}
+for (let i = 0; i < 50; i++) {
+  const x0 = -25.0 + (50.0 * i) / 50;
+  const x1 = -25.0 + (50.0 * (i + 1)) / 50;
+  const y0 = halfYHourglass(x0);
+  const y1 = halfYHourglass(x1);
+  hourglassPosArr.push(x0, -y0, 0.0, x1, -y1, 0.0, x1, y1, 0.0);
+  hourglassPosArr.push(x0, -y0, 0.0, x1, y1, 0.0, x0, y0, 0.0);
+}
+const hourglassPos = new Float32Array(hourglassPosArr);
+const curvedCase = {
+  case_id: "unit-curved-waist",
+  part_title: "Hourglass Waist",
+  has_op2_exec: true,
+  part_min_mm: [-25.0, -18.0, -12.0],
+  part_max_mm: [25.0, 18.0, 0.0],
+  stock_min_mm: [-26.0, -19.0, -14.0],
+  stock_max_mm: [26.0, 19.0, 1.0],
+  operations_table: [{ op_kind: "op2_hat_facing", setup_index: 2, work_offset: "G55" }],
+};
+const curvedProf = app.computeContouredSoftJawProfile(curvedCase, hourglassPos);
+function maxPocketVAtU(prof, uTarget) {
+  const iu = Math.round((uTarget - prof.us[0]) / prof.pStep);
+  let maxV = 0.0;
+  for (let iv = 0; iv < prof.nv; iv++) {
+    if (prof.pocketMask[iu * prof.nv + iv]) {
+      maxV = Math.max(maxV, Math.abs(prof.vs[iv]));
+    }
+  }
+  return maxV;
+}
+const vWaist = maxPocketVAtU(curvedProf, 0.0);
+const vLobe = maxPocketVAtU(curvedProf, 24.0);
+assert(vLobe - vWaist >= 5.0, "Contoured soft-jaw pocket must follow waist rather than bounding square");
+assert(curvedProf.inwardReliefMaxMm >= 0.5, "Inward curve must trigger watershed clamping relief >= 0.5 mm");
+assert(vWaist >= 10.475, "Waist pocket boundary must be relieved beyond 10.0 + 0.025 + 0.45 mm");
+const curvedVise2 = app.buildKurtDx6ViseMesh(curvedCase, 2, hourglassPos);
+assert(curvedVise2.vertexCount > 1000, "Setup 2 G55 vise mesh must render contoured soft jaws");
+for (let i = 0; i < curvedVise2.positions.length; i++) {
+  assert(Number.isFinite(curvedVise2.positions[i]), "non-finite vertex in contoured Setup 2 vise mesh");
+}
+const curvedSj = app.buildFallbackSoftJawCase(curvedCase, hourglassPos);
+assert(curvedSj.inline_target_mesh.vertexCount > 1000);
+assert(curvedSj.variants[0].plan.segments.length > 25, "Contoured rough+finish paths must emit > 25 segments");
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],

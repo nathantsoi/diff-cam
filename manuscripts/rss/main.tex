@@ -1,0 +1,342 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\emergencystretch=1.5em
+
+\begin{document}
+
+\title{Differentiable Subtractive Manufacturing via Dual-Mode Smooth-to-Hard Straight-Through Simulation}
+
+\author{\IEEEauthorblockN{Nathan Tsoi and Joydeep Biswas}
+\IEEEauthorblockA{Department of Computer Science \& Texas Robotics, The University of Texas at Austin\\
+Email: \{ntsoi, joydeepb\}@cs.utexas.edu}}
+
+\maketitle
+
+\begin{abstract}
+Optimization-based motion planning for rigid 3-axis subtractive manufacturing faces a structural gradient-variance dilemma. Classical hard Boolean constructive solid geometry (CSG) and dexel verifiers compute exact removed material, gouge, and holder collisions, yet they exhibit zero spatial derivatives in free space and discontinuous impulses whenever a tool enters or grazes stock. Conversely, replacing Boolean subtraction with smooth log-sum-exp (LSE) relaxations across long machining horizons ($48\text{--}370$ sequential cuts) accumulates $\mathcal{O}(\ln(M+1)/\kappa)$ shrinkage bias, hallucinates uncut stock, and allows trajectory optimizers to cheat holder or rapid collision checks by plunging through self-cleared volumes. We introduce a dual-mode \textbf{Smooth-to-Hard Straight-Through Estimator (STE)} differentiable cutting simulator that pairs exact Boolean swept-cylinder and chronological 2.5D dexel forward evaluation with stabilized, surface-band-calibrated LSE reverse-mode autodiff, chronological pre-cut holder barriers, uniform \texttt{float64} horizon adjoints, endcap-corrected Martellotti chip-thinning losses, and exact tri-diagonal \texttt{G64}/\texttt{G187} corner-blending kinematics. Coupling this simulator with an offline-trained \texttt{DiffPolicy-SHAC} prior detached for $K$-step test-time STE refinement (\texttt{SHAC + Overfit-$K$}) yields $42.0\%$ mean cycle-time reduction at $100\%$ feasibility across 16 multi-family benchmarks, certifies $0.00\text{ mm}^3$ gouge with $\Delta V = 0.000\%$ identity in independent \texttt{CAMotics v1.2.0} STL audits, maintains $97.0\%\text{--}98.5\%$ of engaged cuts in the optimal chip-thickness band in under $1\text{ s}$ at test time, and eliminates the stall observed in zero-order \texttt{PPO} fine-tuning.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Gradient-based trajectory optimization and differentiable physics have transformed locomotion~\cite{freeman2021brax,xu2022accelerated}, deformable manipulation~\cite{huang2021plasticinelab,lin2022diffskill}, and compliant soft-body robotic cutting~\cite{heiden2021disect,xu2023roboninja}. Extending differentiable simulation to \emph{rigid subtractive CNC machining}, however, exposes a severe mismatch between numerical smoothness and geometric exactness. Whereas classical 3-axis computer-aided manufacturing (CAM) relies on fixed-topology geometric offsets and lookup feeds~\cite{held1991pocket,altintas2012manufacturing,vanhook1986dexel}, jointly optimizing continuous toolpath waypoints and per-station feedrates demands reliable gradients through tens or hundreds of sequential tool-workpiece sweeps. Three fundamental failure modes defeat naive differentiable and reinforcement-learning (RL) approaches:
+
+\begin{enumerate}
+  \item \textbf{Boolean Discontinuity vs.\ Cumulative Smooth Bias:} Hard Boolean CSG and dexel kernels yield zero spatial gradient in air and sharp Heaviside jumps along cut entry boundaries~\cite{vanhook1986dexel,suh2022differentiable,pang2023global}, trapping first-order solvers in local plateaus and inflating zero-order RL variance as trajectory dimension grows. Yet replacing Boolean subtraction with soft log-sum-exp (LSE) relaxations across $M \in [48, 370]$ sequential cuts causes severe cumulative field shrinkage bounded by $\frac{\ln(M+1)}{\kappa}$, \texttt{float32} adjoint drift over long horizons, and unphysical ``self-clearing'' barrier cheats if holder or rapid collisions are evaluated after cut updates.
+  \item \textbf{Path--Chipload--Controller Coupling:} Simply slowing down or speeding up along a frozen geometric path misses spatial straightening gains, whereas unconstrained XY waypoint perturbation drifts into blueprint walls, leaves uncut pockets, or shifts radial immersion $a_e/D$ into rubbing or overload regimes~\cite{martellotti1941milling}. Moreover, optimizing station speeds independently of controller corner blending (\texttt{G64}/\texttt{G187})~\cite{erkorkmaz2001highspeed} triggers sharp axis-acceleration penalties between adjacent chords.
+  \item \textbf{Zero-Order Policy Transfer vs.\ Test-Time Budgets:} Amortized neural policies provide millisecond inference~\cite{xu2022accelerated}, but zero-shot transfer degrades on out-of-distribution pocket topology. Fine-tuning a policy with zero-order \texttt{PPO}~\cite{schulman2017proximal} at test time hits the $\mathcal{O}(D/\sigma^2)$ policy-gradient variance wall~\cite{suh2022differentiable}, failing to tighten chip-thickness precision even after 160 updates.
+\end{enumerate}
+
+To bridge this gap, we introduce a dual-mode \textbf{Smooth-to-Hard Straight-Through Estimator (STE)} differentiable cutting simulator and trajectory/policy co-optimization framework (implemented in \textbf{DiffCAM}). Instead of discarding hard Boolean geometry~\cite{yavartanoo2024cncnet} or optimizing solely on a biased soft surrogate~\cite{tsoi2022bridging}, our simulator runs exact Boolean stock updates in forward evaluation while routing reverse-mode gradients through an overflow-free, surface-band-calibrated LSE relaxation annealed via continuation~\cite{bengio2013estimating}, uniformly executed in \texttt{float64} precision with pre-cut chronological safety barriers. Beyond simulator construction, we formulate differentiable endcap-corrected Martellotti chipload regulation, exact tri-diagonal corner-blended kinematic pullbacks, wall-clearance-pinned spatial parameterizations, and a hybrid \texttt{SHAC + Overfit-$K$} inference architecture that detaches an offline differentiable-policy prior for sub-second analytical trajectory refinement. (A companion systems paper details our end-to-end bi-level Task and Motion Planning pipeline, ISO~10303-21 \texttt{.step} ingestion, and \texttt{Haas NGC 3-axis Mini Mill} shop-floor deployment.)
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.97\textwidth]{figures/fig_ste_architecture.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Overview of our dual-mode Smooth-to-Hard STE simulator and trajectory/policy co-optimization architecture.} \textbf{(1) Dual-Mode Forward/Reverse Engine:} Forward passes evaluate exact vertical-admissibility swept-cylinder SDFs and hard Boolean stock/holder states ($d_{\text{tool}}^{\text{sharp}}$) in uniform \texttt{float64}, while backward passes route exact autodiff gradients through stabilized LSE ($\operatorname{smax}_\kappa$), \texttt{SignedFieldCalibrator}, and chronological \emph{pre-cut} $\phi_t$ holder/rapid barriers. \textbf{(2) Differentiable CWE \& \texttt{G187}:} Chronological 2.5D dexel cutting computes stadium-endcap-corrected Martellotti chipload $h_{\text{ex},k}$ and couples stations $\{k-1,k,k+1\}$ through exact reverse-mode corner-blending kinematics. \textbf{(3) Wall-Pinned Parameterization:} Clamped cubic B-splines and vertical columns prevent blueprint gouging. \textbf{(4) \texttt{SHAC + Overfit-$K$}:} An offline-trained \texttt{DiffPolicy-SHAC} warm-start ($3.5\text{ ms}$) detaches its network graph for $K \in \{8,16,32\}$ direct STE updates in under $1\text{ s}$.}
+  \label{fig:ste_arch}
+  \vspace{-0.7em}
+\end{figure*}
+
+Our algorithmic and systems contributions are:
+\begin{itemize}
+  \item \textbf{Dual-Mode 3D Swept-Cylinder STE Simulator (\S\ref{sec:simulator}):} An exact vertical-admissibility swept-cylinder SDF paired with overflow-free stabilized LSE subtraction, median surface-band bias calibration (\texttt{SignedFieldCalibrator}), pre-cut chronological holder/rapid barriers, lexicographic feasibility gating, and uniform \texttt{float64} Taichi/PyTorch adjoints matching finite differences to $|\text{AD}-\text{FD}| = 6.94 \times 10^{-7}$.
+  \item \textbf{Chronological CWE \& Tri-Diagonal \texttt{G64}/\texttt{G187} Kinematics (\S\ref{sec:cwe_opt}):} Differentiable stadium-endcap immersion and regularized Martellotti radial chip-thinning losses coupled to exact reverse-mode acceleration-bounded junction-velocity and chord pullbacks, wall-clearance-pinned B-splines, and chronological IPW-verified \texttt{G0} air-detour collapse.
+  \item \textbf{Detached \texttt{SHAC + Overfit-$K$} Inference (\S\ref{sec:policy}):} Offline amortized policy learning via analytical STE gradients combined with test-time graph detachment and $K$-step parameter-space STE optimization, overcoming zero-order RL test-time stalls.
+  \item \textbf{Empirical Validation \& Independent Verification (\S\ref{sec:experiments}):} Systematic benchmarks (\textbf{Exp1--Exp5b}) isolating gradient conditioning, sample-matched convergence ($42.0\%$ speedup at $100\%$ feasibility), ablations, policy transfer, containerized \texttt{CAMotics v1.2.0} watertight STL certification ($\Delta V = 0.000\%$), and sub-second chipload regulation ($97.0\%\text{--}98.5\%$ in-band).
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Differentiable Physics and Smooth Surrogates.} Differentiable simulators such as \texttt{DiffTaichi}~\cite{hu2020difftaichi}, \texttt{Brax}~\cite{freeman2021brax}, and \texttt{SHAC}~\cite{xu2022accelerated} accelerate continuous control by backpropagating analytical gradients through dynamics, while \texttt{DiSECt}~\cite{heiden2021disect}, \texttt{RoboNinja}~\cite{xu2023roboninja}, \texttt{PlasticineLab}~\cite{huang2021plasticinelab}, and \texttt{DiffSkill}~\cite{lin2022diffskill} apply differentiable FEM or MLS-MPM physics to compliant knife slicing and deformable molding. Critically, Suh et al.~\cite{suh2022differentiable} and Pang et al.~\cite{pang2023global} prove that stiff contact introduces bias-variance trade-offs between Heaviside boundaries and smooth approximations, and Metz et al.~\cite{metz2021gradients} highlight exploding/drifting gradients across unrolled optimization horizons. Rigid rotary milling amplifies both challenges: stock must track irreversible topological carving over $50\text{--}370$ sequential cuts with sub-millimeter wall tolerances rather than elastic deformation. We adopt Straight-Through Estimators~\cite{bengio2013estimating} and smooth-surrogate metric insights~\cite{tsoi2022bridging,rezatofighi2019giou} in a geometry-preserving continuation framework that keeps exact hard Boolean state on the forward path.
+
+\textbf{Dexel CAM, Cutting Mechanics, and Corner Blending.} Classical CAM relies on discrete dexel/Z-map verification~\cite{vanhook1986dexel,coffland2021camotics}, medial-axis / Voronoi pocket offsetting~\cite{held1991pocket,rauch2009trochoidal}, Martellotti undeformed chip thickness~\cite{martellotti1941milling,altintas2012manufacturing}, and axis-acceleration-bounded corner blending~\cite{erkorkmaz2001highspeed,kramer2000rs274ngc}. Those forward engines lack reverse-mode derivatives wrt.\ spatial waypoints and speeds. Recent neural shape-carving methods such as \texttt{CNC-Net}~\cite{yavartanoo2024cncnet} learn implicit toolpaths without hard cutting mechanics or chronological IPW engagement fidelity. Meanwhile, zero-order black-box optimizers (\texttt{CEM}~\cite{rubinstein2004cem}, \texttt{CMA-ES}~\cite{hansen2001cmaes}, \texttt{PPO}~\cite{schulman2017proximal}) suffer $\mathcal{O}(D/\sigma^2)$ sample complexity when simultaneously tuning $D \ge 100$ coupled spatial and velocity degrees of freedom. DiffCAM unites exact classical forward dexel/SDF geometry with analytical reverse-mode CWE and \texttt{G187} gradients.
+
+\section{Dual-Mode 3D Swept-SDF Cutting Simulator}
+\label{sec:simulator}
+
+We formulate CNC milling as sequential discrete-time stock evolution over $T$ motion segments $\mathcal{P} = \{(\mathbf{p}_{t-1}, \mathbf{p}_t, f_t)\}_{t=1}^T$ with parameters $\boldsymbol{\theta}$ (path waypoints and station feedrates). Given a raw billet signed distance field $\phi_0(\mathbf{x})$ ($\phi < 0$ inside solid material) and a finished blueprint $\phi_{\text{tgt}}(\mathbf{x})$ evaluated on a regular 3D voxel grid $\mathcal{X} \subset \mathbb{R}^3$ (spacing $\Delta x$), our simulator maintains dual synchronized states across Taichi GPU/CPU kernels and PyTorch autodiff.
+
+\subsection{Exact Vertical-Admissibility Swept-Cylinder SDF}
+Along segment $t$ moving linearly from tool tip $\mathbf{p}_a = \mathbf{p}_{t-1}$ to $\mathbf{p}_b = \mathbf{p}_t$ ($\mathbf{d} = \mathbf{p}_b - \mathbf{p}_a$), a cylindrical cutter of radius $r$ and cutting height $h$ occupies $\lambda \in [0, 1]$ with tip $\mathbf{p}(\lambda) = \mathbf{p}_a + \lambda \mathbf{d}$. Prior differentiable SDFs either discretize $\lambda$ into coarse spheres (inducing scalloping artifacts) or treat the cutter as an infinite vertical line (causing axial under-/over-subtraction on helical ramps and Z plunges). Instead, for any query point $\mathbf{x} = (x_x, x_y, x_z)$ we compute the \emph{exact} closed-form vertical-admissibility interval $[\lambda_{\text{lo}}, \lambda_{\text{hi}}] \subseteq [0, 1]$ where the cutter cylinder axially brackets $x_z$:
+\begin{equation}
+  z_{\text{tip}}(\lambda) \le x_z \le z_{\text{tip}}(\lambda) + h \implies \lambda \in [\lambda_{\text{lo}}, \lambda_{\text{hi}}] \subseteq [0, 1].
+  \label{eq:lambda_interval}
+\end{equation}
+When $|d_z| > \varepsilon_z$, solving $p_{a,z} + \lambda d_z \in [x_z - h, x_z]$ yields bounded interval endpoints clipped to $[0, 1]$; when $|d_z| \le \varepsilon_z$, $[\lambda_{\text{lo}}, \lambda_{\text{hi}}] = [0, 1]$ if $p_{a,z} \le x_z \le p_{a,z}+h$ and empty otherwise. Within admissible $[\lambda_{\text{lo}}, \lambda_{\text{hi}}]$, exact closest radial parameter $\lambda_{\text{rad}}^\star = \operatorname{clip}\!\big(\frac{(\mathbf{x}_{xy}-\mathbf{p}_{a,xy})\cdot \mathbf{d}_{xy}}{\|\mathbf{d}_{xy}\|_2^2 + \varepsilon_{\text{sq}}},\; \lambda_{\text{lo}}, \lambda_{\text{hi}}\big)$ gives the horizontal swept distance $d_{\text{rad}}(\mathbf{x})$, while the exact axial slab distance is $d_z(\mathbf{x}) = \max(p_z^{\min} - x_z,\; x_z - (p_z^{\max} + h))$, where $p_z^{\min}, p_z^{\max}$ sweep $\lambda \in [0,1]$. where the backward kernel substitutes a $C^\infty$ centered axial slab weight and smoothed clamping so partial derivatives with respect to $(\mathbf{p}_a, \mathbf{p}_b)$ remain well-defined across plunges, helical entries, and lateral passes. Notice both forms evaluate inside a single fused kernel:
+\begin{equation}
+  \begin{aligned}
+    d_{\text{tool}}^{\text{sharp}}(\mathbf{x}) &= \max\!\big(d_{\text{rad}}(\mathbf{x}),\, d_z(\mathbf{x})\big), \\
+    d_{\text{tool}}^{\text{smooth}}(\mathbf{x}) &= \max\!\big(\tilde{d}_{\text{rad}}(\mathbf{x}),\, \tilde{d}_z(\mathbf{x})\big).
+  \end{aligned}
+  \label{eq:dual_sdf}
+\end{equation}
+
+\subsection{Stabilized LSE Subtraction and Surface-Band Calibration}
+Carving cut $t$ updates the hard stock field via exact Boolean CSG difference:
+\begin{equation}
+  \phi_{t+1}^{\text{hard}}(\mathbf{x}) = \max\!\big(\phi_t^{\text{hard}}(\mathbf{x}),\; -d_{\text{tool}}^{\text{sharp}}(\mathbf{x}; \mathbf{p}_{t-1}, \mathbf{p}_t)\big).
+  \label{eq:hard_update}
+\end{equation}
+For reverse-mode gradient flow at inverse sharpness $\kappa > 0$, we apply overflow-free log-sum-exp subtraction with $m = \max(a, b)$:
+\begin{equation}
+  \operatorname{smax}_\kappa(a, b) = m + \frac{1}{\kappa}\ln\!\Big(e^{\kappa(a-m)} + e^{\kappa(b-m)}\Big),
+  \label{eq:smax}
+\end{equation}
+evolving $\widetilde{\phi}_{t+1}^{(\kappa)}(\mathbf{x}) = \operatorname{smax}_\kappa\!\big(\widetilde{\phi}_t^{(\kappa)}(\mathbf{x}),\; -d_{\text{tool}}^{\text{smooth}}(\mathbf{x})\big)$. By Eq.~\eqref{eq:smax}, every step satisfies $0 \le \operatorname{smax}_\kappa(a,b) - \max(a,b) \le \frac{\ln 2}{\kappa}$; however, composing $M$ overlapping sweeps yields a strictly monotone additive inflation $\widetilde{\phi}_T^{(\kappa)}(\mathbf{x}) - \phi_T^{\text{hard}}(\mathbf{x}) \le \frac{\ln(M+1)}{\kappa}$, systematically shrinking simulated stock. Even with $k=40$, multi-pass overlap skews soft volume fractions unless corrected.
+
+To eliminate zero-crossing offset bias on the final workpiece without altering autodiff slopes ($\nabla_{\boldsymbol{\theta}} \widehat{\delta}_{\text{bias}} \equiv \mathbf{0}$), our \texttt{SignedFieldCalibrator} measures the stopped-gradient median bias over a narrow surface band $|\phi_T^{\text{hard}}(\mathbf{x})| \le b$ surrounding the carved boundary:
+\begin{equation}
+  \widehat{\delta}_{\text{bias}} = \operatorname{sg}\!\Big[\operatorname{median}_{|\phi_T^{\text{hard}}(\mathbf{x})| \le b}\!\big(\widetilde{\phi}_T^{(\kappa)}(\mathbf{x}) - \phi_T^{\text{hard}}(\mathbf{x})\big)\Big],
+  \label{eq:bias_calib}
+\end{equation}
+evaluating smooth residual/gouge occupancy losses against the calibrated field $\widehat{\phi}_T^{(\kappa)}(\mathbf{x}) = \widetilde{\phi}_T^{(\kappa)}(\mathbf{x}) - \widehat{\delta}_{\text{bias}}$.
+
+\subsection{Dual-Mode STE Continuation and Lexicographic Gating}
+Evaluating physical objectives cleanly requires exact hard state while optimizing smoothly. Letting $\mathcal{L}_{\text{hard}}(\boldsymbol{\theta})$ denote the objective computed strictly from $(\phi_T^{\text{hard}}, d_{\text{tool}}^{\text{sharp}})$ and $\mathcal{L}_k(\boldsymbol{\theta})$ denote the calibrated smooth objective at stiffness $k$ (mapped to LSE inverse temperature $\kappa(k)$ and sigmoid boundary temperature $\tau(k)$), our \textbf{Dual-Mode STE} objective is:
+\begin{equation}
+  \mathcal{L}_{\text{STE}}(\boldsymbol{\theta}; k) = \mathcal{L}_{\text{hard}}(\boldsymbol{\theta}) + \Big(\mathcal{L}_k(\boldsymbol{\theta}) - \operatorname{sg}\!\big[\mathcal{L}_k(\boldsymbol{\theta})\big]\Big).
+  \label{eq:ste}
+\end{equation}
+During forward passes and step acceptance, Eq.~\eqref{eq:ste} equals $\mathcal{L}_{\text{hard}}(\boldsymbol{\theta})$ with zero soft relaxation leakage; during backpropagation, $\nabla_{\boldsymbol{\theta}} \mathcal{L}_{\text{STE}} = \nabla_{\boldsymbol{\theta}} \mathcal{L}_k(\boldsymbol{\theta})$ supplies dense analytical gradients. Across 64 optimizer evaluations, \texttt{STE-Continuation-Adam} anneals stiffness $k: 25 \to 90$ across staged continuation phases, selecting the winning iterate $\boldsymbol{\theta}^\star$ lexicographically via the feasibility-first tuple
+\begin{equation}
+  \mathbf{r}(\boldsymbol{\theta}) = \big(\mathbb{I}_{\text{infeas}}(\boldsymbol{\theta}),\; v_{\text{holder}}(\boldsymbol{\theta}),\; v_{\text{gouge}}(\boldsymbol{\theta}),\; v_{\text{res}}(\boldsymbol{\theta}),\; \mathcal{L}_{\text{hard}}(\boldsymbol{\theta})\big)
+  \label{eq:lex}
+\end{equation}
+with automatic learning-rate halving backtracking whenever a candidate violates hard feasibility.
+
+\subsection{Pre-Cut Chronological Assembly Barriers and \texttt{float64} Adjoints}
+Two subtle bugs derail differentiable CNC optimization unless eliminated by simulator architecture:
+\begin{enumerate}
+  \item \textbf{Pre-Cut vs.\ Post-Cut Chronological Barriers:} Tool holders (stepped frustum stacks above flute length $h$) and rapid \texttt{G0} bridges must avoid uncut metal \emph{at the exact instant move $t$ occurs}. If holder occupancy $\sigma(-\widetilde{\phi}(\mathbf{x})/\tau_{\text{occ}})$ is evaluated against final stock $\widetilde{\phi}_T$ or even post-cut $\widetilde{\phi}_{t+1}$, gradient descent discovers an illegal hack: dragging the cutter deeper or widening a plunge sweeps away the colliding material in step $t$ so the post-cut check sees zero overlap! DiffCAM enforces causal order: cut $t$'s holder frustum barrier and \texttt{G0} rapid-move barrier query \textbf{pre-cut} stock $\widetilde{\phi}_t$ \emph{before} $\widetilde{\phi}_t \to \widetilde{\phi}_{t+1}$ updates the field.
+  \item \textbf{Uniform \texttt{float64} Precision Across Horizons:} In standard \texttt{float32} GPU pipelines, accumulating LSE subtraction derivatives backward over $T = 48\text{--}75$ cuts causes catastrophic cancellation and exponent rounding ($0.24\%$ relative AD vs.\ finite-difference error at $8$ cuts growing linearly to $4.1\%$ at $75$ cuts), corrupting Adam's momentum buffers. Promoting the entire PyTorch tensor graph and all Taichi forward/reverse kernels to uniform \texttt{float64} eliminates horizon drift, achieving prefix-pinned agreement $|\text{AD} - \text{FD}| = 6.94 \times 10^{-7} < 2 \times 10^{-6}$ across a full 48-cut trajectory.
+\end{enumerate}
+
+\section{Differentiable CWE, Blended Kinematics, and Trajectory/Policy Co-Optimization}
+\label{sec:cwe_opt}
+\label{sec:policy}
+
+While 3D SDF fields resolve overhangs, holders, and roughing/finishing collisions, high-rate contour and pocket optimization across $K_{\text{sub}} \in [100, 370]$ short chords ($\le 2.0\text{ mm}$) demands dense cutter-workpiece engagement (CWE) and machine kinematics derivatives. DiffCAM therefore complements 3D voxel checks with a chronological 2.5D dexel STE engine (\texttt{SubsegmentedCWEModel}).
+
+\subsection{Stadium-Endcap Immersion and Regularized Martellotti CWE}
+At each subsegmented horizontal move $k$ from $\mathbf{q}_{k-1}$ to $\mathbf{q}_k$ ($\mathbf{d}_k = \mathbf{q}_k - \mathbf{q}_{k-1}$, length $\ell_{xy,k} = \|\mathbf{d}_{k,xy}\|_2$), hard 2.5D dexel heights $z_{\text{dex}}(x,y)$ are clipped chronologically wherever points fall inside the stadium footprint of radius $R$ along segment $k$ and exceed cutter floor $z_{\text{floor},k}$:
+\begin{equation}
+  \Delta z_{k}^{\text{hard}}(x,y) = \max\!\big(0,\; z_{\text{dex},k}(x,y) - z_{\text{floor},k}\big)\,\mathbb{I}_{\text{foot},k}(x,y),
+\end{equation}
+while reverse-mode gradients flow through smooth sigmoid distance masks $\sigma((R - d_{\text{seg},k}(x,y))/\tau_{\text{cwe}})$ and soft height excess $\operatorname{softplus}_\beta(z_{\text{dex},k} - z_{\text{floor},k})$ under an STE wrapper identical to Eq.~\eqref{eq:ste}. Dividing removed swath area $\Delta A_{\text{cut},k}$ by naive rectangular area $D\,\ell_{xy,k}$ systematically overestimates immersion on short corners because the leading semicircle of diameter $D$ also cuts material. Using stadium-endcap geometry ($A_{\text{swept},k} = \ell_{xy,k} D + \pi R^2$), effective swept length $\ell_{\text{eff},k}^{xy} = \ell_{xy,k} + \gamma_{\text{cap}} D$ ($\gamma_{\text{cap}} \approx 0.60$) bounds radial immersion $u_k = \operatorname{clip}\!\big(\frac{\Delta A_{\text{cut},k}}{D\,\ell_{\text{eff},k}^{xy}}, 0, 1\big)$. We then convert tooth feed $f_{z,k} = s_k / (N_{\text{RPM}} z_{\text{fl}})$ into true maximum chip thickness $h_{\text{ex},k} = f_{z,k}\,\psi_{\text{thin}}(u_k)$ via regularized radial chip thinning~\cite{martellotti1941milling}:
+\begin{equation}
+  \psi_{\text{thin}}(u) =
+  \begin{cases}
+    2\sqrt{\max(u(1-u), 0) + \varepsilon_{\text{thin}}^2} - 2\varepsilon_{\text{thin}}, & u < 0.5, \\
+    1 - 2\varepsilon_{\text{thin}}, & u \ge 0.5,
+  \end{cases}
+  \label{eq:martellotti}
+\end{equation}
+where $\varepsilon_{\text{thin}} = 10^{-3}$ eliminates the infinite vertical tangent at $u \to 0^+$ so chipload loss $\mathcal{L}_{\text{chipload}}$ penalizes departures outside the alloy's optimal band $[0.56, 1.26]\,h_{\text{opt}}$ on engaged segments ($\Delta V_k > 0$) while pushing unloaded segments to $f_{\max}$.
+
+\subsection{Tri-Diagonal \texttt{G64}/\texttt{G187} Junction Pullbacks \& Air Collapse}
+On modern CNC controls (Haas \texttt{G187}, LinuxCNC \texttt{G64}), commanded block speeds $s_k$ cannot jump instantaneously across sharp chord turns $\mathbf{v}_k = s_k \mathbf{d}_k / \ell_k$. Modeling acceleration-bounded parabolic corner blending across consecutive stations~\cite{erkorkmaz2001highspeed}, segment $k$'s effective execution time is:
+\begin{equation}
+  \tau_k = \frac{\ell_k}{s_k} + \frac{\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2}{2 a_{\max}}, \qquad T_{\text{cycle}} = \sum_{k=1}^{K_{\text{sub}}} \tau_k.
+  \label{eq:junction_tau}
+\end{equation}
+Differentiating $T_{\text{cycle}}$ with respect to station speeds $\{s_k\}$ and chords $\{\mathbf{d}_k\}$ reveals exact \textbf{tri-diagonal coupling} across stations $\{k-1, k, k+1\}$:
+\begin{align}
+  \frac{\partial T_{\text{cycle}}}{\partial s_k} &= -\frac{\ell_k}{s_k^2} + \frac{1}{2 a_{\max}}\!\left( \frac{\mathbf{e}_k^\top \Delta\mathbf{v}_k}{\|\Delta\mathbf{v}_k\|_2} - \frac{\mathbf{e}_k^\top \Delta\mathbf{v}_{k+1}}{\|\Delta\mathbf{v}_{k+1}\|_2} \right), \label{eq:pullback_s} \\
+  \frac{\partial \tau_k}{\partial \mathbf{d}_k} &= \frac{\mathbf{e}_k}{s_k} + \frac{s_k}{2 a_{\max} \ell_k}\frac{(\mathbf{I} - \mathbf{e}_k \mathbf{e}_k^\top)\Delta\mathbf{v}_k}{\|\Delta\mathbf{v}_k\|_2}, \label{eq:pullback_d}
+\end{align}
+where $\mathbf{e}_k = \mathbf{d}_k / \ell_k$ and $\Delta\mathbf{v}_k = \mathbf{v}_k - \mathbf{v}_{k-1}$. Reverse-mode optimization through Eqs.~\eqref{eq:pullback_s}--\eqref{eq:pullback_d} naturally synchronizes deceleration approaching tight bends while straightening unnecessary corners where blueprint clearance permits. Furthermore, contiguous horizontal subsegments verified chronologically to remove zero stock ($\Delta V_k = 0$) along full-cutter-radius clear cylinders are post-collapsed into \texttt{G0} rapid bridges or direct air chords, cutting unproductive traversal time.
+
+\subsection{Wall-Pinned Parameterizations and Detached \texttt{SHAC + Overfit-$K$}}
+Unconstrained waypoint optimization drifts into part walls and smears pure-Z plunges. We enforce structural admissibility by construction via two drift-free parameterizations: (1) a \textbf{blueprint-clearance-weighted clamped cubic B-spline} (\texttt{PositionSpline}) capping transverse control perturbation at $\delta_j \le \eta_c c_j$, where $c_j$ is local Euclidean blueprint wall clearance; and (2) \textbf{vertical-column waypoint grouping}, tying co-XY plunge/retract chains across Z levels into a single shared 2D lateral variable so plunges stay vertical.
+
+To combine amortized generalization with high-precision convergence, we train an amortized local scale-invariant CWE actor network $\boldsymbol{\pi}_{\psi}(\mathbf{S}(\mathcal{P}))$ offline via truncated analytical STE backpropagation (\textbf{DiffPolicy-SHAC}~\cite{xu2022accelerated}), mapping normalized local engagement, wall clearance, and turning angles to per-station feed/displacement residuals in $3.5\text{ ms}$. On novel geometries at test time, zero-shot inference degrades under distribution shift; conversely, updating policy weights $\psi$ with zero-order \texttt{PPO} stalls under high variance. Instead, our \textbf{\texttt{SHAC + Overfit-$K$}} method detaches the policy graph cleanly at the output warm-start,
+\begin{equation}
+  \boldsymbol{\theta}^{(0)} \leftarrow \operatorname{sg}\!\big[\boldsymbol{\pi}_{\psi^\star}(\mathbf{S}(\mathcal{P}))\big] \in \mathbb{R}^{D_{\text{traj}}},
+  \label{eq:shac_detach}
+\end{equation}
+and executes $K \in \{4, 8, 16, 32\}$ direct parameter-space analytical STE-Adam steps wrt.\ $\boldsymbol{\theta}$, converging in $0.40\text{--}0.93\text{ s}$.
+
+\section{Experimental Evaluation}
+\label{sec:experiments}
+
+We answer five concrete algorithmic and systems questions across held-out synthetic and industrial 2.5D part families: (1) Does our dual-mode STE simulator avoid both hard-CSG zero-gradient plateaus and smooth bias (\textbf{Exp1})? (2) How do sample-matched cycle-time gains compare against zero-order RL, evolutionary search, and naive smooth relaxation (\textbf{Exp2} + \textbf{Ablations} + \textbf{Exp3})? (3) Do STE-optimized trajectories pass independent third-party physical verification (\textbf{Exp4})? (4) Does Martellotti CWE + \texttt{G187} co-optimization outperform blind MRR maximization on chip-thickness precision (\textbf{Exp5})? (5) Why does detached \texttt{SHAC + Overfit-$K$} succeed at test time where \texttt{PPO} fine-tuning stalls (\textbf{Exp5b})?
+
+\subsection{Exp1: Simulator Gradient Conditioning and Reachability}
+\textbf{Do calibrated STE gradients align with exact hard-geometry descent directions across stiffness schedules without blocking reachability?} Across fixed perturbation radii and stiffness sweeps $k \in \{10, 20, 40, 80, 160\}$ (Figure~\ref{fig:exp1}), moderate continuation stiffness ($k=20$) attains high cosine alignment ($\mathbf{0.758}$) with true hard finite differences and high gradient signal-to-noise ratio ($\mathbf{59.24}$), while annealing to $k=160$ collapses soft-to-hard stock occupancy $\ell_1$ mismatch from $72.6\%$ ($k=10$) down to $\mathbf{3.2\%}$. Across adversarial initializations $R \in \{0.0, 0.2, 0.4\}$ away from nominal CAM, \texttt{STE-Continuation-Adam} achieves $\mathbf{39.7\%}$, $\mathbf{41.1\%}$, and $\mathbf{38.7\%}$ cycle-time reduction at $100\%$ feasibility within 64 evaluations, whereas \texttt{Hard-CMA-ES} stalls at $6.9\%$, $6.7\%$, and $5.1\%$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig2_exp1_conditioning.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Exp1 simulator conditioning and basin reachability.} \emph{Left:} Smooth-to-hard occupancy $\ell_1$ discrepancy drops from $72.6\%$ ($k=10$) to $3.2\%$ ($k=160$), while $k=20$ provides $\mathbf{0.758}$ hard finite-difference cosine alignment and $59.24$ gradient SNR. \emph{Right:} Under perturbed initializations ($R \in \{0.0, 0.2, 0.4\}$), \texttt{STE-Continuation-Adam} sustains $\sim\!40\%$ speedup vs.\ $\le 6.9\%$ for \texttt{Hard-CMA-ES}.}
+  \label{fig:exp1}
+  \vspace{-1.1em}
+\end{figure}
+
+\subsection{Exp2: Sample-Matched Main Benchmark (Budget = 64)}
+\textbf{At an equal budget of 64 simulator evaluations, how do analytical STE gradients compare against zero-order RL, evolutionary search, and uncalibrated smooth relaxation?} Table~\ref{tab:exp2} and Figure~\ref{fig:exp2} summarize all 16 tasks $\times$ 3 seeds ($n=48$ runs per solver) spanning four pocket/facing/adaptive/contour families. Three findings stand out:
+\begin{enumerate}
+  \item \textbf{Sample-Efficiency Gap vs.\ Zero-Order Solvers:} Under 64 evaluations, \texttt{Hard-CEM} ($9.3\%$), \texttt{Hard-CMA-ES} ($11.3\%$), and \texttt{Hard-PPO} ($18.5\%$) suffer severely from $\mathcal{O}(D/\sigma^2)$ variance across $100\text{--}370$ dimensional trajectories. \texttt{STE-Continuation-Adam} more than doubles \texttt{Hard-PPO}'s reduction to $\mathbf{42.0 \pm 13.6\%}$ ($122.20\text{ s} \to 73.91\text{ s}$) at $\mathbf{100\%}$ hard feasibility and $0.00$ gouge, residual, and holder collision.
+  \item \textbf{Naive Smooth Bias vs.\ Dual-Mode STE:} \texttt{Naive-Smooth-Adam} without forward hard grounding and STE continuation loses $10.1$ percentage points ($31.9\%$, $83.44\text{ s}$) due to surrogate shrinkage distortion, whereas \texttt{Annealed-Adam} ($43.0 \pm 15.9\%$) incurs slightly higher cross-seed variance than calibrated \texttt{STE-Continuation-Adam} ($\pm 13.6\%$) and lower peak MRR ($109.7$ vs.\ $\mathbf{113.3\text{ mm}^3/\text{s}}$).
+  \item \textbf{Competitive Offline Differentiable Policy:} \texttt{DiffPolicy-SHAC} achieves $\mathbf{37.0 \pm 12.8\%}$ speedup, substantially outperforming zero-order \texttt{Hard-PPO} ($18.5\%$) by training on analytical STE gradients directly.
+\end{enumerate}
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Exp2 Sample-Matched Optimization Benchmark (16 Tasks $\times$ 3 Seeds, Budget = 64 Evaluations).} All reported methods satisfy $0.00\text{ mm}^3$ gouge/residual/holder violations.}
+  \label{tab:exp2}
+  \vspace{-0.4em}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{lcccccc}
+    \toprule
+    \textbf{Method} & \textbf{Feas.} & \textbf{Cycle} (s) & \textbf{Gain} (\%) & \textbf{Peak MRR} & \textbf{Air} (\%) & \textbf{Wall} (s) \\
+    \midrule
+    \texttt{Nominal-CAM} & $100\%$ & $122.20$ & $0.0 \pm 0.0$ & $75.4$ & $30.1$ & $0.01$ \\
+    \texttt{Hard-CEM} & $100\%$ & $112.17$ & $9.3 \pm 4.6$ & $88.8$ & $29.2$ & $6.71$ \\
+    \texttt{Hard-CMA-ES} & $100\%$ & $110.62$ & $11.3 \pm 7.3$ & $95.9$ & $29.1$ & $7.25$ \\
+    \texttt{Hard-PPO} & $100\%$ & $102.26$ & $18.5 \pm 6.7$ & $93.9$ & $31.5$ & $8.70$ \\
+    \texttt{Naive-Smooth-Adam} & $100\%$ & $83.44$ & $31.9 \pm 10.0$ & $105.9$ & $29.9$ & $18.00$ \\
+    \texttt{DiffPolicy-SHAC} & $100\%$ & $81.67$ & $37.0 \pm 12.8$ & $107.4$ & $29.8$ & $25.08$ \\
+    \texttt{Annealed-Adam} & $100\%$ & $\mathbf{73.74}$ & $\mathbf{43.0 \pm 15.9}$ & $109.7$ & $30.7$ & $16.28$ \\
+    \texttt{STE-Continuation-Adam} & $100\%$ & $73.91$ & $42.0 \pm 13.6$ & $\mathbf{113.3}$ & $31.4$ & $25.25$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{-0.6em}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig3_exp2_convergence.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Exp2 sample-matched convergence curves across 64 evaluations.} Analytical \texttt{STE-Continuation} and \texttt{Annealed-Adam} reach $\sim\!42\%\text{--}43\%$ cycle-time reduction within 30--50 steps, while zero-order \texttt{Hard-CEM}, \texttt{Hard-CMA-ES}, and \texttt{Hard-PPO} plateau below $19\%$.}
+  \label{fig:exp2}
+  \vspace{-1.1em}
+\end{figure}
+
+\subsection{Exp2 Component Ablations \& Exp3 Cross-Topology Policy Transfer}
+To isolate every loss term and compare generalization onto unseen pocket topologies ($n=24$: 3 seeds $\times$ 8 held-out test geometries), Table~\ref{tab:exp3_abl} and Figure~\ref{fig:exp3} report both our ablation study and \textbf{Exp3} zero-shot / few-shot transfer results. Two critical behaviors emerge: (1) Removing the soft MRR barrier (\texttt{No-MRR-Barrier}) achieves $66.2\%$ nominal time shrinkage only by catastrophically overloading cutting mechanics to $\mathbf{262.6\text{ mm}^3/\text{s}}$ ($\mathbf{136.7\%}$ limit exceedance!), while freezing feeds (\texttt{Path-Only}) yields just $0.2\%$ and omitting corner-blend coupling leaves $7.3\%$ MRR overshoot on \texttt{Feed-Only} vs.\ $5.2\%$ for \texttt{Full-Joint-Blended-STE}. (2) On held-out topologies (\textbf{Exp3}), \texttt{Hard-PPO-ZeroShot} violates physical MRR limits on $\mathbf{24.5\%}$ of cuts; \texttt{DiffPolicy-SHAC} adapted for 16 steps raises speedup cleanly ($8.3\% \to \mathbf{27.7\%}$) while cutting MRR violation to $4.4\%$, and per-part \texttt{Scratch-STE-Adam-16} remains strongest at $\mathbf{40.1 \pm 7.5\%}$.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Exp2 Component Ablations (Top) and Exp3 Held-Out Topology Transfer (Bottom, $n=24$).} MRR violations reveal unsafe speedups unless smooth barriers and corner blending are enforced.}
+  \label{tab:exp3_abl}
+  \vspace{-0.4em}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{llccc}
+    \toprule
+    \textbf{Study} & \textbf{Variant / Method} & \textbf{Gain} (\%) & \textbf{Peak MRR} ($\text{mm}^3/\text{s}$) & \textbf{MRR Over} (\%) \\
+    \midrule
+    \multirow{5}{*}{\textbf{Ablations}}
+      & \texttt{Full-Joint-Blended-STE} & $37.0 \pm 19.1$ & $114.9$ & $5.2$ \\
+      & \texttt{Exact-Stop-Surrogate} & $39.2 \pm 19.4$ & $109.6$ & $2.3$ \\
+      & \texttt{Feed-Only-Frozen-Path} & $39.5 \pm 14.6$ & $118.7$ & $7.3$ \\
+      & \texttt{Path-Only-Frozen-Feed} & $0.2 \pm 0.4$ & $82.1$ & $0.0$ \\
+      & \texttt{No-MRR-Barrier} & $66.2 \pm 3.8$ & $262.6$ & $\mathbf{136.7}$ \\
+    \midrule
+    \multirow{5}{*}{\textbf{Exp3 ($n{=}24$)}}
+      & \texttt{DiffPolicy-SHAC-ZeroShot} & $8.3 \pm 18.2$ & $124.9$ & $16.9$ \\
+      & \texttt{Hard-PPO-ZeroShot} & $26.1 \pm 9.7$ & $133.2$ & $\mathbf{24.5}$ \\
+      & \texttt{DiffPolicy-SHAC-FewShot16} & $27.7 \pm 16.1$ & $111.4$ & $4.4$ \\
+      & \texttt{Hard-PPO-FewShot16} & $23.4 \pm 9.7$ & $104.9$ & $2.7$ \\
+      & \texttt{Scratch-STE-Adam-16} & $\mathbf{40.1 \pm 7.5}$ & $114.4$ & $4.0$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{-1.0em}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig4_exp3_transfer_ablations.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Exp3 transfer and Exp2 ablations.} Analytical \texttt{DiffPolicy-SHAC} fine-tuning recovers $27.7\%$ cycle gain at $4.4\%$ MRR overshoot, while ablating MRR barriers triggers $136.7\%$ cutting-power overload.}
+  \label{fig:exp3}
+  \vspace{-1.0em}
+\end{figure}
+
+\subsection{Exp4: Independent \texttt{CAMotics} Geometric Oracle Verification}
+\textbf{Do trajectories produced by dual-mode STE optimization match exact physical NC material removal in an independent verifier?} We posted all 8 held-out test parts (\texttt{O01001}--\texttt{O01008}) across six CNC dialects ($48/48$ programs) and reconstructed closed, watertight STL solids strictly from the generated \texttt{Haas NGC} G-code inside containerized \texttt{CAMotics v1.2.0}~\cite{coffland2021camotics} at $0.25\text{ mm}$ voxel/octree resolution (Figure~\ref{fig:hero_exp4}). Across all $8/8$ test parts, posted auditing at $0.125\text{ mm}$ motion substeps and \texttt{CAMotics} solid reconstruction jointly certified $0.00\text{ mm}^3$ target gouge, $0.00\text{ mm}^3$ uncut residual, and exact enclosed volume equivalence ($\Delta V = \mathbf{0.000\%}$) relative to nominal CAM at $39.5\%$ mean cycle-time reduction ($128.80\text{ s} \to 82.13\text{ s}$).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig1_hero_camotics.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Exp4 independent \texttt{CAMotics v1.2.0} STL certification.} Optimized \texttt{STE-Continuation} toolpaths (\emph{top}) under \texttt{Haas G187 P2 E0.05} produce closed, watertight binary STLs in \texttt{CAMotics} (\emph{bottom}) with $0.00\text{ mm}^3$ gouge/residual and $\Delta V = \mathbf{0.000\%}$ volume identity across all 8 test parts.}
+  \label{fig:hero_exp4}
+  \vspace{-1.0em}
+\end{figure}
+
+\subsection{Exp5 \& Exp5b: Martellotti CWE Precision and \texttt{SHAC + Overfit-$K$}}
+\textbf{Does optimizing blind MRR suffice for real endmills, and why does detached \texttt{SHAC + Overfit-$K$} succeed at test time where \texttt{PPO} stalls?} Evaluating true Martellotti chip thickness $h_{\text{ex}}$ in \textbf{Exp5} (Table~\ref{tab:exp5}, top) exposes a striking failure of naive speed optimization: pushing MRR blindly (\texttt{DiffCAM STE-Adam (MRR)}) slams feedrates on full-slot passes and drops optimal-band $h_{\text{ex}}$ coverage from $90.9\%$ down to $\mathbf{41.1\%}$ ($0.0165\text{ mm}$ RMSE, violating tool-load bounds). Formulating our differentiable stadium-endcap Martellotti CWE loss (\texttt{DiffCAM-Chipload (CWE)}) achieves $\mathbf{97.9\%}$ in-band engagement ($0.0053\text{ mm}$ RMSE) while cutting cycle time by $\mathbf{15.2\%}$ ($46.84\text{ s} \to 39.65\text{ s}$, $+3.1\%$ even under matched $f_{\text{cap}}$), cleanly beating \texttt{SHAC-Chipload} ($43.6\%$ band) and \texttt{PPO-Chipload} ($41.8\%$ band).
+
+Finally, in \textbf{Exp5b} (Table~\ref{tab:exp5}, bottom; Figure~\ref{fig:exp5}), we benchmark test-time adaptation on 8 held-out geometries. Three findings stand out:
+\begin{enumerate}
+  \item \textbf{Zero-Order Test-Time Stalls:} Zero-shot \texttt{PPO} sits at $41.31\%$ in-band chipload ($310\text{ ms}$); running 16 or even 160 \texttt{PPO} fine-tuning steps ($3.52\text{ s}$ wall time) fails completely ($40.45\%$ and $40.95\%$), trapped by high-variance policy-gradient estimates.
+  \item \textbf{Sub-Second Analytical \texttt{SHAC + Overfit-$K$}:} Detaching \texttt{DiffPolicy-SHAC} ($3.51\text{ ms}$, $42.44\%$ band) and applying analytical STE-Adam updates directly in trajectory space shoots in-band $h_{\text{ex}}$ precision monotonically upward: $62.36\%$ ($K=4$, $0.40\text{ s}$), $\mathbf{80.71\%}$ ($K=8$, $0.48\text{ s}$), $\mathbf{95.56\%}$ ($K=16$, $0.63\text{ s}$), and $\mathbf{96.97\%}$ ($K=32$, $0.93\text{ s}$, $+11.02\%$ cycle gain).
+  \item \textbf{Warm-Start Budget Savings:} Cold-start \texttt{Cold-DiffCAM} converges similarly ($98.48\%$ at $K=32$, $1.04\text{ s}$; $97.73\%$ and $+14.94\%$ gain at $K=90$, $2.12\text{ s}$), demonstrating that \texttt{SHAC} supplies near-instant warm starts while analytical STE derivatives power rapid local precision.
+\end{enumerate}
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Exp5 Martellotti CWE Comparison (Top) and Exp5b Test-Time \texttt{Overfit-$K$} Scaling Across 8 Test Parts (Bottom).} Time-matched and optimal-chipload cycle times reported against \texttt{Nominal-CAM} ($46.84\text{ s}$ Exp5 / $55.21\text{ s}$ Exp5b).}
+  \label{tab:exp5}
+  \vspace{-0.4em}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{llcccc}
+    \toprule
+    \textbf{Bench.} & \textbf{Method} & \textbf{Wall} & \textbf{Cycle} (s) & \textbf{Gain} (\%) & \textbf{Opt $h_{\text{ex}}$ Band} \\
+    \midrule
+    \multirow{5}{*}{\textbf{Exp5}}
+      & \texttt{Nominal-CAM (@2)} & $0.001\text{ s}$ & $46.84$ & $0.0$ & $90.9\%$ \\
+      & \texttt{STE-Adam (MRR)} & --- & $46.87 / 67.12$ & $-39.3$ & $41.1\%$ \\
+      & \texttt{DiffCAM-Chipload (CWE)} & --- & $\mathbf{45.28 / 39.65}$ & $\mathbf{+3.1 / +15.2}$ & $\mathbf{97.9\%}$ \\
+      & \texttt{SHAC-Chipload} & --- & $40.87$ & $+14.0$ & $43.6\%$ \\
+      & \texttt{PPO-Chipload} & --- & $40.99$ & $+13.8$ & $41.8\%$ \\
+    \midrule
+    \multirow{9}{*}{\textbf{Exp5b}}
+      & \texttt{Nominal-CAM (@2)} & $0.001\text{ s}$ & $55.21$ & $0.0$ & $91.18\%$ \\
+      & \texttt{PPO-ZeroShot} ($K=0$) & $0.310\text{ s}$ & $55.60$ & $+8.34$ & $41.31\%$ \\
+      & \texttt{PPO-Overfit} ($K=16$) & $0.78\text{ s}$ & --- & --- & $40.45\%$ \\
+      & \texttt{PPO-Overfit} ($K=160$) & $3.52\text{ s}$ & $56.25$ & --- & $40.95\%$ \\
+      & \texttt{SHAC-ZeroShot} ($K=0$) & $\mathbf{3.51\text{ ms}}$ & $55.10$ & --- & $42.44\%$ \\
+      & \texttt{SHAC+Overfit} ($K=8$) & $0.48\text{ s}$ & --- & --- & $80.71\%$ \\
+      & \texttt{SHAC+Overfit} ($K=16$) & $0.63\text{ s}$ & --- & --- & $95.56\%$ \\
+      & \texttt{SHAC+Overfit} ($K=32$) & $0.93\text{ s}$ & $50.26$ & $+11.02$ & $96.97\%$ \\
+      & \texttt{Cold-DiffCAM} ($K=32 / 90$) & $1.04 / 2.12\text{ s}$ & $49.58 / \mathbf{48.07}$ & $+12.21 / \mathbf{+14.94}$ & $\mathbf{98.48 / 97.73\%}$ \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{-0.6em}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig5_exp5_chipload_overfit.pdf}
+  \vspace{-1.6em}
+  \caption{\textbf{Exp5 \& Exp5b Martellotti CWE precision and test-time scaling.} Analytical \texttt{SHAC + Overfit-$K$} climbs from $42.4\%$ ($3.5\text{ ms}$) to $97.0\%$ optimal chip-thickness precision by $K=32$ ($0.93\text{ s}$), whereas zero-order \texttt{PPO-Overfit} stagnates around $41\%$ even at $K=160$ ($3.52\text{ s}$).}
+  \label{fig:exp5}
+  \vspace{-1.1em}
+\end{figure}
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+Our current differentiable simulator models quasi-static radial chip thinning, spindle power/torque/force limits, static tool deflection, and kinematic \texttt{G187} corner blending, leaving frequency-domain regenerative chatter stability lobes~\cite{altintas2012manufacturing} and thin-wall workpiece elasticity for future differential coupling. Likewise, dense uniform voxel/dexel grids scale cubically on large billets; hierarchical sparse narrow-band octrees represent a direct systems extension alongside $3+2$ rotary and simultaneous 5-axis tool-axis gradients.
+
+In conclusion, we have shown that pairing exact forward Boolean swept-cylinder and chronological 2.5D dexel geometry with stabilized, surface-band-calibrated LSE backward kernels via a dual-mode Straight-Through Estimator resolves both discontinuous Boolean plateaus and long-horizon relaxation drift. Executed in uniform \texttt{float64} precision with pre-cut safety barriers, endcap-corrected Martellotti chipload losses, exact tri-diagonal \texttt{G64}/\texttt{G187} pullbacks, and detached \texttt{SHAC + Overfit-$K$} refinement, our simulator achieves $42.0\%$ cycle-time reduction at $100\%$ feasibility, certifies $\Delta V = 0.000\%$ in independent \texttt{CAMotics} audits, and sustains $97.0\%\text{--}98.5\%$ in-band chipload precision in under one second.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

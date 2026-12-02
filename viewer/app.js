@@ -2529,10 +2529,925 @@
     };
   }
 
+  function edt2dGrid(obstacleMask, nx, ny, pitch) {
+    const count = nx * ny;
+    const out = new Float32Array(count);
+    let hasAny = false;
+    for (let i = 0; i < count; i++) {
+      if (obstacleMask[i]) {
+        hasAny = true;
+        break;
+      }
+    }
+    if (!hasAny) {
+      out.fill(1e9);
+      return out;
+    }
+    const INF = 1e15;
+    const maxDim = Math.max(nx, ny);
+    const v = new Int32Array(maxDim);
+    const z = new Float64Array(maxDim + 1);
+    const f = new Float64Array(maxDim);
+    const tmp = new Float64Array(count);
+
+    function dt1d(srcLen, dstArr, dstBase, dstStride) {
+      let k = 0;
+      v[0] = 0;
+      z[0] = -INF;
+      z[1] = INF;
+      for (let q = 1; q < srcLen; q++) {
+        let s = 0.0;
+        while (true) {
+          const r = v[k];
+          s = (f[q] + q * q - (f[r] + r * r)) / (2.0 * (q - r));
+          if (s <= z[k]) {
+            k--;
+          } else {
+            break;
+          }
+        }
+        k++;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = INF;
+      }
+      k = 0;
+      for (let q = 0; q < srcLen; q++) {
+        while (z[k + 1] < q) k++;
+        const dx = q - v[k];
+        dstArr[dstBase + q * dstStride] = dx * dx + f[v[k]];
+      }
+    }
+
+    for (let ix = 0; ix < nx; ix++) {
+      const off = ix * ny;
+      for (let iy = 0; iy < ny; iy++) {
+        f[iy] = obstacleMask[off + iy] ? 0.0 : INF;
+      }
+      dt1d(ny, tmp, off, 1);
+    }
+    for (let iy = 0; iy < ny; iy++) {
+      for (let ix = 0; ix < nx; ix++) {
+        f[ix] = tmp[ix * ny + iy];
+      }
+      dt1d(nx, tmp, iy, ny);
+    }
+    for (let i = 0; i < count; i++) {
+      out[i] = Math.sqrt(Math.max(0.0, tmp[i])) * pitch;
+    }
+    return out;
+  }
+
+  function computeContouredSoftJawProfile(parentCase, targetPositions, opts) {
+    const wh = resolveCaseWorkholding(parentCase || {});
+    const s2 = (wh.setups && wh.setups["2"]) || (wh.setups && wh.setups["1"]) || {};
+    const clampAxis = String(s2.clamping_axis || wh.clamping_axis || "Y").toUpperCase() === "X" ? "X" : "Y";
+    const jawW = 152.4;
+    const jawH = 44.45;
+    const jawT = 25.4;
+    const halfU = 0.5 * jawW;
+    const pStep = 0.5;
+    const clearSide = 0.025;
+    const rFin = Math.max(1.0, Number((opts && opts.rFin) || 2.25));
+
+    const rawPos =
+      targetPositions && targetPositions.length >= 9
+        ? targetPositions
+        : parentCase &&
+            !parentCase.is_soft_jaw_fixture &&
+            parentCase.inline_target_mesh &&
+            parentCase.inline_target_mesh.positions &&
+            parentCase.inline_target_mesh.positions.length >= 9
+          ? parentCase.inline_target_mesh.positions
+          : null;
+
+    const smin = (parentCase && parentCase.stock_min_mm ? parentCase.stock_min_mm : [-40, -25, -20]).map(Number);
+    const smax = (parentCase && parentCase.stock_max_mm ? parentCase.stock_max_mm : [40, 25, 0]).map(Number);
+    const pminRaw = parentCase && parentCase.part_min_mm ? parentCase.part_min_mm.map(Number) : null;
+    const pmaxRaw = parentCase && parentCase.part_max_mm ? parentCase.part_max_mm.map(Number) : null;
+    const metaDims = (parentCase && parentCase.cad_metadata && parentCase.cad_metadata.part_dims_mm) || [];
+    const spanVFromS2 = Number(s2.clamped_span_max_mm) - Number(s2.clamped_span_min_mm);
+    const spanUFromS2 = Number(s2.cross_span_max_mm) - Number(s2.cross_span_min_mm);
+
+    const fxFallback = pminRaw && pmaxRaw
+      ? pmaxRaw[0] - pminRaw[0]
+      : Number(metaDims[0]) > 0
+        ? Number(metaDims[0])
+        : smax[0] - smin[0];
+    const fyFallback = pminRaw && pmaxRaw
+      ? pmaxRaw[1] - pminRaw[1]
+      : Number(metaDims[1]) > 0
+        ? Number(metaDims[1])
+        : smax[1] - smin[1];
+    let partXSpan = Math.max(8.0, fxFallback);
+    let partYSpan = Math.max(8.0, fyFallback);
+    let partZSpan = Math.max(
+      2.0,
+      pminRaw && pmaxRaw
+        ? pmaxRaw[2] - pminRaw[2]
+        : Number(metaDims[2]) > 0
+          ? Number(metaDims[2])
+          : smax[2] - smin[2]
+    );
+    let partUSpan = Math.max(
+      8.0,
+      pminRaw && pmaxRaw
+        ? (clampAxis === "X" ? partYSpan : partXSpan)
+        : Number.isFinite(spanUFromS2) && spanUFromS2 > 1.0
+          ? spanUFromS2
+          : clampAxis === "X"
+            ? partYSpan
+            : partXSpan
+    );
+    let partVSpan = Math.max(
+      8.0,
+      pminRaw && pmaxRaw
+        ? (clampAxis === "X" ? partXSpan : partYSpan)
+        : Number.isFinite(spanVFromS2) && spanVFromS2 > 1.0
+          ? spanVFromS2
+          : clampAxis === "X"
+            ? partXSpan
+            : partYSpan
+    );
+
+    const uHalfN = Math.ceil((halfU + 3.5) / pStep);
+    const us1dLen = 2 * uHalfN + 1;
+    const us1d = new Float64Array(us1dLen);
+    for (let i = 0; i < us1dLen; i++) us1d[i] = (i - uHalfN) * pStep;
+
+    const hasU = new Uint8Array(us1dLen);
+    const uIdxList = [];
+    const vminUList = [];
+    const vmaxUList = [];
+
+    if (rawPos) {
+      let uMin = Infinity;
+      let uMax = -Infinity;
+      let vMin = Infinity;
+      let vMax = -Infinity;
+      let zMin = Infinity;
+      let zMax = -Infinity;
+      for (let i = 0; i + 2 < rawPos.length; i += 3) {
+        const x = Number(rawPos[i]);
+        const y = Number(rawPos[i + 1]);
+        const z = Number(rawPos[i + 2]);
+        const yg = -y;
+        const u = clampAxis === "X" ? yg : x;
+        const v = clampAxis === "X" ? x : yg;
+        if (u < uMin) uMin = u;
+        if (u > uMax) uMax = u;
+        if (v < vMin) vMin = v;
+        if (v > vMax) vMax = v;
+        if (z < zMin) zMin = z;
+        if (z > zMax) zMax = z;
+      }
+      if (Number.isFinite(uMin) && uMax > uMin && vMax > vMin) {
+        const uCen = 0.5 * (uMin + uMax);
+        const vCen = 0.5 * (vMin + vMax);
+        partUSpan = Math.max(8.0, uMax - uMin);
+        partVSpan = Math.max(8.0, vMax - vMin);
+        if (zMax > zMin) partZSpan = Math.max(2.0, zMax - zMin);
+        if (clampAxis === "X") {
+          partXSpan = partVSpan;
+          partYSpan = partUSpan;
+        } else {
+          partXSpan = partUSpan;
+          partYSpan = partVSpan;
+        }
+
+        const vHalfProbe = Math.ceil((0.5 * partVSpan + 4.0) / pStep);
+        const nvProbe = 2 * vHalfProbe + 1;
+        const v0Probe = -vHalfProbe * pStep;
+        const u0Probe = us1d[0];
+        const occUv = new Uint8Array(us1dLen * nvProbe);
+
+        for (let t = 0; t + 8 < rawPos.length; t += 9) {
+          const x0 = Number(rawPos[t]), y0 = -Number(rawPos[t + 1]);
+          const x1 = Number(rawPos[t + 3]), y1 = -Number(rawPos[t + 4]);
+          const x2 = Number(rawPos[t + 6]), y2 = -Number(rawPos[t + 7]);
+          const u0 = (clampAxis === "X" ? y0 : x0) - uCen;
+          const v0 = (clampAxis === "X" ? x0 : y0) - vCen;
+          const u1 = (clampAxis === "X" ? y1 : x1) - uCen;
+          const v1 = (clampAxis === "X" ? x1 : y1) - vCen;
+          const u2 = (clampAxis === "X" ? y2 : x2) - uCen;
+          const v2 = (clampAxis === "X" ? x2 : y2) - vCen;
+
+          const edges = [
+            [u0, v0, u1, v1],
+            [u1, v1, u2, v2],
+            [u2, v2, u0, v0],
+          ];
+          for (let e = 0; e < 3; e++) {
+            const ea = edges[e];
+            const elen = Math.hypot(ea[2] - ea[0], ea[3] - ea[1]);
+            const ns = Math.max(2, Math.min(240, Math.ceil(elen / (0.35 * pStep))));
+            for (let s = 0; s <= ns; s++) {
+              const al = s / ns;
+              const ue = ea[0] + al * (ea[2] - ea[0]);
+              const ve = ea[1] + al * (ea[3] - ea[1]);
+              const iu = Math.round((ue - u0Probe) / pStep);
+              const iv = Math.round((ve - v0Probe) / pStep);
+              if (iu >= 0 && iu < us1dLen && iv >= 0 && iv < nvProbe) {
+                occUv[iu * nvProbe + iv] = 1;
+              }
+            }
+          }
+
+          const area2 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0);
+          if (Math.abs(area2) > 1e-6) {
+            const invA = 1.0 / area2;
+            const iuLo = Math.max(0, Math.floor((Math.min(u0, u1, u2) - u0Probe) / pStep));
+            const iuHi = Math.min(us1dLen - 1, Math.ceil((Math.max(u0, u1, u2) - u0Probe) / pStep));
+            const ivLo = Math.max(0, Math.floor((Math.min(v0, v1, v2) - v0Probe) / pStep));
+            const ivHi = Math.min(nvProbe - 1, Math.ceil((Math.max(v0, v1, v2) - v0Probe) / pStep));
+            for (let iu = iuLo; iu <= iuHi; iu++) {
+              const pu = us1d[iu];
+              const rowOff = iu * nvProbe;
+              for (let iv = ivLo; iv <= ivHi; iv++) {
+                if (occUv[rowOff + iv]) continue;
+                const pv = v0Probe + iv * pStep;
+                const w0 = ((u1 - pu) * (v2 - pv) - (u2 - pu) * (v1 - pv)) * invA;
+                const w1 = ((u2 - pu) * (v0 - pv) - (u0 - pu) * (v2 - pv)) * invA;
+                const w2 = 1.0 - w0 - w1;
+                if (w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3) {
+                  occUv[rowOff + iv] = 1;
+                }
+              }
+            }
+          }
+        }
+
+        for (let iu = 0; iu < us1dLen; iu++) {
+          const rowOff = iu * nvProbe;
+          let ivFirst = -1;
+          let ivLast = -1;
+          for (let iv = 0; iv < nvProbe; iv++) {
+            if (occUv[rowOff + iv]) {
+              if (ivFirst < 0) ivFirst = iv;
+              ivLast = iv;
+            }
+          }
+          if (ivFirst >= 0) {
+            hasU[iu] = 1;
+            uIdxList.push(iu);
+            vminUList.push(v0Probe + ivFirst * pStep);
+            vmaxUList.push(v0Probe + ivLast * pStep);
+          }
+        }
+      }
+    }
+
+    if (uIdxList.length < 2) {
+      hasU.fill(0);
+      uIdxList.length = 0;
+      vminUList.length = 0;
+      vmaxUList.length = 0;
+      const halfPU = 0.5 * partUSpan;
+      const halfPV = 0.5 * partVSpan;
+      const rcRaw = Number((parentCase && parentCase.corner_radius_mm) || 0.0);
+      const rc = rcRaw > 1e-4 ? Math.min(rcRaw, 0.49 * Math.min(partUSpan, partVSpan)) : 0.0;
+      for (let iu = 0; iu < us1dLen; iu++) {
+        const uVal = us1d[iu];
+        if (Math.abs(uVal) <= halfPU + 1e-6) {
+          let vHalf = halfPV;
+          if (rc > 1e-4 && Math.abs(uVal) > halfPU - rc) {
+            const du = Math.max(0.0, Math.abs(uVal) - (halfPU - rc));
+            vHalf = halfPV - rc + Math.sqrt(Math.max(0.0, rc * rc - du * du));
+          }
+          hasU[iu] = 1;
+          uIdxList.push(iu);
+          vminUList.push(-vHalf);
+          vmaxUList.push(vHalf);
+        }
+      }
+    }
+
+    const mU = uIdxList.length;
+    const vminU = Float64Array.from(vminUList);
+    const vmaxU = Float64Array.from(vmaxUList);
+    const spansSorted = [];
+    let vAbsMax = 0.5 * partVSpan;
+    if (mU > 0) vAbsMax = 0.0;
+    for (let k = 0; k < mU; k++) {
+      spansSorted.push(Math.max(0.0, vmaxU[k] - vminU[k]));
+      vAbsMax = Math.max(vAbsMax, Math.abs(vminU[k]), Math.abs(vmaxU[k]));
+    }
+    spansSorted.sort((a, b) => a - b);
+    const spanP25 = spansSorted.length > 0 ? spansSorted[Math.floor(0.25 * (spansSorted.length - 1))] : partVSpan;
+
+    const spacers = [
+      9.525, 10.0, 12.7, 15.875, 16.0, 19.05, 20.0, 25.0, 25.4, 30.0, 31.75, 38.1, 40.0, 44.45,
+      50.0, 50.8, 60.0, 63.5, 70.0, 76.2, 80.0, 88.9, 90.0, 100.0, 101.6, 114.3, 120.0, 127.0,
+      140.0, 152.4, 160.0, 177.8, 180.0, 203.2, 228.6,
+    ];
+    const summaryGap = Number(
+      (parentCase && parentCase.soft_jaw_summary && parentCase.soft_jaw_summary.spacer_gap_mm) ||
+        (parentCase &&
+          parentCase.cad_metadata &&
+          parentCase.cad_metadata.soft_jaw_summary &&
+          parentCase.cad_metadata.soft_jaw_summary.spacer_gap_mm) ||
+        0.0
+    );
+    let spacerGapMm = 19.05;
+    if (summaryGap >= 9.0) {
+      spacerGapMm = summaryGap;
+    } else {
+      const minGapWall = Math.max(9.525, 2.0 * (vAbsMax + clearSide + 1.2 - (jawT - 5.5)));
+      if (minGapWall > 228.6) {
+        spacerGapMm = Math.min(228.6, Number((2.0 * vAbsMax - 11.0).toFixed(2)));
+      } else {
+        const maxGapBite = Math.max(minGapWall, 2.0 * vAbsMax - 3.0);
+        const targetGap = Math.max(minGapWall, Math.min(spanP25 - 5.5, 2.0 * vAbsMax - 7.0));
+        const validSp = spacers.filter((g) => g >= minGapWall - 1e-6 && g <= maxGapBite + 1e-6);
+        const poolSp = validSp.length > 0 ? validSp : spacers;
+        let bestSp = poolSp[0];
+        let bestDiff = Infinity;
+        for (let i = 0; i < poolSp.length; i++) {
+          const d = Math.abs(poolSp[i] - targetGap);
+          if (d < bestDiff) {
+            bestDiff = d;
+            bestSp = poolSp[i];
+          }
+        }
+        spacerGapMm = bestSp;
+      }
+    }
+
+    const halfGap = 0.5 * spacerGapMm;
+    const bitePerJawMm = Number(Math.max(1.5, vAbsMax + clearSide - halfGap).toFixed(3));
+    const minDepthZ = Math.min(3.5, Math.max(2.0, partZSpan - 1.5));
+    const seatZ = -Number(Math.min(11.5, Math.max(minDepthZ, Number(s2.grip_z_mm || 4.5))).toFixed(3));
+    const spacerTopZ = Number((-jawH + 25.4).toFixed(3));
+
+    const vCutTop = new Float64Array(mU);
+    const vCutBot = new Float64Array(mU);
+    let inwardReliefMaxMm = 0.0;
+    if (mU > 0) {
+      const prefTop = new Float64Array(mU);
+      const suffTop = new Float64Array(mU);
+      const prefBot = new Float64Array(mU);
+      const suffBot = new Float64Array(mU);
+      prefTop[0] = vmaxU[0];
+      prefBot[0] = vminU[0];
+      for (let k = 1; k < mU; k++) {
+        prefTop[k] = Math.max(prefTop[k - 1], vmaxU[k]);
+        prefBot[k] = Math.min(prefBot[k - 1], vminU[k]);
+      }
+      suffTop[mU - 1] = vmaxU[mU - 1];
+      suffBot[mU - 1] = vminU[mU - 1];
+      for (let k = mU - 2; k >= 0; k--) {
+        suffTop[k] = Math.max(suffTop[k + 1], vmaxU[k]);
+        suffBot[k] = Math.min(suffBot[k + 1], vminU[k]);
+      }
+      const clamp01 = (val) => (val <= 0.0 ? 0.0 : val >= 1.0 ? 1.0 : val);
+      for (let k = 0; k < mU; k++) {
+        const inwardTop = Math.max(0.0, Math.min(prefTop[k], suffTop[k]) - vmaxU[k]);
+        const inwardBot = Math.max(0.0, vminU[k] - Math.max(prefBot[k], suffBot[k]));
+        const kLo = Math.max(0, k - 1);
+        const kHi = Math.min(mU - 1, k + 1);
+        const du = Math.max(pStep, (kHi - kLo) * pStep);
+        const slopeTop = mU >= 3 ? Math.abs(vmaxU[kHi] - vmaxU[kLo]) / du : 0.0;
+        const slopeBot = mU >= 3 ? Math.abs(vminU[kHi] - vminU[kLo]) / du : 0.0;
+        let dilTop = vmaxU[k];
+        let dilBot = vminU[k];
+        for (let kk = kLo; kk <= kHi; kk++) {
+          if (vmaxU[kk] > dilTop) dilTop = vmaxU[kk];
+          if (vminU[kk] < dilBot) dilBot = vminU[kk];
+        }
+        let dilInwTop = vmaxU[k];
+        let dilInwBot = vminU[k];
+        const k2Lo = Math.max(0, k - 2);
+        const k2Hi = Math.min(mU - 1, k + 2);
+        for (let kk = k2Lo; kk <= k2Hi; kk++) {
+          if (vmaxU[kk] > dilInwTop) dilInwTop = vmaxU[kk];
+          if (vminU[kk] < dilInwBot) dilInwBot = vminU[kk];
+        }
+        const wSlpTop = clamp01((slopeTop - 0.55) / 0.70);
+        const wSlpBot = clamp01((slopeBot - 0.55) / 0.70);
+        const wInwTop = clamp01((inwardTop - 0.10) / 0.35);
+        const wInwBot = clamp01((inwardBot - 0.10) / 0.35);
+        const extraTop = wInwTop * Math.min(1.5, 0.55 + 0.25 * inwardTop);
+        const extraBot = wInwBot * Math.min(1.5, 0.55 + 0.25 * inwardBot);
+        if (extraTop > inwardReliefMaxMm) inwardReliefMaxMm = extraTop;
+        if (extraBot > inwardReliefMaxMm) inwardReliefMaxMm = extraBot;
+        vCutTop[k] = vmaxU[k] + wSlpTop * (dilTop - vmaxU[k]) + wInwTop * 0.5 * (dilInwTop - vmaxU[k]) + extraTop;
+        vCutBot[k] = vminU[k] + wSlpBot * (dilBot - vminU[k]) + wInwBot * 0.5 * (dilInwBot - vminU[k]) - extraBot;
+      }
+    }
+
+    const top1d = new Float64Array(us1dLen);
+    const bot1d = new Float64Array(us1dLen);
+    top1d.fill(-1e9);
+    bot1d.fill(1e9);
+    for (let k = 0; k < mU; k++) {
+      const ui = uIdxList[k];
+      top1d[ui] = vCutTop[k];
+      bot1d[ui] = vCutBot[k];
+    }
+
+    const nuHalf = uHalfN;
+    const nu = us1dLen;
+    const nvHalf = Math.ceil((halfGap + jawT + 3.5) / pStep);
+    const nv = 2 * nvHalf + 1;
+    const vs = new Float64Array(nv);
+    for (let j = 0; j < nv; j++) vs[j] = (j - nvHalf) * pStep;
+
+    const gridLen = nu * nv;
+    const jawMask = new Uint8Array(gridLen);
+    const vhull = new Uint8Array(gridLen);
+    const invVhull = new Uint8Array(gridLen);
+    for (let iu = 0; iu < nu; iu++) {
+      const uVal = us1d[iu];
+      const inU = Math.abs(uVal) <= halfU + 1e-6;
+      const colOcc = Boolean(hasU[iu]);
+      const loV = bot1d[iu];
+      const hiV = top1d[iu];
+      const off = iu * nv;
+      for (let iv = 0; iv < nv; iv++) {
+        const vVal = vs[iv];
+        const inJawV =
+          (vVal >= -(halfGap + jawT) - 1e-6 && vVal <= -halfGap + 1e-6) ||
+          (vVal >= halfGap - 1e-6 && vVal <= halfGap + jawT + 1e-6);
+        if (inU && inJawV) jawMask[off + iv] = 1;
+        const inVh = colOcc && vVal >= loV - 1e-6 && vVal <= hiV + 1e-6;
+        if (inVh) vhull[off + iv] = 1;
+        else invVhull[off + iv] = 1;
+      }
+    }
+
+    const dToOne = edt2dGrid(vhull, nu, nv, pStep);
+    const dToZero = edt2dGrid(invVhull, nu, nv, pStep);
+    const pocketBase = new Uint8Array(gridLen);
+    for (let k = 0; k < gridLen; k++) {
+      if (0.5 * (dToOne[k] - dToZero[k]) <= clearSide) {
+        pocketBase[k] = 1;
+      }
+    }
+
+    const rNoseMin = Math.max(1.6, Math.min(2.8, 0.75 * rFin));
+    const dToPoc = edt2dGrid(pocketBase, nu, nv, pStep);
+    const notDil = new Uint8Array(gridLen);
+    let anyNotDil = false;
+    for (let k = 0; k < gridLen; k++) {
+      if (dToPoc[k] > rNoseMin) {
+        notDil[k] = 1;
+        anyNotDil = true;
+      }
+    }
+    if (anyNotDil) {
+      const dToNotDil = edt2dGrid(notDil, nu, nv, pStep);
+      for (let k = 0; k < gridLen; k++) {
+        if (dToNotDil[k] > rNoseMin - 0.5 * pStep) {
+          pocketBase[k] = 1;
+        }
+      }
+    }
+
+    const openEnds = partUSpan + 2.0 * clearSide >= jawW - 0.2;
+    const maxVCut = halfGap + jawT - 5.5;
+    for (let iu = 0; iu < nu; iu++) {
+      const uVal = us1d[iu];
+      const off = iu * nv;
+      for (let iv = 0; iv < nv; iv++) {
+        const vVal = vs[iv];
+        if (openEnds && Math.abs(uVal) >= halfU - 0.5 && Math.abs(vVal) <= vAbsMax + clearSide) {
+          pocketBase[off + iv] = 1;
+        }
+        if (Math.abs(vVal) > maxVCut + 1e-6 || (!openEnds && Math.abs(uVal) > halfU + 1e-6)) {
+          pocketBase[off + iv] = 0;
+        }
+      }
+    }
+
+    // Internal corner dogbone detection matching backend tamp_planner logic
+    const jawWall = new Uint8Array(gridLen);
+    let anyJawWall = false;
+    for (let k = 0; k < gridLen; k++) {
+      if (jawMask[k] && !pocketBase[k]) {
+        jawWall[k] = 1;
+        anyJawWall = true;
+      }
+    }
+    const dWallInit = edt2dGrid(jawWall, nu, nv, pStep);
+    const reach = new Uint8Array(gridLen);
+    for (let k = 0; k < gridLen; k++) {
+      if (!anyJawWall || dWallInit[k] >= rFin - 0.08) {
+        reach[k] = 1;
+      }
+    }
+    const dToReach = edt2dGrid(reach, nu, nv, pStep);
+    const unreached = new Uint8Array(gridLen);
+    for (let k = 0; k < gridLen; k++) {
+      if (pocketBase[k] && jawMask[k] && dToReach[k] > rFin + 0.12) {
+        unreached[k] = 1;
+      }
+    }
+
+    const pocketMask = new Uint8Array(pocketBase);
+    const rDog = Number((rFin + 0.25).toFixed(3));
+    const dogbones = [];
+    const visited = new Uint8Array(gridLen);
+    const qArr = [];
+    for (let startK = 0; startK < gridLen; startK++) {
+      if (!unreached[startK] || visited[startK]) continue;
+      visited[startK] = 1;
+      qArr.length = 0;
+      qArr.push(startK);
+      let bestK = startK;
+      let maxD = dToReach[startK];
+      for (let qi = 0; qi < qArr.length; qi++) {
+        const cur = qArr[qi];
+        if (dToReach[cur] > maxD) {
+          maxD = dToReach[cur];
+          bestK = cur;
+        }
+        const cu = Math.floor(cur / nv);
+        const cv = cur - cu * nv;
+        if (cu > 0 && unreached[cur - nv] && !visited[cur - nv]) {
+          visited[cur - nv] = 1;
+          qArr.push(cur - nv);
+        }
+        if (cu + 1 < nu && unreached[cur + nv] && !visited[cur + nv]) {
+          visited[cur + nv] = 1;
+          qArr.push(cur + nv);
+        }
+        if (cv > 0 && unreached[cur - 1] && !visited[cur - 1]) {
+          visited[cur - 1] = 1;
+          qArr.push(cur - 1);
+        }
+        if (cv + 1 < nv && unreached[cur + 1] && !visited[cur + 1]) {
+          visited[cur + 1] = 1;
+          qArr.push(cur + 1);
+        }
+      }
+      if (maxD < rFin + 0.22) continue;
+      const iuC = Math.floor(bestK / nv);
+      const ivC = bestK - iuC * nv;
+      const winR = Math.ceil(maxD / pStep) + 3;
+      let bestDist2 = Infinity;
+      let iuR = -1;
+      let ivR = -1;
+      for (let du = -winR; du <= winR; du++) {
+        const iut = iuC + du;
+        if (iut < 0 || iut >= nu) continue;
+        const offT = iut * nv;
+        for (let dv = -winR; dv <= winR; dv++) {
+          const ivt = ivC + dv;
+          if (ivt < 0 || ivt >= nv || !reach[offT + ivt]) continue;
+          const d2 = du * du + dv * dv;
+          if (d2 < bestDist2) {
+            bestDist2 = d2;
+            iuR = iut;
+            ivR = ivt;
+          }
+        }
+      }
+      if (iuR < 0) continue;
+      const uc = us1d[iuC];
+      const vc = vs[ivC];
+      const duVec = uc - us1d[iuR];
+      const dvVec = vc - vs[ivR];
+      const dNorm = Math.hypot(duVec, dvVec);
+      if (dNorm <= 1e-6) continue;
+      const cdu = Number((uc - (duVec / dNorm) * (rDog - 0.30)).toFixed(3));
+      const cdv = Number((vc - (dvVec / dNorm) * (rDog - 0.30)).toFixed(3));
+      if (Math.abs(cdv) + rDog > maxVCut + 0.2 || Math.abs(cdu) + rDog > halfU + 0.2) continue;
+      const cdx = clampAxis === "X" ? cdv : cdu;
+      const cdy = clampAxis === "X" ? cdu : cdv;
+      if (dogbones.some((pt) => Math.hypot(cdx - pt[0], cdy - pt[1]) < 0.8 * rDog)) continue;
+
+      const uMinD = Math.max(0, Math.floor((cdu - rDog - us1d[0]) / pStep));
+      const uMaxD = Math.min(nu - 1, Math.ceil((cdu + rDog - us1d[0]) / pStep));
+      const vMinD = Math.max(0, Math.floor((cdv - rDog - vs[0]) / pStep));
+      const vMaxD = Math.min(nv - 1, Math.ceil((cdv + rDog - vs[0]) / pStep));
+      const rDog2 = rDog * rDog;
+      for (let iu = uMinD; iu <= uMaxD; iu++) {
+        if (Math.abs(us1d[iu]) > halfU) continue;
+        const ddu = us1d[iu] - cdu;
+        const off = iu * nv;
+        for (let iv = vMinD; iv <= vMaxD; iv++) {
+          if (Math.abs(vs[iv]) > maxVCut) continue;
+          const ddv = vs[iv] - cdv;
+          if (ddu * ddu + ddv * ddv <= rDog2) {
+            pocketMask[off + iv] = 1;
+          }
+        }
+      }
+      dogbones.push([cdx, cdy]);
+    }
+
+    const jawWallFinal = new Uint8Array(gridLen);
+    for (let k = 0; k < gridLen; k++) {
+      if (jawMask[k] && !pocketMask[k]) jawWallFinal[k] = 1;
+    }
+    const distWall = edt2dGrid(jawWallFinal, nu, nv, pStep);
+
+    return {
+      clampAxis,
+      jawW,
+      jawH,
+      jawT,
+      halfU,
+      spacerGapMm,
+      halfGap,
+      seatZ,
+      spacerTopZ,
+      bitePerJawMm,
+      clearSide,
+      rFin,
+      rDog,
+      dogbones,
+      inwardReliefMaxMm: Number(inwardReliefMaxMm.toFixed(3)),
+      partXSpan,
+      partYSpan,
+      partUSpan,
+      partVSpan,
+      partZSpan,
+      maxVCut,
+      pStep,
+      nu,
+      nv,
+      us: us1d,
+      vs,
+      jawMask,
+      pocketMask,
+      distWall,
+    };
+  }
+
+  function triangulateSoftJawHeightfield(
+    prof,
+    zBottom,
+    zTopJaw,
+    zSeat,
+    toWorldPtFn,
+    jawRgb,
+    topRgb,
+    seatRgb
+  ) {
+    const nu = prof.nu;
+    const nv = prof.nv;
+    const us = prof.us;
+    const vs = prof.vs;
+    const pStep = prof.pStep;
+    const zBot = Number(zBottom);
+    const zTop = Number(zTopJaw);
+    const zPck = Number(zSeat);
+
+    const aJ = toWorldPtFn(0, 0, 0);
+    const bJ = toWorldPtFn(1, 0, 0);
+    const cJ = toWorldPtFn(0, 1, 0);
+    const flipWinding = (bJ[0] - aJ[0]) * (cJ[1] - aJ[1]) - (bJ[1] - aJ[1]) * (cJ[0] - aJ[0]) < 0.0;
+
+    const uEdges = new Float64Array(nu + 1);
+    const vEdges = new Float64Array(nv + 1);
+    for (let i = 0; i < nu; i++) uEdges[i] = us[i] - 0.5 * pStep;
+    uEdges[nu] = us[nu - 1] + 0.5 * pStep;
+    for (let j = 0; j < nv; j++) vEdges[j] = vs[j] - 0.5 * pStep;
+    vEdges[nv] = vs[nv - 1] + 0.5 * pStep;
+
+    const pos = [];
+    const nrm = [];
+    const col = [];
+
+    function pushTriUVZ(u0, v0, z0, u1, v1, z1, u2, v2, z2, rgb) {
+      const p0 = toWorldPtFn(u0, v0, z0);
+      const p1 = flipWinding ? toWorldPtFn(u2, v2, z2) : toWorldPtFn(u1, v1, z1);
+      const p2 = flipWinding ? toWorldPtFn(u1, v1, z1) : toWorldPtFn(u2, v2, z2);
+      const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+      const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+      let nx = e1y * e2z - e1z * e2y;
+      let ny = e1z * e2x - e1x * e2z;
+      let nz = e1x * e2y - e1y * e2x;
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl < 1e-12) return;
+      nx /= nl; ny /= nl; nz /= nl;
+      pos.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+      nrm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+      col.push(rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]);
+    }
+
+    const active = new Uint8Array(nu * nv);
+    const zEff = new Float64Array(nu * nv);
+    for (let k = 0; k < nu * nv; k++) {
+      if (prof.jawMask[k]) {
+        const zCell = prof.pocketMask[k] ? zPck : zTop;
+        if (zCell > zBot + 1e-6) {
+          active[k] = 1;
+          zEff[k] = zCell;
+          continue;
+        }
+      }
+      zEff[k] = zBot;
+    }
+
+    const strideCorner = nv + 1;
+    const cornerZs = new Array((nu + 1) * strideCorner);
+    for (let vx = 0; vx <= nu; vx++) {
+      for (let vy = 0; vy <= nv; vy++) {
+        const vals = [zBot];
+        for (let cx = vx - 1; cx <= vx; cx++) {
+          if (cx < 0 || cx >= nu) continue;
+          for (let cy = vy - 1; cy <= vy; cy++) {
+            if (cy < 0 || cy >= nv) continue;
+            const k = cx * nv + cy;
+            if (active[k]) vals.push(zEff[k]);
+          }
+        }
+        vals.sort((a, b) => a - b);
+        const uniq = [vals[0]];
+        for (let i = 1; i < vals.length; i++) {
+          if (vals[i] - uniq[uniq.length - 1] > 1e-6) uniq.push(vals[i]);
+        }
+        cornerZs[vx * strideCorner + vy] = uniq;
+      }
+    }
+
+    function emitWall(u0, v0, u1, v1, vx0, vy0, vx1, vy1, zLo, zHi, rgb) {
+      const c0 = cornerZs[vx0 * strideCorner + vy0];
+      const c1 = cornerZs[vx1 * strideCorner + vy1];
+      const ls = [zLo];
+      for (let i = 0; i < c0.length; i++) {
+        if (c0[i] > zLo + 1e-6 && c0[i] < zHi - 1e-6) ls.push(c0[i]);
+      }
+      ls.push(zHi);
+      const rs = [zLo];
+      for (let i = 0; i < c1.length; i++) {
+        if (c1[i] > zLo + 1e-6 && c1[i] < zHi - 1e-6) rs.push(c1[i]);
+      }
+      rs.push(zHi);
+      let i = 0;
+      let j = 0;
+      const m = ls.length - 1;
+      const n = rs.length - 1;
+      while (i < m || j < n) {
+        if (i < m && (j === n || ls[i + 1] <= rs[j + 1])) {
+          pushTriUVZ(u0, v0, ls[i], u1, v1, rs[j], u0, v0, ls[i + 1], rgb);
+          i++;
+        } else {
+          pushTriUVZ(u0, v0, ls[i], u1, v1, rs[j], u1, v1, rs[j + 1], rgb);
+          j++;
+        }
+      }
+    }
+
+    for (let ix = 0; ix < nu; ix++) {
+      const u0 = uEdges[ix];
+      const u1 = uEdges[ix + 1];
+      for (let iy = 0; iy < nv; iy++) {
+        const k = ix * nv + iy;
+        if (!active[k]) continue;
+        const v0 = vEdges[iy];
+        const v1 = vEdges[iy + 1];
+        const zt = zEff[k];
+        const cTop = prof.pocketMask[k] ? seatRgb : topRgb;
+        pushTriUVZ(u0, v0, zt, u1, v0, zt, u1, v1, zt, cTop);
+        pushTriUVZ(u0, v0, zt, u1, v1, zt, u0, v1, zt, cTop);
+        pushTriUVZ(u0, v0, zBot, u1, v1, zBot, u1, v0, zBot, jawRgb);
+        pushTriUVZ(u0, v0, zBot, u0, v1, zBot, u1, v1, zBot, jawRgb);
+
+        const zXm = ix === 0 || !active[(ix - 1) * nv + iy] ? zBot : zEff[(ix - 1) * nv + iy];
+        if (zt > zXm + 1e-6) emitWall(u0, v1, u0, v0, ix, iy + 1, ix, iy, zXm, zt, zXm > zBot + 1e-3 ? seatRgb : jawRgb);
+        const zXp = ix === nu - 1 || !active[(ix + 1) * nv + iy] ? zBot : zEff[(ix + 1) * nv + iy];
+        if (zt > zXp + 1e-6) emitWall(u1, v0, u1, v1, ix + 1, iy, ix + 1, iy + 1, zXp, zt, zXp > zBot + 1e-3 ? seatRgb : jawRgb);
+        const zYm = iy === 0 || !active[k - 1] ? zBot : zEff[k - 1];
+        if (zt > zYm + 1e-6) emitWall(u0, v0, u1, v0, ix, iy, ix + 1, iy, zYm, zt, zYm > zBot + 1e-3 ? seatRgb : jawRgb);
+        const zYp = iy === nv - 1 || !active[k + 1] ? zBot : zEff[k + 1];
+        if (zt > zYp + 1e-6) emitWall(u1, v1, u0, v1, ix + 1, iy + 1, ix, iy + 1, zYp, zt, zYp > zBot + 1e-3 ? seatRgb : jawRgb);
+      }
+    }
+
+    return {
+      positions: new Float32Array(pos),
+      normals: new Float32Array(nrm),
+      colors: new Float32Array(col),
+      vertexCount: pos.length / 3,
+      triangleCount: pos.length / 9,
+    };
+  }
+
+  function traceIsoContourChains2d(prof, levelVal) {
+    const nu = prof.nu;
+    const nv = prof.nv;
+    const us = prof.us;
+    const vs = prof.vs;
+    const segs = [];
+
+    function interpPt(u0, v0, d0, u1, v1, d1) {
+      const den = d0 - d1;
+      const t = Math.abs(den) > 1e-9 ? Math.max(0.0, Math.min(1.0, d0 / den)) : 0.5;
+      return [u0 + t * (u1 - u0), v0 + t * (v1 - v0)];
+    }
+
+    const nearPocket = new Uint8Array(nu * nv);
+    for (let iu = 0; iu < nu; iu++) {
+      for (let iv = 0; iv < nv; iv++) {
+        if (!prof.pocketMask[iu * nv + iv]) continue;
+        for (let du = -2; du <= 2; du++) {
+          const ju = iu + du;
+          if (ju < 0 || ju >= nu) continue;
+          for (let dv = -2; dv <= 2; dv++) {
+            const jv = iv + dv;
+            if (jv >= 0 && jv < nv) nearPocket[ju * nv + jv] = 1;
+          }
+        }
+      }
+    }
+
+    for (let iu = 0; iu < nu - 1; iu++) {
+      const u0 = us[iu];
+      const u1 = us[iu + 1];
+      for (let iv = 0; iv < nv - 1; iv++) {
+        const k00 = iu * nv + iv;
+        if (!nearPocket[k00]) continue;
+        if (Math.abs(vs[iv]) > prof.maxVCut + 0.5 && Math.abs(vs[iv + 1]) > prof.maxVCut + 0.5) continue;
+        const d00 = prof.distWall[k00] - levelVal;
+        const d10 = prof.distWall[(iu + 1) * nv + iv] - levelVal;
+        const d11 = prof.distWall[(iu + 1) * nv + iv + 1] - levelVal;
+        const d01 = prof.distWall[iu * nv + iv + 1] - levelVal;
+        const v0 = vs[iv];
+        const v1 = vs[iv + 1];
+        const mask =
+          (d00 >= 0 ? 1 : 0) |
+          (d10 >= 0 ? 2 : 0) |
+          (d11 >= 0 ? 4 : 0) |
+          (d01 >= 0 ? 8 : 0);
+        if (mask === 0 || mask === 15) continue;
+        const e0 = (mask & 1) !== (mask & 2) >> 1 ? interpPt(u0, v0, d00, u1, v0, d10) : null;
+        const e1 = ((mask >> 1) & 1) !== ((mask >> 2) & 1) ? interpPt(u1, v0, d10, u1, v1, d11) : null;
+        const e2 = ((mask >> 2) & 1) !== ((mask >> 3) & 1) ? interpPt(u1, v1, d11, u0, v1, d01) : null;
+        const e3 = ((mask >> 3) & 1) !== (mask & 1) ? interpPt(u0, v1, d01, u0, v0, d00) : null;
+        const pts = [];
+        if (e0) pts.push(e0);
+        if (e1) pts.push(e1);
+        if (e2) pts.push(e2);
+        if (e3) pts.push(e3);
+        if (pts.length === 2) {
+          segs.push([pts[0], pts[1]]);
+        } else if (pts.length === 4) {
+          segs.push([pts[0], pts[1]]);
+          segs.push([pts[2], pts[3]]);
+        }
+      }
+    }
+
+    const ptKey = (pt) => Math.round(pt[0] * 200) + "," + Math.round(pt[1] * 200);
+    const adj = new Map();
+    for (let i = 0; i < segs.length; i++) {
+      const ka = ptKey(segs[i][0]);
+      const kb = ptKey(segs[i][1]);
+      if (ka === kb) continue;
+      if (!adj.has(ka)) adj.set(ka, []);
+      if (!adj.has(kb)) adj.set(kb, []);
+      adj.get(ka).push({ si: i, pt: segs[i][1], key: kb });
+      adj.get(kb).push({ si: i, pt: segs[i][0], key: ka });
+    }
+
+    const used = new Uint8Array(segs.length);
+    const chains = [];
+    for (let start = 0; start < segs.length; start++) {
+      if (used[start]) continue;
+      used[start] = 1;
+      const poly = [segs[start][0], segs[start][1]];
+      let curKey = ptKey(poly[poly.length - 1]);
+      while (true) {
+        const nbrs = adj.get(curKey) || [];
+        let next = null;
+        for (let j = 0; j < nbrs.length; j++) {
+          if (!used[nbrs[j].si]) {
+            next = nbrs[j];
+            break;
+          }
+        }
+        if (!next) break;
+        used[next.si] = 1;
+        poly.push(next.pt);
+        curKey = next.key;
+      }
+      curKey = ptKey(poly[0]);
+      while (true) {
+        const nbrs = adj.get(curKey) || [];
+        let prev = null;
+        for (let j = 0; j < nbrs.length; j++) {
+          if (!used[nbrs[j].si]) {
+            prev = nbrs[j];
+            break;
+          }
+        }
+        if (!prev) break;
+        used[prev.si] = 1;
+        poly.unshift(prev.pt);
+        curKey = prev.key;
+      }
+      if (poly.length >= 3) chains.push(poly);
+    }
+    return chains;
+  }
+
   // Procedural Clean-Room 3D Triangle Mesh Generator for the Kurt DX6 CrossOver 6" CNC Machine Vise.
   // Built in local vise coordinates (U = cross-jaw width [-76.2..+76.2], V = clamping axis [-rear fixed..+front hex], Z = world Z),
   // then mapped cleanly to world (X, Y, Z) for either Y-clamping (default) or 90-deg X-clamping!
-  function buildKurtDx6ViseMesh(caseData, setupIndex) {
+  function buildKurtDx6ViseMesh(caseData, setupIndex, targetPositions) {
     const wh = resolveCaseWorkholding(caseData);
     const setupKey = Number(setupIndex || 1) >= 2 ? "2" : "1";
     const st = (wh.setups && wh.setups[setupKey]) || wh.setups["1"];
@@ -2545,13 +3460,22 @@
     );
     const isReversed = st.jaw_mounting === "reversed_exterior";
 
+    const sjProf =
+      isSoftJaws && !isSoftJawFixture
+        ? computeContouredSoftJawProfile(caseData, targetPositions, { rFin: 2.5 })
+        : null;
+
     const jawW = Number(wh.jaw_width_mm || 152.4);
     const halfW = 0.5 * jawW; // 76.2 mm
     const jawH = Number(st.jaw_height_mm || wh.jaw_height_mm || 44.45);
     const jawT = Number(st.jaw_thickness_mm || (isSoftJaws ? 25.4 : 19.05));
     const bedH = Number(wh.bed_height_mm || 73.025);
-    const spanMin = Number(st.clamped_span_min_mm);
-    const spanMax = Number(st.clamped_span_max_mm);
+    let spanMin = Number(st.clamped_span_min_mm);
+    let spanMax = Number(st.clamped_span_max_mm);
+    if (sjProf) {
+      spanMin = -sjProf.halfGap;
+      spanMax = sjProf.halfGap;
+    }
     const crossMin = Number(st.cross_span_min_mm || -25.0);
     const crossMax = Number(st.cross_span_max_mm || 25.0);
     const jawTopZ = Number(st.jaw_top_z_mm);
@@ -2825,28 +3749,23 @@
       }
     } else {
       // Setup 2 (G55): CNC-machined 6061-T6 Aluminum Contoured Soft Jaws!
-      // Outer soft jaw blocks sit behind the clamped part span, while a CNC-milled step pocket at seatZ
-      // supports the flipped Op1 part perimeter cleanly below the carrier-hat facing plane.
-      const stepDepthV = Math.min(8.0, 0.35 * jawT);
-      const pocketU0 = Math.max(-halfW + 4.0, crossMin - 0.4);
-      const pocketU1 = Math.min(halfW - 4.0, crossMax + 0.4);
-
-      // Base portion of soft jaws (from bedZ up to seatZ, extending inward by stepDepthV to form precision seating ledge!)
-      addBoxUVZ(-halfW, halfW, fixedPlateV0, spanMin + stepDepthV, bedZ, seatZ, softJawAlum, softJawSeat);
-      addBoxUVZ(-halfW, halfW, spanMax - stepDepthV, movPlateV1, bedZ, seatZ, softJawAlum, softJawSeat);
-
-      // Upper clamping wall from seatZ to jawTopZ:
-      // Back spine behind clamping face
-      addBoxUVZ(-halfW, halfW, fixedPlateV0, spanMin, seatZ, jawTopZ, softJawAlum, softJawSeat);
-      addBoxUVZ(-halfW, halfW, spanMax, movPlateV1, seatZ, jawTopZ, softJawAlum, softJawSeat);
-      // Side locating shoulders outside [pocketU0, pocketU1] so the contoured pocket visibly cradles the flipped part!
-      if (pocketU0 > -halfW + 5.0) {
-        addBoxUVZ(-halfW, pocketU0, spanMin, spanMin + stepDepthV, seatZ, jawTopZ, softJawAlum, softJawSeat);
-        addBoxUVZ(-halfW, pocketU0, spanMax - stepDepthV, spanMax, seatZ, jawTopZ, softJawAlum, softJawSeat);
-      }
-      if (pocketU1 < halfW - 5.0) {
-        addBoxUVZ(pocketU1, halfW, spanMin, spanMin + stepDepthV, seatZ, jawTopZ, softJawAlum, softJawSeat);
-        addBoxUVZ(pocketU1, halfW, spanMax - stepDepthV, spanMax, seatZ, jawTopZ, softJawAlum, softJawSeat);
+      // Contoured heightfield pockets match the flipped Op2 silhouette with inward-curve clamping relief.
+      if (sjProf) {
+        const sjMesh = triangulateSoftJawHeightfield(
+          sjProf,
+          bedZ,
+          jawTopZ,
+          seatZ,
+          (u, v, z) => toWorldPt(clampAxis === "X" ? -u : u, v, z),
+          softJawAlum,
+          softJawAlum,
+          softJawSeat
+        );
+        for (let idx = 0; idx < sjMesh.positions.length; idx++) {
+          posArr.push(sjMesh.positions[idx]);
+          nrmArr.push(sjMesh.normals[idx]);
+          colArr.push(sjMesh.colors[idx]);
+        }
       }
 
       const boltZ = bedZ + 0.46 * jawH;
@@ -4055,6 +4974,7 @@
     dlSoftJawsBlobUrl: "",
     parentPartCase: null,
     parentPartCaseUrl: "",
+    parentTargetPositions: null,
     softJawCaseCache: null,
     activeFixtureMode: "part",
     selectedToolIds: new Set(),
@@ -5136,7 +6056,7 @@
     return false;
   }
 
-  function buildFallbackSoftJawCase(parentCase) {
+  function buildFallbackSoftJawCase(parentCase, targetPositions) {
     if (!parentCase || typeof parentCase !== "object") return null;
     const wh = resolveCaseWorkholding(parentCase);
     const s2 = (wh.setups && wh.setups["2"]) || (wh.setups && wh.setups["1"]) || {};
@@ -5147,37 +6067,43 @@
     const smax = (parentCase.stock_max_mm || [40, 25, 0]).map(Number);
     const metaDims = (parentCase.cad_metadata && parentCase.cad_metadata.part_dims_mm) || [];
     const spanVFromS2 = Number(s2.clamped_span_max_mm) - Number(s2.clamped_span_min_mm);
-    const spanUFromS2 = Number(s2.cross_span_max_mm) - Number(s2.cross_span_min_mm);
-    const partXSpan = Math.max(
-      12.0,
-      Number(metaDims[0]) || (clampAxis === "X" && Number.isFinite(spanVFromS2) ? spanVFromS2 : smax[0] - smin[0])
+    const partVSpanEst = Math.max(
+      8.0,
+      Number.isFinite(spanVFromS2) && spanVFromS2 > 1.0
+        ? spanVFromS2
+        : Number(metaDims[clampAxis === "X" ? 0 : 1]) ||
+            (clampAxis === "X" ? smax[0] - smin[0] : smax[1] - smin[1])
     );
-    const partYSpan = Math.max(
-      12.0,
-      Number(metaDims[1]) || (clampAxis === "Y" && Number.isFinite(spanVFromS2) ? spanVFromS2 : smax[1] - smin[1])
-    );
-    const partVSpan = Math.max(8.0, Number.isFinite(spanVFromS2) && spanVFromS2 > 1.0 ? spanVFromS2 : (clampAxis === "X" ? partXSpan : partYSpan));
-    const partUSpan = Math.max(8.0, Number.isFinite(spanUFromS2) && spanUFromS2 > 1.0 ? spanUFromS2 : (clampAxis === "X" ? partYSpan : partXSpan));
 
-    const spacers = [6.35, 9.525, 12.7, 19.05, 25.4, 31.75, 38.1, 50.8, 63.5];
-    const clearSide = 0.025;
-    let spacerGapMm = 63.5;
-    for (let i = 0; i < spacers.length; i++) {
-      if (spacers[i] + 6.0 >= partVSpan + 2.0 * clearSide) {
-        spacerGapMm = spacers[i];
-        break;
-      }
-    }
-    const bitePerJawMm = Number(Math.max(1.5, 0.5 * (partVSpan + 2.0 * clearSide - spacerGapMm)).toFixed(3));
-    const jawW = 152.4;
-    const jawH = 44.45;
-    const jawT = 25.4;
-    const halfGap = 0.5 * spacerGapMm;
-    const halfU = 0.5 * jawW;
-    const seatZ = -Number(Math.min(11.5, Math.max(3.5, Number(s2.grip_z_mm || 5.0))).toFixed(3));
-    const spacerTopZ = Number((-jawH + 25.4).toFixed(3));
-    const halfPocV = Math.min(halfGap + jawT - 6.0, 0.5 * partVSpan + clearSide);
+    const hasRawMesh = Boolean(
+      (targetPositions && targetPositions.length >= 9) ||
+        (parentCase &&
+          !parentCase.is_soft_jaw_fixture &&
+          parentCase.inline_target_mesh &&
+          parentCase.inline_target_mesh.positions &&
+          parentCase.inline_target_mesh.positions.length >= 9)
+    );
+    const dFin = partVSpanEst < 45.0 && hasRawMesh ? 4.0 : 5.0;
+    const rFin = 0.5 * dFin;
+    const prof = computeContouredSoftJawProfile(parentCase, targetPositions, { rFin });
+
+    const dRough = prof.spacerGapMm < 12.0 || prof.bitePerJawMm < 5.5 ? 6.0 : 10.0;
+    const rRough = 0.5 * dRough;
+    const rProbe = 3.0;
+
+    const jawW = prof.jawW;
+    const jawH = prof.jawH;
+    const jawT = prof.jawT;
+    const halfGap = prof.halfGap;
+    const halfU = prof.halfU;
+    const spacerGapMm = prof.spacerGapMm;
+    const bitePerJawMm = prof.bitePerJawMm;
+    const clearSide = prof.clearSide;
+    const seatZ = prof.seatZ;
+    const spacerTopZ = prof.spacerTopZ;
+    const partUSpan = prof.partUSpan;
     const halfPocU = Math.min(halfU, 0.5 * partUSpan + clearSide);
+    const halfPocV = Math.min(prof.maxVCut, Math.max(halfGap + 2.0, 0.5 * prof.partVSpan + clearSide));
 
     const stockBoxes =
       clampAxis === "X"
@@ -5199,54 +6125,23 @@
     const stockMaxSj =
       clampAxis === "X" ? [halfGap + jawT, halfU, 0.0] : [halfU, halfGap + jawT, 0.0];
 
-    // Procedural watertight 2-jaw stepped soft-jaw target mesh for 3D viewer & Deviation mode
-    const tPos = [];
-    const tNrm = [];
-    const tCol = [];
-    function emitBoxQuad(p0, p1, p2, p3, nVec) {
-      const rgb = [0.18, 0.85, 0.64];
-      tPos.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
-      tPos.push(p0[0], p0[1], p0[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]);
-      for (let k = 0; k < 6; k++) {
-        tNrm.push(nVec[0], nVec[1], nVec[2]);
-        tCol.push(rgb[0], rgb[1], rgb[2]);
-      }
-    }
-    function addSolidBoxXYZ(xa, xb, ya, yb, za, zb) {
-      const x0 = Math.min(xa, xb), x1 = Math.max(xa, xb);
-      const y0 = Math.min(ya, yb), y1 = Math.max(ya, yb);
-      const z0 = Math.min(za, zb), z1 = Math.max(za, zb);
-      if (x1 <= x0 + 1e-4 || y1 <= y0 + 1e-4 || z1 <= z0 + 1e-4) return;
-      emitBoxQuad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]);
-      emitBoxQuad([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [0, 0, -1]);
-      emitBoxQuad([x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0], [0, -1, 0]);
-      emitBoxQuad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0, 1, 0]);
-      emitBoxQuad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0]);
-      emitBoxQuad([x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [x1, y0, z0], [1, 0, 0]);
-    }
-    function addJawUVZ(u0, u1, v0, v1, z0, z1) {
-      if (clampAxis === "X") {
-        addSolidBoxXYZ(v0, v1, u0, u1, z0, z1);
-      } else {
-        addSolidBoxXYZ(u0, u1, v0, v1, z0, z1);
-      }
-    }
-    for (const signV of [-1, 1]) {
-      const vInner = signV < 0 ? -halfPocV : halfGap;
-      const vOuterCut = signV < 0 ? -halfGap : halfPocV;
-      const vBack0 = signV < 0 ? -(halfGap + jawT) : halfPocV;
-      const vBack1 = signV < 0 ? -halfPocV : halfGap + jawT;
-      addJawUVZ(-halfPocU, halfPocU, vInner, vOuterCut, -jawH, seatZ);
-      addJawUVZ(-halfU, halfU, vBack0, vBack1, -jawH, 0.0);
-      if (halfPocU < halfU - 0.5) {
-        addJawUVZ(-halfU, -halfPocU, vInner, vOuterCut, -jawH, 0.0);
-        addJawUVZ(halfPocU, halfU, vInner, vOuterCut, -jawH, 0.0);
-      }
+    function uvToWorld(uVal, vVal, zVal) {
+      return clampAxis === "X"
+        ? [Number(vVal.toFixed(3)), Number(uVal.toFixed(3)), Number(zVal.toFixed(3))]
+        : [Number(uVal.toFixed(3)), Number(vVal.toFixed(3)), Number(zVal.toFixed(3))];
     }
 
-    const rRough = 5.0;
-    const rFin = 2.5;
-    const rProbe = 3.0;
+    const inlineTargetMesh = triangulateSoftJawHeightfield(
+      prof,
+      -jawH,
+      0.0,
+      seatZ,
+      uvToWorld,
+      [0.18, 0.85, 0.64],
+      [0.18, 0.85, 0.64],
+      [0.14, 0.72, 0.55]
+    );
+
     const sjTools = {
       "99": {
         tool_number: 99,
@@ -5264,26 +6159,26 @@
       },
       "1": {
         tool_number: 1,
-        tool_id: "sj_em_10mm",
-        nominal_label: "Ø10 mm 3FL 6061 ZrN Flat End Mill",
+        tool_id: dRough <= 6.5 ? "sj_em_6mm" : "sj_em_10mm",
+        nominal_label: "Ø" + dRough + " mm 3FL 6061 ZrN Flat End Mill",
         entity_type: "flat end mill",
-        diameter_mm: 10.0,
-        cutter_radius_mm: 5.0,
+        diameter_mm: dRough,
+        cutter_radius_mm: rRough,
         flutes: 3,
-        flute_length_mm: 22.0,
-        shank_radius_mm: 5.0,
-        holder_radius_mm: 19.0,
-        holder_bottom_mm: 36.0,
+        flute_length_mm: dRough <= 6.5 ? 18.0 : 22.0,
+        shank_radius_mm: rRough,
+        holder_radius_mm: dRough <= 6.5 ? 16.0 : 19.0,
+        holder_bottom_mm: dRough <= 6.5 ? 32.0 : 36.0,
         holder_height_mm: 44.0,
-        stickout_mm: 36.0,
+        stickout_mm: dRough <= 6.5 ? 32.0 : 36.0,
       },
       "2": {
         tool_number: 2,
-        tool_id: "sj_em_5mm",
-        nominal_label: "Ø5 mm 3FL 6061 ZrN Flat End Mill",
+        tool_id: dFin <= 4.2 ? "sj_em_4mm" : "sj_em_5mm",
+        nominal_label: "Ø" + dFin + " mm 3FL 6061 ZrN Flat End Mill",
         entity_type: "flat end mill",
-        diameter_mm: 5.0,
-        cutter_radius_mm: 2.5,
+        diameter_mm: dFin,
+        cutter_radius_mm: rFin,
         flutes: 3,
         flute_length_mm: 16.0,
         shank_radius_mm: 3.0,
@@ -5300,9 +6195,70 @@
       { op_index: 3, op_id: "sj_op_contour_finish", op_kind: "contour_finish", setup_index: 1, work_offset: "G56", tool_number: 2, tool_label: sjTools["2"].nominal_label, holder_label: "BT30 ER16", spindle_rpm: 14000, base_feed_mm_s: 16.0 },
     ];
 
-    function uvToWorld(uVal, vVal, zVal) {
-      return clampAxis === "X" ? [Number(vVal.toFixed(3)), Number(uVal.toFixed(3)), Number(zVal.toFixed(3))] : [Number(uVal.toFixed(3)), Number(vVal.toFixed(3)), Number(zVal.toFixed(3))];
+    // Precompute contoured roughing scanlines & iso-contour finishing polylines once across variants
+    const roughStrips = [];
+    const vStepR = Math.max(1.5, 0.40 * dRough);
+    const vLookSteps = Math.ceil((rRough + 1.0) / prof.pStep);
+    for (const signV of [-1, 1]) {
+      const sideRows = [];
+      let rev = false;
+      for (let vAbs = Math.max(0.5, halfGap - 0.85 * rRough); vAbs <= prof.maxVCut + 0.1; vAbs += vStepR) {
+        const vVal = signV * vAbs;
+        const iv = Math.min(prof.nv - 1, Math.max(0, Math.round((vVal - prof.vs[0]) / prof.pStep)));
+        const intervals = [];
+        let runStart = -1;
+        for (let iu = 0; iu < prof.nu; iu++) {
+          const off = iu * prof.nv;
+          let ok = Math.abs(prof.us[iu]) <= halfU + 0.5 * rRough && prof.distWall[off + iv] >= rRough + 0.05;
+          if (ok) {
+            let nearP = false;
+            for (let ks = 0; ks <= vLookSteps; ks++) {
+              const jv = iv + signV * ks;
+              if (jv >= 0 && jv < prof.nv && prof.pocketMask[off + jv]) {
+                nearP = true;
+                break;
+              }
+            }
+            if (!nearP) ok = false;
+          }
+          if (ok && runStart < 0) runStart = iu;
+          if ((!ok || iu === prof.nu - 1) && runStart >= 0) {
+            const runEnd = ok ? iu : iu - 1;
+            const uA = prof.us[runStart];
+            const uB = prof.us[runEnd];
+            if (uB - uA >= 0.4) intervals.push([uA, uB]);
+            runStart = -1;
+          }
+        }
+        if (intervals.length > 0) {
+          const ordered = rev ? intervals.slice().reverse() : intervals;
+          for (let q = 0; q < ordered.length; q++) {
+            const a = ordered[q];
+            sideRows.push(rev ? { v: vVal, uStart: a[1], uEnd: a[0] } : { v: vVal, uStart: a[0], uEnd: a[1] });
+          }
+          rev = !rev;
+        }
+      }
+      if (sideRows.length === 0) {
+        const vLip = signV * Math.max(0.5, halfGap - 0.65 * rRough);
+        const uSpanF = Math.max(2.0, halfPocU - rRough);
+        sideRows.push({ v: vLip, uStart: -uSpanF, uEnd: uSpanF });
+      }
+      roughStrips.push(sideRows);
     }
+
+    const finChains = traceIsoContourChains2d(prof, rFin).map((poly) => {
+      const out = [poly[0]];
+      for (let i = 1; i < poly.length - 1; i++) {
+        const last = out[out.length - 1];
+        const cur = poly[i];
+        if (Math.hypot(cur[0] - last[0], cur[1] - last[1]) >= 0.55) {
+          out.push(cur);
+        }
+      }
+      if (poly.length > 1) out.push(poly[poly.length - 1]);
+      return out;
+    });
 
     function buildSjVariant(id, label, method, feedMult, shiftVal) {
       const segs = [];
@@ -5357,42 +6313,57 @@
       pushSeg("cut", opP, uvToWorld(0, 0, -3.5), uvToWorld(0, gapTouch, -3.5), 25.0, false, 0, 0, "probe_touch");
       pushSeg("rapid", opP, uvToWorld(0, 0, -3.5), uvToWorld(0, 0, 22.0), 100.0, false, 0, 0, "probe_retract");
 
-      // Op 2: Stepped pocket roughing (fixed + movable jaws)
+      // Op 2: Contoured stepped pocket roughing (fixed + movable jaws)
       const opR = sjOps[1];
       const zMid = Number((0.5 * seatZ).toFixed(3));
-      const uLimR = Math.max(4.0, halfPocU - rRough - 0.35);
-      for (const zPass of [zMid, Number((seatZ + 0.25).toFixed(3))]) {
-        for (const signV of [-1, 1]) {
-          const vBase = signV < 0 ? -(halfPocV - rRough - 0.35) : (halfGap + 1.0);
-          const vTop = signV < 0 ? -(halfGap + 1.0) : (halfPocV - rRough - 0.35);
-          const vCen = 0.5 * (Math.min(vBase, vTop) + Math.max(vBase, vTop));
-          pushSeg("rapid", opR, uvToWorld(-uLimR, vCen, 12.0), uvToWorld(-uLimR, vCen, zPass + 1.0), 100.0, false, 0, 0);
-          pushSeg("cut", opR, uvToWorld(-uLimR, vCen, zPass + 1.0), uvToWorld(-uLimR, vCen, zPass), 12.0, true, 5.0, Math.abs(zMid));
-          pushSeg("cut", opR, uvToWorld(-uLimR, vCen, zPass), uvToWorld(uLimR, vCen, zPass), 22.0, true, 5.0, Math.abs(zMid));
-          pushSeg("cut", opR, uvToWorld(uLimR, vCen, zPass), uvToWorld(uLimR, signV * (halfPocV - rRough - 0.35), zPass), 22.0, true, 5.0, Math.abs(zMid));
-          pushSeg("cut", opR, uvToWorld(uLimR, signV * (halfPocV - rRough - 0.35), zPass), uvToWorld(-uLimR, signV * (halfPocV - rRough - 0.35), zPass), 22.0, true, 5.0, Math.abs(zMid));
-          pushSeg("rapid", opR, uvToWorld(-uLimR, signV * (halfPocV - rRough - 0.35), zPass), uvToWorld(-uLimR, vCen, 12.0), 100.0, false, 0, 0);
+      const aeR = Number((0.40 * dRough).toFixed(2));
+      const apR = Number(Math.abs(zMid).toFixed(3));
+      for (const zPass of [zMid, Number(seatZ.toFixed(3))]) {
+        for (let si = 0; si < roughStrips.length; si++) {
+          const rows = roughStrips[si];
+          let prevU = null;
+          let prevV = null;
+          for (let ri = 0; ri < rows.length; ri++) {
+            const r = rows[ri];
+            const canLink =
+              prevU !== null &&
+              Math.abs(r.v - prevV) <= 1.5 * vStepR + 0.1 &&
+              Math.hypot(r.uStart - prevU, r.v - prevV) <= 2.2 * dRough;
+            if (!canLink) {
+              if (prevU !== null) {
+                pushSeg("rapid", opR, uvToWorld(prevU, prevV, zPass), uvToWorld(prevU, prevV, 12.0), 100.0, false, 0, 0);
+              }
+              pushSeg("rapid", opR, uvToWorld(r.uStart, r.v, 12.0), uvToWorld(r.uStart, r.v, zPass + 1.0), 100.0, false, 0, 0);
+              pushSeg("cut", opR, uvToWorld(r.uStart, r.v, zPass + 1.0), uvToWorld(r.uStart, r.v, zPass), 10.0, true, aeR, apR);
+            } else {
+              pushSeg("cut", opR, uvToWorld(prevU, prevV, zPass), uvToWorld(r.uStart, r.v, zPass), 18.0, true, aeR, apR);
+            }
+            pushSeg("cut", opR, uvToWorld(r.uStart, r.v, zPass), uvToWorld(r.uEnd, r.v, zPass), 22.0, true, aeR, apR);
+            prevU = r.uEnd;
+            prevV = r.v;
+          }
+          if (prevU !== null) {
+            pushSeg("rapid", opR, uvToWorld(prevU, prevV, zPass), uvToWorld(prevU, prevV, 12.0), 100.0, false, 0, 0);
+          }
         }
       }
 
-      // Op 3: Contour finish + 4 corner dogbones
+      // Op 3: Contoured iso-level wall finishing + dogbones
       const opF = sjOps[2];
-      const uLimF = Math.max(3.0, halfPocU - rFin);
-      const vOuterF = Math.max(halfGap + 2.0, halfPocV - rFin);
-      for (const signV of [-1, 1]) {
-        const vCorner = signV * vOuterF;
-        pushSeg("rapid", opF, uvToWorld(-uLimF, signV * halfGap, 12.0), uvToWorld(-uLimF, signV * halfGap, 2.0), 100.0, false, 0, 0);
-        pushSeg("cut", opF, uvToWorld(-uLimF, signV * halfGap, 2.0), uvToWorld(-uLimF, signV * halfGap, seatZ), 10.0, true, 2.0, Math.abs(seatZ));
-        pushSeg("cut", opF, uvToWorld(-uLimF, signV * halfGap, seatZ), uvToWorld(-uLimF, vCorner, seatZ), 16.0, true, 2.0, Math.abs(seatZ));
-        // Dogbone (-U)
-        pushSeg("cut", opF, uvToWorld(-uLimF, vCorner, seatZ), uvToWorld(-uLimF - 0.7, vCorner + signV * 0.7, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
-        pushSeg("cut", opF, uvToWorld(-uLimF - 0.7, vCorner + signV * 0.7, seatZ), uvToWorld(-uLimF, vCorner, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
-        pushSeg("cut", opF, uvToWorld(-uLimF, vCorner, seatZ), uvToWorld(uLimF, vCorner, seatZ), 16.0, true, 2.0, Math.abs(seatZ));
-        // Dogbone (+U)
-        pushSeg("cut", opF, uvToWorld(uLimF, vCorner, seatZ), uvToWorld(uLimF + 0.7, vCorner + signV * 0.7, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
-        pushSeg("cut", opF, uvToWorld(uLimF + 0.7, vCorner + signV * 0.7, seatZ), uvToWorld(uLimF, vCorner, seatZ), 12.0, true, 2.0, Math.abs(seatZ));
-        pushSeg("cut", opF, uvToWorld(uLimF, vCorner, seatZ), uvToWorld(uLimF, signV * halfGap, seatZ), 16.0, true, 2.0, Math.abs(seatZ));
-        pushSeg("rapid", opF, uvToWorld(uLimF, signV * halfGap, seatZ), uvToWorld(uLimF, signV * halfGap, 12.0), 100.0, false, 0, 0);
+      const apF = Number(Math.abs(seatZ).toFixed(3));
+      for (let ci = 0; ci < finChains.length; ci++) {
+        const chain = finChains[ci];
+        if (chain.length < 2) continue;
+        const pStart = chain[0];
+        pushSeg("rapid", opF, uvToWorld(pStart[0], pStart[1], 12.0), uvToWorld(pStart[0], pStart[1], 2.0), 100.0, false, 0, 0);
+        pushSeg("cut", opF, uvToWorld(pStart[0], pStart[1], 2.0), uvToWorld(pStart[0], pStart[1], seatZ), 10.0, true, 1.5, apF);
+        for (let pi = 1; pi < chain.length; pi++) {
+          const pa = chain[pi - 1];
+          const pb = chain[pi];
+          pushSeg("cut", opF, uvToWorld(pa[0], pa[1], seatZ), uvToWorld(pb[0], pb[1], seatZ), 16.0, true, 1.5, apF);
+        }
+        const pEnd = chain[chain.length - 1];
+        pushSeg("rapid", opF, uvToWorld(pEnd[0], pEnd[1], seatZ), uvToWorld(pEnd[0], pEnd[1], 12.0), 100.0, false, 0, 0);
       }
 
       const cutLen = segs.reduce((acc, s) => acc + (s.kind !== "rapid" ? s.length_mm : 0), 0);
@@ -5455,11 +6426,11 @@
     const fxPt = uvToWorld(0, -(halfGap + 0.5 * jawT), 0.0);
     const uNegPt = uvToWorld(-(halfU + rProbe), -(halfGap + 0.5 * jawT), -3.5);
     const uPosPt = uvToWorld(halfU + rProbe, -(halfGap + 0.5 * jawT), -3.5);
-    const gNegPt = uvToWorld(0, -gapTouchVal(), -3.5);
-    const gPosPt = uvToWorld(0, gapTouchVal(), -3.5);
     function gapTouchVal() {
       return Math.max(0.05, halfGap - rProbe);
     }
+    const gNegPt = uvToWorld(0, -gapTouchVal(), -3.5);
+    const gPosPt = uvToWorld(0, gapTouchVal(), -3.5);
 
     const sjWorkholding = {
       vise_model: "kurt_dx6_6in",
@@ -5475,7 +6446,14 @@
       spacer_gap_mm: spacerGapMm,
       spacer_top_z_mm: spacerTopZ,
       seat_z_mm: seatZ,
-      summary: 'Kurt DX6 6" (' + clampAxis + '-clamp, ' + spacerGapMm.toFixed(2) + ' mm preload spacer, G56 6061-T6 soft jaws, 4 dogbones)',
+      summary:
+        'Kurt DX6 6" (' +
+        clampAxis +
+        "-clamp, " +
+        spacerGapMm.toFixed(2) +
+        " mm preload spacer, G56 6061-T6 soft jaws, " +
+        prof.dogbones.length +
+        " dogbones)",
       setups: {
         "1": {
           setup_index: 1,
@@ -5512,7 +6490,8 @@
       spacer_top_z_mm: spacerTopZ,
       seat_z_mm: seatZ,
       bite_per_jaw_mm: bitePerJawMm,
-      dogbone_count: 4,
+      inward_relief_mm: prof.inwardReliefMaxMm,
+      dogbone_count: prof.dogbones.length,
       clearance_per_side_mm: clearSide,
     };
 
@@ -5569,7 +6548,8 @@
         spacer_gap_mm: spacerGapMm,
         spacer_top_z_mm: spacerTopZ,
         seat_z_mm: seatZ,
-        dogbone_count: 4,
+        inward_relief_mm: prof.inwardReliefMaxMm,
+        dogbone_count: prof.dogbones.length,
         clearance_per_side_mm: clearSide,
         soft_jaw_fixture: sjSummary,
         setups: [
@@ -5600,7 +6580,15 @@
               'Bolt twin 152.4 × 44.45 × 25.4 mm (6" × 1.75" × 1.00") 6061-T6 soft-jaw blanks to the Kurt DX6 carriers (SHCS heads recessed below Z -13.5 mm).',
               "Clamp a precision " + spacerGapMm.toFixed(2) + " mm steel preload spacer on the vise bed (top at Z " + spacerTopZ.toFixed(2) + " mm) between the jaws to remove screw backlash.",
               "Jog T99 OMP40-2 +10 mm above the fixed soft jaw midpoint and seed rough G56.",
-              "Press Cycle Start: G56 probes fixed jaw Z0, " + uAxis + " web, and " + clampAxis + " preload gap centerline, then mills stepped Op2 pockets (" + seatZ.toFixed(2) + " mm deep) + 4 corner dogbone reliefs.",
+              "Press Cycle Start: G56 probes fixed jaw Z0, " +
+                uAxis +
+                " web, and " +
+                clampAxis +
+                " preload gap centerline, then mills contoured Op2 pockets (" +
+                seatZ.toFixed(2) +
+                " mm deep) + " +
+                prof.dogbones.length +
+                " corner dogbone reliefs.",
             ],
           },
         ],
@@ -5616,18 +6604,12 @@
           has_op2_flip: false,
           setup_label: "G56 (" + clampAxis + "-Clamp)",
           workholding_summary: sjWorkholding.summary,
-          dogbone_count: 4,
-          dogbone_radius_mm: 2.75,
+          dogbone_count: prof.dogbones.length,
+          dogbone_radius_mm: prof.rDog,
         },
         sjSummary
       ),
-      inline_target_mesh: {
-        positions: new Float32Array(tPos),
-        normals: new Float32Array(tNrm),
-        colors: new Float32Array(tCol),
-        vertexCount: tPos.length / 3,
-        triangleCount: tPos.length / 9,
-      },
+      inline_target_mesh: inlineTargetMesh,
       output_units: "mm",
       variants: [
         buildSjVariant("chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", "Direct DiffCAM (G56 Soft Jaws)", 1.05, 0.25),
@@ -6553,7 +7535,24 @@
         // Fallback cleanly to procedural client synthesis if companion JSON is unavailable
       }
     }
-    const fb = buildFallbackSoftJawCase(parentCase);
+    let tgtPos =
+      state.parentPartCase === parentCase && state.parentTargetPositions
+        ? state.parentTargetPositions
+        : null;
+    if (!tgtPos && parentCase.target_stl_url) {
+      try {
+        const parsed = await fetchParsedStl(parentCase.target_stl_url, [0.18, 0.85, 0.64]);
+        if (parsed && parsed.positions) {
+          tgtPos = parsed.positions;
+          if (state.parentPartCase === parentCase) {
+            state.parentTargetPositions = tgtPos;
+          }
+        }
+      } catch (_err) {
+        // Continue cleanly with metadata fallback if target STL fetch fails
+      }
+    }
+    const fb = buildFallbackSoftJawCase(parentCase, tgtPos);
     state.softJawCaseCache = fb;
     return fb;
   }
@@ -6609,13 +7608,43 @@
     state.opFilterMode = "all";
     state.selectedOpKeys = new Set();
 
+    let targetMesh = null;
+    if (caseData.inline_target_mesh && caseData.inline_target_mesh.positions) {
+      targetMesh = caseData.inline_target_mesh;
+    } else if (caseData.target_stl_url) {
+      targetMesh = await fetchParsedStl(caseData.target_stl_url, [0.18, 0.85, 0.64]);
+      if (mySeq !== state.loadSeq) return;
+    }
+    if (targetMesh && targetMesh.positions) {
+      uploadBuffer(gl, renderer.shared.targetPos, targetMesh.positions, false);
+      uploadBuffer(gl, renderer.shared.targetNrm, targetMesh.normals, false);
+      state.targetCount = targetMesh.vertexCount;
+      if (!caseData.is_soft_jaw_fixture) {
+        state.parentTargetPositions = targetMesh.positions;
+      }
+    } else {
+      state.targetCount = 0;
+      if (!caseData.is_soft_jaw_fixture) {
+        state.parentTargetPositions = null;
+      }
+    }
+
+    // For arbitrary STEP/STL or multi-tool CAD parts, rasterize target STL triangles into DexelStockSim!
+    if (targetMesh && targetMesh.positions && (caseData.is_arbitrary_cad || caseData.tools_table || caseData.operations_table)) {
+      for (let i = 0; i < 3; i++) {
+        if (renderer.panes[i].dexelSim) {
+          renderer.panes[i].dexelSim.setTargetFromMesh(targetMesh);
+        }
+      }
+    }
+
     const viseMesh1 = buildKurtDx6ViseMesh(caseData, 1);
     uploadBuffer(gl, renderer.shared.vise1Pos, viseMesh1.positions, false);
     uploadBuffer(gl, renderer.shared.vise1Nrm, viseMesh1.normals, false);
     uploadBuffer(gl, renderer.shared.vise1Col, viseMesh1.colors, false);
     state.vise1Count = viseMesh1.vertexCount;
 
-    const viseMesh2 = buildKurtDx6ViseMesh(caseData, 2);
+    const viseMesh2 = buildKurtDx6ViseMesh(caseData, 2, targetMesh && targetMesh.positions);
     uploadBuffer(gl, renderer.shared.vise2Pos, viseMesh2.positions, false);
     uploadBuffer(gl, renderer.shared.vise2Nrm, viseMesh2.normals, false);
     uploadBuffer(gl, renderer.shared.vise2Col, viseMesh2.colors, false);
@@ -6673,30 +7702,6 @@
     uploadBuffer(gl, renderer.shared.toolNrm, toolMesh.normals, false);
     uploadBuffer(gl, renderer.shared.toolCol, toolMesh.colors, false);
     state.toolCount = toolMesh.vertexCount;
-
-    let targetMesh = null;
-    if (caseData.inline_target_mesh && caseData.inline_target_mesh.positions) {
-      targetMesh = caseData.inline_target_mesh;
-    } else if (caseData.target_stl_url) {
-      targetMesh = await fetchParsedStl(caseData.target_stl_url, [0.18, 0.85, 0.64]);
-      if (mySeq !== state.loadSeq) return;
-    }
-    if (targetMesh && targetMesh.positions) {
-      uploadBuffer(gl, renderer.shared.targetPos, targetMesh.positions, false);
-      uploadBuffer(gl, renderer.shared.targetNrm, targetMesh.normals, false);
-      state.targetCount = targetMesh.vertexCount;
-    } else {
-      state.targetCount = 0;
-    }
-
-    // For arbitrary STEP/STL or multi-tool CAD parts, rasterize target STL triangles into DexelStockSim!
-    if (targetMesh && targetMesh.positions && (caseData.is_arbitrary_cad || caseData.tools_table || caseData.operations_table)) {
-      for (let i = 0; i < 3; i++) {
-        if (renderer.panes[i].dexelSim) {
-          renderer.panes[i].dexelSim.setTargetFromMesh(targetMesh);
-        }
-      }
-    }
 
     const cx = 0.5 * (caseData.stock_min_mm[0] + caseData.stock_max_mm[0]);
     const cy = 0.5 * (caseData.stock_min_mm[1] + caseData.stock_max_mm[1]);
@@ -6773,6 +7778,7 @@
       state.activeFixtureMode = "part";
       state.parentPartCase = caseData;
       state.parentPartCaseUrl = caseJsonUrl;
+      state.parentTargetPositions = null;
       state.softJawCaseCache = null;
       await applyCaseDataToViewer(caseData, caseJsonUrl, preferredVariantId, mySeq);
     } catch (err) {
@@ -9266,7 +10272,8 @@
           state.currentVariant = null;
           state.parentPartCase = null;
           state.parentPartCaseUrl = "";
-          state.softJawCaseCache = {};
+          state.parentTargetPositions = null;
+          state.softJawCaseCache = null;
           state.activeFixtureMode = "part";
           syncDeleteButtonUi();
         }
@@ -10505,6 +11512,7 @@
       parseStockInputsToMm,
       isDeletableCustomCase,
       caseHasCompanionSoftJaws,
+      computeContouredSoftJawProfile,
       buildFallbackSoftJawCase,
     };
   }

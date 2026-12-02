@@ -1503,6 +1503,31 @@ def test_soft_jaw_companion_fixture_toolpath_and_cleanup(tmp_path: Path) -> None
         for u, v in directed_edges:
             assert (v, u) in directed_edges
 
+    res_m9 = execute_tamp_pipeline(
+        EXAMPLE_PARTS_DIR / "Titan-M9.step",
+        part_id="titan-m9-sj",
+        title="TITAN-9M Contoured Jaws",
+        unit_system="inches",
+        setup_mode="dual_op1_op2",
+        opt_iters_per_op=2,
+    )
+    sj_m9 = res_m9.soft_jaw_result
+    assert sj_m9 is not None
+    assert sj_m9.safety_pass is True
+    assert sj_m9.gouge_volume_mm3 <= 8.0
+    assert sj_m9.cad_metadata["inward_relief_mm"] >= 0.5
+
+    ys_m9 = sj_m9.features.ys_mm
+    p_mask_pos = (
+        (sj_m9.features.z_target_grid_mm < -0.5)
+        & sj_m9.features.stock_mask_2d
+        & (ys_m9[None, :] > 0.0)
+    )
+    occ_cols = np.where(np.any(p_mask_pos, axis=1))[0]
+    assert len(occ_cols) >= 10
+    col_max_y = [float(ys_m9[np.where(p_mask_pos[ix])[0][-1]]) for ix in occ_cols]
+    assert max(col_max_y) - min(col_max_y) >= 3.0
+
 
 
 

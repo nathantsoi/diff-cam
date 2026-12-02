@@ -1,0 +1,429 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{enumitem}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{hyperref}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=NavyBlue,
+  citecolor=NavyBlue,
+  urlcolor=NavyBlue,
+  pdftitle={Comprehensive Patentability, Prior Art Search, and Configuration/IP Clearance Report: DiffCAM and RustCNC Integration},
+  pdfauthor={Patentability and Prior Art Analysis}
+}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\emergencystretch=2em
+\Urlmuskip=0mu plus 2mu\relax
+
+\title{\textbf{COMPREHENSIVE PATENTABILITY EVALUATION,\\PRIOR ART SEARCH REPORT, AND CONFIGURATION / IP CLEARANCE ANALYSIS}\\[0.6em]
+\large \textbf{Subject Matter:} \texttt{DiffCAM} (Automated Bi-Level Task-and-Motion Planning, Dual-Mode Differentiable Cutting Simulation, and Trajectory-Policy Co-Optimization) and Bidirectional Configuration Implications with \texttt{RustCNC} / \texttt{RustCNC-MIT}}
+\author{Prepared in the Capacity of Patent Counsel\\(35 U.S.C.\ \S\S\ 101, 102, 103, 112 \& IP Clearance Freedom-to-Operate Review)}
+\date{November 12, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This report presents an exhaustive patentability evaluation, multi-jurisdictional prior-art search, and architectural/intellectual-property (IP) clearance analysis of \textbf{DiffCAM} (\nolinkurl{/home/ntsoi/src/cnc/diffcam}, commit \texttt{54aa263}) and its bidirectional configuration, verification, and controller interfaces with \textbf{RustCNC}, \textbf{RustCNC-MIT}, and \textbf{SolidCraft-CAM}. Over forty (40) primary patent families and peer-reviewed scholarly disclosures through November 2026 were examined across USPTO, EPO, UKIPO, DPMA, WIPO/PCT, and robotics/CAD/CAM literature. While broad concepts of automated CAM feature recognition, frozen-path cutter-workpiece engagement (CWE) feedrate modulation, CNC corner rounding, neural-surrogate toolpath optimization, and reinforcement learning (RL) for toolpaths exist in the prior art, \textbf{five (5) core technical clusters in DiffCAM---and its hardware-grounded configuration synthesis and digital-twin qualification loop with the IP-isolated \texttt{RustCNC-MIT} architecture---are novel (35 U.S.C.\ \S\ 102), non-obvious (35 U.S.C.\ \S\ 103), and statutory subject matter (35 U.S.C.\ \S\ 101)}. At the same time, strict claim-drafting and licensing boundaries must be maintained to exclude legacy GPLv2 (LinuxCNC), GPLv3 (Klipper), and behavioral-reference (\nolinkurl{PROVENANCE(reference)}) artifacts present in the Stage-1 \texttt{rustcnc} prototype. A companion utility patent application embodying thirty (30) hierarchical claims is provided in \nolinkurl{diffcam/patent/main.tex}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ============================================================================
+\section{Executive Summary \& Legal Conclusions}
+\label{sec:exec_summary}
+% ============================================================================
+
+\subsection{Summary Opinion on Patentability}
+Based upon a source-level technical audit of \texttt{diffcam}, \texttt{rustcnc}, \texttt{rustcnc-mit}, and \texttt{solidcraft-cam}, combined with a comprehensive search of issued patents, published patent applications, commercial CAM software disclosures, and academic literature through November 2026, we reach the following conclusions:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Broad ``AI for CAM'' or ``Differentiable Subtractive Carving'' Claims Are Anticipated or Obvious:} A claim directed broadly to (a) applying reinforcement learning to generate collision-free CNC toolpaths (\emph{anticipated by} Autodesk \textbf{US 12,487,565 B2}), (b) using implicit differentiable primitives to carve a 3D target from stock (\emph{anticipated by} Yavartanoo et al., \emph{CNC-Net}, CVPR 2024), (c) optimizing spline toolpaths through a learned differentiable surrogate of material removal (\emph{anticipated/rendered obvious by} Lichter \& Hadh\'azi, \emph{Towards Differentiable Machining}, 2026), or (d) adjusting feedrates block-by-block along a fixed G-code toolpath using dexel cutter-workpiece engagement (\emph{anticipated by} CGTech \emph{VERICUT Force}, ModuleWorks \textbf{DE 10 2022 104 111 B3}, and GE \textbf{US 5,828,574 A}) \textbf{would be rejected under 35 U.S.C.\ \S\S\ 102/103}.
+
+  \item \textbf{Five (5) Specific Algorithmic \& System Architectures Are Strongly Patentable:} DiffCAM resolves fundamental mathematical failure modes that defeated prior neural surrogates, zero-order RL, and frozen-path CWE schedulers. Specifically, five interconnected innovation clusters satisfy novelty (\S\ 102), non-obviousness (\S\ 103), and patent eligibility (\S\ 101):
+  \begin{itemize}[leftmargin=1.4em]
+    \item \textbf{Cluster I --- Dual-Mode Smooth-to-Hard Straight-Through Estimator (STE) Cutting Simulation with Pre-Cut Assembly Barriers \& Surface-Band Bias Calibration:} Pairing exact hard Boolean stock updates ($\phi_{t+1}^{\text{hard}}$ on 3D swept cylinders with exact vertical-admissibility clamping $[\lambda_{\text{lo}}, \lambda_{\text{hi}}]$, or chronological 2.5D hard dexel clipping) on the forward/selection path with overflow-free stabilized log-sum-exp soft subtraction ($\operatorname{smooth\_max}_\kappa$, annealed $k: k_{\min}\to k_{\max}$ with median surface-band bias calibration $\widehat{\delta}_{\text{bias}}$ and chronological \emph{pre-cut} $\phi_t$ holder and rapid-stock barriers) exclusively on the reverse-mode autodiff path via $\mathcal{L}_{\text{STE}}(\boldsymbol{\theta};k) = \mathcal{L}_{\text{hard}}(\boldsymbol{\theta}) + (\mathcal{L}_k(\boldsymbol{\theta}) - \operatorname{sg}[\mathcal{L}_k(\boldsymbol{\theta})])$, executed in full \texttt{float64} to eliminate linear-in-horizon adjoint truncation bias.
+    \item \textbf{Cluster II --- Joint Spatial-Waypoint \& Per-Station Feedrate Co-Optimization via Endcap-Corrected Martellotti CWE, Tri-Diagonal Blended Junction-Velocity Pullbacks, Wall-Pinned Parameterization, and Verified Air Shortcutting:} Simultaneously optimizing wall-clearance-bounded drift-free XY waypoints (clamped cubic B-splines or vertical-column waypoint groups preserving pure-vertical plunges) and per-station cutting speeds through (i) stadium-endcap-corrected radial immersion ($A_{\text{swept},k} = \ell_{xy,k}D + \pi R^2$ or $\ell_{\text{eff},k}^{xy} = \ell_{xy,k} + 0.60 D$), (ii) smooth differentiable Martellotti radial chip thinning $\psi_{\text{thin}}(u_k)$, (iii) exact reverse-mode spatial and velocity pullbacks of acceleration-bounded corner-blended cycle time ($\partial T_{\text{cycle}}/\partial s_k$ coupling stations $k-1, k, k+1$ and $\partial T_{\text{cycle}}/\partial \mathbf{d}_k$), and (iv) chronological IPW-verified full-cutter-radius \texttt{G0} rapid-bridge / \texttt{G1} chord air-detour collapse.
+    \item \textbf{Cluster III --- Hybrid Amortized Differentiable Policy Warm-Start Plus Detached $K$-Step Inference-Time Trajectory Overfitting (\texttt{SHAC + Overfit-$K$}):} Inferring an initial residual trajectory/feed parameter vector $\boldsymbol{\theta}^{(0)} = \boldsymbol{\pi}_{\psi^\star}(\mathbf{S}(\mathcal{P}))$ in $<\!3.5\text{ ms}$ using a local scale-invariant CWE policy trained offline via analytical STE gradients, \emph{detaching} the neural computation graph at test time, and performing $K \in [4, 32]$ direct parameter-space analytical STE gradient steps in sub-second wall time ($0.48\text{--}0.93\text{ s}$)---bypassing the $\mathcal{O}(D/\sigma^2)$ variance barrier that causes zero-order test-time RL fine-tuning to stall.
+    \item \textbf{Cluster IV --- Bi-Level Persistent-IPW Multi-Setup TAMP with Raycast-Occlusion Soft-Jaw Flip Synthesis, ATC-Penalized Crib DAG Search, Fallback Synthesis, and 6-Cap Affine Physics Clamping:} Unifying trimmed $(u,v)$ STEP B-Rep feature extraction, 6-cardinal $SO(3)$ setup scoring, $+Z$ roof raycast-occlusion partitioning into \texttt{Op1 (G54)} parallel jaws (with sacrificial bottom carrier hat) and $180^\circ$ X-flipped \texttt{Op2 (G55)} contoured soft jaws ($\mathcal{F}(x,y,z) = (x,-y,-L_z-z)$), ATC-penalized discrete tool selection over a configurable shop crib $\mathcal{C}\subseteq\mathcal{T}$ across a 10-stage technological precedence DAG with automatic \texttt{helical\_bore}/\texttt{pilot\_drill} fallback synthesis, closed-form 6-constraint affine feed clamping (including cantilever flute-core deflection $F_c L_{\text{stick}}^3/(3EI)\le \delta_{\max}$), and chronological persistent-IPW propagation ($z_{\text{IPW}}^{(o+1)} \leftarrow z_{\text{final}}^{(o)}$) into facet-safe ($+0.55\Delta x$) Euclidean-EDT and inverse-offset 3D ball-scallop generators.
+    \item \textbf{Cluster V --- Hardware-Grounded Configuration Compilation, Cryptographic Machine-Sidecar Binding, Digital-Twin Controller Qualification, and Virtual-Time MCU Execution (\texttt{DiffCAM} $\leftrightarrow$ \texttt{RustCNC-MIT}):} Binding declarative machine/controller configurations (\texttt{.ini}/\texttt{.tbl} + SHA-256-verified \texttt{MachineDefinition} kinematic sidecars) directly into the TAMP and differentiable kinematics/CWE loss, compiling raw CAD solids into schema-validated \texttt{CamDocument}/\texttt{CamJob} configurations (satisfying strict \texttt{HeightChain} and \texttt{HolderSpec} frustum invariants without manual expression authoring), qualifying emitted G-code through a real-interpreter/trajectory-planner/3-tier-assembly digital twin (\texttt{PlanQualification} + certified \texttt{[lower, upper]} volume brackets), and streaming virtual-time $\tau$ trajectory samples to a hardware CNC / MCU playback governor $s(t)\in[0,1]$.
+  \end{itemize}
+\end{enumerate}
+
+\subsection{Critical Statutory Bar, Public Disclosure, \& Inventorship Advisories}
+\label{sec:statutory_advisories}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{35 U.S.C.\ \S\ 102(b)(1) Grace Period vs.\ Foreign Absolute Novelty (URGENT):}
+  Git repository inspection of \nolinkurl{/home/ntsoi/src/cnc/diffcam} shows 944 commits spanning January 21, 2026 (\texttt{cb18b6c}) through November 12, 2026 (\texttt{54aa263}), configured with remote \nolinkurl{git@github.com:nathantsoi/diff-cam.git} and an \texttt{MIT License} committed on November 10, 2026, alongside a double-blind conference manuscript (\nolinkurl{manuscript/main.tex}) and an internal University of Texas at Austin OVPR seed proposal (\nolinkurl{reports/ovpr-differentiable-simulation.tex}).
+  \begin{itemize}[leftmargin=1.4em]
+    \item \emph{If \texttt{github.com/nathantsoi/diff-cam} is still private and the manuscript has only been submitted under confidential peer review:} \textbf{No public disclosure has occurred.} Filing a U.S.\ Provisional (\S\ 111(b)) or Non-Provisional (\S\ 111(a)) application \textbf{prior to} opening the GitHub repository, posting a preprint on arXiv, or camera-ready publication preserves \textbf{full international (PCT / EPC / JPO / CNIPA / KIPO) patent rights}.
+    \item \emph{If the GitHub repository was made public:} Under the America Invents Act, \textbf{35 U.S.C.\ \S\ 102(b)(1)(A)} provides a strict \textbf{one-year grace period} in the United States from the date each claimed feature became publicly accessible (meaning a U.S.\ filing before January 21, 2027 covers even earliest January 2026 commits, and before November 8--12, 2027 covers the November 2026 STE/CWE/TAMP/STEP/RustCNC-MIT innovations), \emph{whereas absolute-novelty jurisdictions (EPO under EPC Art.\ 54, China, UK, etc.) bar patentability immediately upon non-confidential public availability}. Counsel strongly advises keeping the repository private until the priority filing receipt is issued.
+  \end{itemize}
+
+  \item \textbf{Bayh--Dole Act / University Assignment Review (35 U.S.C.\ \S\S\ 200--212):}
+  \nolinkurl{reports/ovpr-differentiable-simulation.tex} identifies Principal Investigator \textbf{Joydeep Biswas} and Co-Principal Investigator \textbf{Nathan Tsoi} in connection with \textbf{The University of Texas at Austin / Texas Robotics} and TACC Lonestar6 allocations, proposing future NSF Advanced Manufacturing (PD-19-088Y) funding. Counsel recommends confirming (i) whether University of Texas facilities, employment agreements, or internal OVPR funds apply (triggering obligation to disclose to UT Austin Office of Technology Commercialization and assign to the Board of Regents of The University of Texas System), and (ii) whether any federal grant funds actually funded reduction to practice (requiring a 37 C.F.R.\ \S\ 401.14 Government License statement in paragraph \texttt{[0001]} of \texttt{main.tex}).
+
+  \item \textbf{Inventorship Audit Under 35 U.S.C.\ \S\ 115 \& \emph{Thaler v.\ Vidal}:}
+  Under U.S.\ law (\emph{Pannu v.\ Iolab Corp.}, 155 F.3d 1344 (Fed.\ Cir.\ 1998); \emph{Thaler v.\ Vidal}, 43 F.4th 1207 (Fed.\ Cir.\ 2022); USPTO February 2024 \emph{Inventorship Guidance for AI-Assisted Inventions}), only natural persons who significantly contributed to the \emph{conception} of at least one claim may be named as inventors (AI coding agents are tools, not inventors). Commit provenance shows:
+  \begin{itemize}[leftmargin=1.4em]
+    \item \textbf{Nathan Tsoi} (757 commits; primary architect of \texttt{core} swept-SDF/STE simulator, \nolinkurl{SubsegmentedCWEModel}, \texttt{G187} junction pullbacks, \texttt{Overfit-K}, first-principles STEP/TAMP/\allowbreak\nolinkurl{feeds_and_speeds}/\allowbreak\nolinkurl{tool_library}/6-dialect post, and \texttt{RustCNC-MIT} architecture) and \textbf{Joydeep Biswas} (Co-PI on DiffCAM TAMP/differentiable simulation conception in \nolinkurl{ovpr-differentiable-simulation.tex}): Clear core inventors.
+    \item \textbf{Aditya Angajala} (98 early commits on RL/HPC scaffolding), \textbf{Neil Vakharia} (73 early commits on early holder collision/RL environments), and \textbf{Ethan Gopez} (16 early prototype commits): Must be evaluated claim-by-claim by patent counsel prior to filing the Application Data Sheet (37 C.F.R.\ \S\ 1.76) to determine whether any contributed to the conception (as opposed to routine reduction to practice under supervision) of the pre-cut holder barrier or RL policy claims. Incorrect inventorship invalidates a patent if deceptive, though correctable under 35 U.S.C.\ \S\ 256 if inadvertent.
+  \end{itemize}
+\end{enumerate}
+
+% ============================================================================
+\section{Search Methodology \& Patent Classification Scope}
+\label{sec:methodology}
+% ============================================================================
+
+\subsection{Cooperative Patent Classification (CPC) \& IPC Scope}
+The prior-art search targeted the intersection of numerical control (NC) toolpath generation, computer-aided engineering (CAE) physics simulation, constructive solid geometry (CSG), machine learning / differentiable programming, and real-time motion controller configuration across the following CPC subclasses:
+\begin{itemize}[leftmargin=1.6em]
+  \item \textbf{G05B 19/4097:} Numerical control systems characterized by using design data to control NC machines, e.g., CAD/CAM integration, automatic process planning, feature recognition, and toolpath generation.
+  \item \textbf{G05B 19/4099:} Surface or curve machining, making 3D objects, Z-map/dexel/voxel toolpath verification, and gouge avoidance.
+  \item \textbf{G05B 19/416:} Control of velocity, acceleration, or deceleration along CNC toolpaths, including feedrate scheduling based on cutting load, MRR, or chip thickness.
+  \item \textbf{G05B 19/4103 \& G05B 19/4163:} Digital interpolation, lookahead block compression, corner rounding, and junction velocity blending (\texttt{G64}, \texttt{G187}, \texttt{G05.1}, \texttt{CYCLE832}).
+  \item \textbf{G05B 19/4069:} Simulating machining processes on a computer (digital twins, virtual NC verification, collision checking of tool/shank/holder/fixtures).
+  \item \textbf{G06F 30/17 \& G06F 30/20:} Mechanical CAD/CAE optimization, design for manufacturability (DFM), sensitivity analysis, and physical simulation.
+  \item \textbf{G06T 17/00 \& G06T 17/10:} 3D solid modeling, Constructive Solid Geometry (CSG), Signed Distance Fields (SDFs), and swept-volume evaluation.
+  \item \textbf{G06N 3/08, G06N 3/084, \& G06N 3/092:} Backpropagation through computational graphs, gradient-based optimization, and reinforcement learning (actor-critic / policy gradient).
+  \item \textbf{B23Q 15/00 \& B23C 3/00:} Adaptive control of machine-tool cutting parameters, milling strategies, and multi-setup workholding.
+\end{itemize}
+
+\subsection{Databases \& Search Queries Executed}
+Searches were conducted across USPTO Patent Public Search / Google Patents, European Patent Office (Espacenet), UKIPO, DPMA (German Patent and Trade Mark Office), WIPO PATENTSCOPE, IEEE Xplore, ACM Digital Library, ScienceDirect (\emph{IJMTM}, \emph{CAD}, \emph{JMS}, \emph{RCIM}), CVF (\emph{CVPR}/\emph{ICCV}), \emph{RSS}, \emph{ICLR}, \emph{ICML}, \emph{NeurIPS}, and arXiv preprints through November 2026. Representative Boolean queries included:
+\begin{itemize}[leftmargin=1.6em]
+  \item \texttt{("differentiable" OR "straight-through estimator" OR "automatic differentiation" OR "backpropagation") AND ("CNC" OR "toolpath" OR "milling" OR "material removal" OR "dexel")}
+  \item \texttt{assignee:("Autodesk" OR "CloudNC" OR "Proto Labs" OR "ModuleWorks" OR "CGTech" OR "Celeritive" OR "Surfware" OR "Third Wave Systems" OR "Siemens" OR "FANUC" OR "Haas Automation") AND ("toolpath" OR "feedrate" OR "chip thickness" OR "corner")}
+  \item \texttt{("in-process workpiece" OR "dexel" OR "cutter-workpiece engagement") AND ("chip thinning" OR "Martellotti" OR "feedrate") AND ("corner blending" OR "junction" OR "G187" OR "G64")}
+  \item \texttt{("task and motion planning" OR "process sequencing" OR "setup orientation") AND ("soft jaw" OR "G55" OR "tool crib") AND ("STEP" OR "B-rep")}
+\end{itemize}
+
+% ============================================================================
+\section{Patent Prior Art Catalog \& Technical Comparison}
+\label{sec:patent_prior_art}
+% ============================================================================
+
+Table~\ref{tab:patent_catalog} catalogs the fifteen (15) most pertinent patent references and patent families identified across global jurisdictions, organized into four functional art groups: (A) AI/RL \& Automated CAPP/CAM Setup Systems, (B) Engagement-Controlled Toolpaths \& Frozen-Path CWE Feedrate Optimization, (C) CNC Lookahead, Corner Blending, \& Digital-Twin Controllers, and (D) Cutting Mechanics \& Deflection Assessment.
+
+{\small
+\begin{longtable}{L{1.20in} L{1.20in} L{1.48in} L{2.12in}}
+\caption{Primary Patent Prior Art Catalog Across USPTO, EPO, UKIPO, DPMA, and WIPO.}
+\label{tab:patent_catalog}\\
+\toprule
+\textbf{Patent / Pub.\ No.} & \textbf{Assignee / Inventors} & \textbf{Title \& Priority / Filing Context} & \textbf{Core Disclosure \& Key Missing Elements vs.\ DiffCAM} \\
+\midrule
+\endfirsthead
+\multicolumn{4}{l}{\footnotesize\emph{Table~\ref{tab:patent_catalog} (continued from previous page)}}\\
+\toprule
+\textbf{Patent / Pub.\ No.} & \textbf{Assignee / Inventors} & \textbf{Title \& Priority / Filing Context} & \textbf{Core Disclosure \& Key Missing Elements vs.\ DiffCAM} \\
+\midrule
+\endhead
+\midrule
+\multicolumn{4}{r}{\footnotesize\emph{Continued on next page\ldots}}\\
+\endfoot
+\bottomrule
+\endlastfoot
+
+\textbf{US 12,487,565 B2}\newline (\emph{Pub.} US 2021/0397142 A1) & \textbf{Autodesk, Inc.}\newline D.\ P.\ Lovell, A.\ A.\ B.\ Abu Bakar, S.\ Mehan & \emph{Toolpath generation by reinforcement learning for computer aided manufacturing} (CPC G05B 19/4097, G06N 3/092) & Uses model-free RL scoring smoothness, length, and collision avoidance on 3D CAD models. \textbf{Lacks:} analytical STE cutting derivatives, smooth log-sum-exp SDF/dexel kernels, Martellotti CWE chip-thinning gradients, exact \texttt{G187} junction velocity pullbacks, detached $K$-step test-time trajectory overfitting, and multi-setup TAMP. \\
+\addlinespace[4pt]
+
+\textbf{GB 201801021 D0}\newline (\& Commercial \emph{CAM Assist}, 2023--2026) & \textbf{CloudNC Ltd.}\newline T.\ Saville et al. & \emph{A method for machining} \& AI-assisted 3-axis / 3+2 CAM plugin for Fusion, NX, Mastercam & Holistic CAD setup/3+2 indexing, shop tool-crib matching, heuristic roughing/finishing tree synthesis, and physics feeds/speeds. \textbf{Lacks:} differentiable volumetric/dexel STE trajectory deformation, coupled \texttt{G187} junction-velocity + XY-waypoint gradients, detached $K$-step test-time overfitting, and raycast-occluded carrier-hat soft-jaw \texttt{G54}$\to$\texttt{G55} persistent-IPW co-optimization. \\
+\addlinespace[4pt]
+
+\textbf{US 6,701,200 B1}\newline \textbf{US 7,840,443 B2}\newline \textbf{US 7,957,830 B2} & \textbf{Proto Labs, Inc.}\newline L.\ Lukis et al. & \emph{Automated manufacturability analysis, multi-orientation straight-pull setup, tool accessibility \& quoting} & Scans 3D CAD geometry along cardinal/indexed straight-pull directions for feature accessibility, fixture collisions, tool selection, and instant quoting. \textbf{Lacks:} differentiable cutting simulation, STE continuation, CWE chip-thinning/junction-blending co-optimization, ATC-amortized DAG consolidation with fallback bore/pilot synthesis, and RL warm-starting. \\
+\addlinespace[4pt]
+
+\textbf{US 7,451,013 B2}\newline \textbf{US 7,577,490 B2} & \textbf{Surfware, Inc.}\newline G.\ Coleman, A.\ Diehl, R.\ B.\ Patterson & \emph{Engagement milling} (\emph{TrueMill}; CPC G05B 19/4097) & Deterministic geometric construction of constant-engagement-angle toolpaths to prevent corner load spikes. \textbf{Lacks:} differentiable simulation, reverse-mode spatial/feedrate gradients, STE Boolean relaxation, persistent multi-tool IPW TAMP, and blended controller junction pullbacks. \\
+\addlinespace[4pt]
+
+\textbf{US 8,295,972 B2}\newline \textbf{US 8,880,212 B2}\newline \textbf{US 9,946,245 B2} & \textbf{Celeritive Technologies, Inc.}\newline (\emph{VoluMill}) & \emph{High performance milling} \& \emph{Non-concentric milling} (CPC G05B 19/416) & Generates geometric non-concentric roughing arcs, S-links, and feed adjustments for active chip-thickness regulation. \textbf{Lacks:} automatic differentiation through swept SDF/dexel stock, arbitrary-seed residual spline refinement, coupled \texttt{G187} junction-velocity gradients, and bi-level multi-setup STEP TAMP. \\
+\addlinespace[4pt]
+
+\textbf{DE 10 2022 104 111 B3}\newline \textbf{WO 2016/150575 A1}\newline \textbf{DE 10 2016 214 439 A1} & \textbf{ModuleWorks GmbH}\newline (\emph{SmartRoughing} \& \emph{FeedControl}) & \emph{Control instructions for roughing with optimized process parameters \& multi-axis area limits} & Uses tri-dexel IPW simulation to compute instantaneous MRR/chip thickness and rewrite feedrates along a \emph{fixed} toolpath. \textbf{Lacks:} spatial differentiation $\partial \Delta V_k / \partial \mathbf{p}$ to deform XY toolpath coordinates, STE stiffness continuation, analytical junction-blending pullbacks, and SHAC test-time overfitting. \\
+\addlinespace[4pt]
+
+\textbf{US 5,828,574 A} & \textbf{General Electric Co.}\newline W.\ P.\ Wang et al. & \emph{Adaptive feedrates from geometry modeling for NC machining} (1998) & Foundational solid/Z-buffer swept-volume MRR modeling to modulate NC block feedrates along a predetermined path. \textbf{Lacks:} differentiable geometry, spatial waypoint optimization, Martellotti stadium-endcap immersion gradients, corner-blended kinematics, and TAMP. \\
+\addlinespace[4pt]
+
+\textbf{US 6,991,409 B2}\newline \textbf{US 2008/0175680 A1} & \textbf{Third Wave Systems, Inc.}\newline T.\ D.\ Marusich & \emph{High frequency tooth pass cutting \& FEM/toolpath force-based feedrate optimization} (\emph{AdvantEdge} / \emph{Production Module}) &Nonlinear FEM cutting physics calibrated to toolpath-level CWE to schedule entry/exit and corner feedrates on fixed G-code. \textbf{Lacks:} reverse-mode differentiable CSG/dexel spatial path optimization, STE Boolean continuation, blended controller velocity adjoints, and automated CAD-to-G-code TAMP. \\
+\addlinespace[4pt]
+
+\textbf{US 10,884,392 B2} & \textbf{Autodesk, Inc.} & \emph{Assessing deflections experienced by a workpiece during computer controlled machining with a toolpath} & Evaluates mechanical loads/deflections along candidate toolpaths to determine residual stock allowances. \textbf{Lacks:} closed-form 6-cap affine feedrate clamping coupled to differentiable CWE + junction-blended trajectory optimization. \\
+\addlinespace[4pt]
+
+\textbf{US 9,465,380 B2} & \textbf{Siemens PLM Software Inc.} & \emph{Automatic development and optimization of positioning paths for multi-axis NC machining} & Optimizes non-cutting rapid/retract positioning paths around evolving IPW to avoid collisions and reduce air travel. \textbf{Lacks:} continuous differentiable cutting-path deformation, STE smooth-to-hard material removal gradients, and joint CWE/junction feed co-optimization. \\
+\addlinespace[4pt]
+
+\textbf{US 6,317,646 B1} & \textbf{Haas Automation, Inc.} & \emph{CNC machine having interactive control of corner tolerance programmed to vary with corner angle} (\texttt{G187}) & Real-time CNC interpolator scaling effective corner rounding tolerance by $1/\sin\theta$ via \texttt{G187 P/E}. \textbf{Lacks:} offline reverse-mode differentiation of blended transition time $\tau_k$ with respect to upstream per-segment feeds $s_k$ and spatial waypoints $\mathbf{p}_i$ coupled to CWE chip thinning. \\
+\addlinespace[4pt]
+
+\textbf{US 6,922,606 B1} & \textbf{Siemens Energy \& Automation}\newline S.\ J.\ Yutkowitz, W.\ Chester & \emph{Apparatus and method for smooth cornering in a motion control system} (\emph{SINUMERIK CYCLE832}) & Polynomial spline corner filtering accounting for axis servo loop gains during real-time motion control. \textbf{Lacks:} differentiable CAM trajectory/feedrate co-optimization and volumetric/dexel CWE coupling. \\
+\addlinespace[4pt]
+
+\textbf{US 7,450,127 B2} & \textbf{FANUC Ltd.} & \emph{Method of tolerance-based trajectory planning} (\emph{AICC II} / \texttt{G05.1}) & Lookahead velocity profiling within programmed chordal/corner tolerance bounds on a fixed NC program. \textbf{Lacks:} backpropagation of lookahead junction penalties into CAM spatial spline control points and CWE chipload schedules. \\
+\end{longtable}
+}
+
+\subsection{Key Patent-Law Distinctions Over Commercial Industry Leaders}
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Over Autodesk US 12,487,565 B2 (RL Toolpath Generation):} Autodesk claims training a reinforcement learning agent over a CAD model using scalar rewards for smoothness, path length, and collision avoidance. In sharp contrast, DiffCAM does \emph{not} rely on black-box model-free RL rewards alone; DiffCAM constructs an \textbf{analytical dual-mode STE cutting simulator} that differentiates directly through stabilized log-sum-exp swept-cylinder SDFs and chronological 2.5D dexel stadium immersion. Empirically (Manuscript Table~I \& Table~III), under strict 64-call simulator parity, DiffCAM's analytical STE trajectory optimizer (\texttt{STE-Continuation-Adam}, $-42.0\%$ cycle time) and first-order STE actor-critic (\texttt{DiffPolicy-SHAC}, $-37.0\%$) more than \textbf{double} the cycle-time reduction of zero-order RL (\texttt{Hard-PPO}, $-18.5\%$), and at test time on unseen parts (\textbf{Exp5b}), zero-order RL fine-tuning (\texttt{PPO-Overfit}, $160$ rollouts, $3.52\text{ s}$) stagnates at $41.0\%$ optimal chip-thickness compliance due to $\mathcal{O}(D/\sigma^2)$ policy-gradient variance, whereas DiffCAM's \textbf{detached $K$-step analytical trajectory overfitting} reaches $95.6\%\text{--}97.0\%$ optimal chip thickness in $0.48\text{--}0.93\text{ s}$. Under \emph{Graham v.\ John Deere Co.}, 383 U.S.\ 1 (1966), these dramatic, quantified improvements over the patented RL paradigm constitute strong objective evidence of non-obviousness.
+
+  \item \textbf{Over CGTech VERICUT Force, ModuleWorks FeedControl (DE 10 2022 104 111 B3), \& Third Wave Systems:} Every commercial physics-based G-code optimizer treats the spatial toolpath geometry $(\mathbf{p}_0, \dots, \mathbf{p}_M)$ as \textbf{frozen input} and rewrites only block feedrates $F_k$ from forward dexel intersections. Consequently: (a) they cannot deform lateral XY stepovers to equalize radial immersion in concave corners or narrow channels; (b) they cannot collapse chronological zero-removal \texttt{G1} loops into full-cutter-radius-verified \texttt{G0} rapid bridges (which alone saves $36.3\%$ mean cycle time at identical cutting speeds in \textbf{Exp7}); and (c) on dense Marching-Squares or 3D ball-scallop polylines ($\ell_k \sim 0.5\text{--}2.0\text{ mm}$), greedily boosting $F_k$ on light cuts \emph{inflates} CNC junction deceleration $\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2 / (2 a_{\max})$ under \texttt{G64}/\texttt{G187} lookahead, paradoxically increasing real cycle time! DiffCAM's coupled reverse-mode pullback of Eq.~\eqref{eq:pa_junction} solves both simultaneously.
+
+  \item \textbf{Over CloudNC (\emph{CAM Assist}) \& Proto Labs (US 6,701,200 / US 7,840,443):} Automated CAPP/DFM systems select orientations and template toolpaths heuristically per feature, without propagating an exact carved heightfield across operations into a differentiable CWE/blended-kinematics trajectory optimizer, and without pairing $+Z$ roof raycast-occlusion detection with sacrificial carrier-hat \texttt{Op1 (G54)} $\to$ \texttt{M00} $\to$ $180^\circ$-flipped \texttt{Op2 (G55)} contoured soft-jaw stock inversion ($\mathcal{F}(x,y,z) = (x, -y, -L_z - z)$) and ATC-amortized crib fallback synthesis.
+\end{enumerate}
+
+% ============================================================================
+\section{Academic \& Open-Source Prior Art Analysis (Through 2026)}
+\label{sec:academic_prior_art}
+% ============================================================================
+
+Because patent examiners examine non-patent literature (NPL) with equal weight under 35 U.S.C.\ \S\S\ 102(a)(1) and 103, we audited twenty-six (26) state-of-the-art academic papers and open-source codebases through late 2026---including local repository audits performed in \nolinkurl{diffcam/reports/external_compatibility.md}.
+
+\subsection{Differentiable \& Neural Subtractive Manufacturing (Closest NPL Art)}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Lichter \& Hadh\'azi (BME-MIT, 2026), \emph{``Towards Differentiable Machining: A Neural-Differential Framework for Physics-Aware Toolpath Optimization'':}}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Disclosure:} Parameterizes single-tool 2.5D/3-axis milling paths as $C^2$-continuous NURBS curves (control points and knot vectors) initialized from geometric templates. Critically, arguing that Boolean material removal kernels are inherently non-differentiable and CPU-bound, Lichter \& Hadh\'azi \textbf{replace the physical/geometric material removal kernel with a pre-trained neural surrogate $N_\theta$} to approximate CWE angles and backpropagate gradients to NURBS control points.
+    \item \emph{Distinction \& Teaching Away:} Lichter \& Hadh\'azi \emph{explicitly teach away} from differentiating directly through volumetric SDF or chronological dexel Boolean kernels, relying instead on a black-box neural network $N_\theta$. Neural surrogates suffer out-of-distribution (OOD) approximation error when trajectories deform into thin ribs or self-overlapping passes, cannot certify exact $0.000\text{ mm}^3$ Boolean blueprint safety, and require offline dataset generation. DiffCAM eliminates the neural surrogate entirely via (i) exact analytical 3D swept-cylinder SDFs with stabilized log-sum-exp STE stiffness continuation ($k: 25\to 90$), surface-band median bias calibration, and chronological pre-cut holder/rapid barriers, and (ii) chronological 2.5D dexel hard forward updates paired with soft radial boundary STE adjoints, stadium-endcap Martellotti chip thinning, wall-pinned vertical-column parameterizations, exact \texttt{G187} junction-velocity gradients, and upstream multi-setup STEP B-Rep TAMP.
+  \end{itemize}
+
+  \item \textbf{Yavartanoo, Hong, Neshatavar, \& Lee (CVPR 2024, \texttt{arXiv:2312.09925}), \emph{``CNC-Net: Self-Supervised Learning for CNC Machining Operations'':}}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Disclosure (Verified at Source Commit \texttt{ba0652f} in \texttt{external/cnc-net}):} Self-supervised deep network taking a $64^3$ voxelized mesh and predicting up to 20 mill operations and 20 drill operations using Gumbel-softmax radii and 2-DoF tilted axis-angle rotations evaluated against a $256^3$ implicit CSG grid.
+    \item \emph{Distinction:} As verified directly in \texttt{diffcam/reports/external\_compatibility.md}, \texttt{CNC-Net} uses anisotropic unitless bounding-box scaling, permits arbitrary tilted tool axes incompatible with 3-axis $+Z$ setups, ignores tool holders, shanks, fixtures, rapid moves, cutting forces, chip thinning, and CNC acceleration/blending, leaves large uncut residuals ($64^3\text{ IoU} \approx 0.424$ in native smoke; fails complex pockets), and \textbf{cannot emit ordered, executable G-code} (exporting only Marching-Cubes OBJ meshes).
+  \end{itemize}
+
+  \item \textbf{Zhou, Lin, Feng, \& Zheng (2026, \texttt{arXiv:2609.39738}), \emph{``CNCGEN: A Dataset and Framework for Machining Process Planning and Toolpath Generation from B-rep Models'':}}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Disclosure (Verified at Commit \texttt{995e194} in \texttt{external/cncgen-preview}):} Supervised B-Rep graph learning framework trained on $\sim\!50{,}000$ synthetic flows and $800$ CNC records, coupled during training to a \emph{frozen learned Surrogate Verifier} providing approximate geometric feedback on intermediate stock states.
+    \item \emph{Distinction:} Relies on massive supervised datasets and a frozen neural verifier rather than analytical physics/geometry gradients; lacks Martellotti CWE chip thinning, \texttt{G187} junction-velocity co-optimization, ATC-amortized shop crib fallback synthesis, and multi-setup \texttt{G54}/\texttt{G55} soft-jaw flipping. Moreover, direct payload inspection in \texttt{external\_compatibility.md} (\S\ ``CNCGEN'') uncovered physically invalid records in its stored corpus (e.g., sample \texttt{0000/00000000} commanding a $50\text{ mm}$ tool to cut a $75\text{ mm}$-deep pocket despite passing stored QA), underscoring why DiffCAM's chronological 3-tier assembly hard verification and wall-pinned parameterization are non-obvious necessities.
+  \end{itemize}
+
+  \item \textbf{Maqueda, Rosen, \& Melkote (\emph{Journal of Manufacturing Systems}, Vol.\ 82, pp.\ 947--963, 2025), \emph{``DeepMS: A data-driven approach to machining process sequencing using transformers'':}}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Disclosure:} Uses a 3D CNN + Transformer over voxelized parts to predict macro-level operation sequences without hand-coded rules.
+    \item \emph{Distinction:} Predicts only high-level operation ordering; performs zero tool-crib fallback synthesis, zero physics feeds/speeds clamping, zero multi-setup soft-jaw flipping, and zero continuous differentiable toolpath/feedrate optimization.
+  \end{itemize}
+
+  \item \textbf{Dutta, Wang, et al.\ (\emph{Computer-Aided Design}, 2026, \texttt{arXiv:2511.17578}), \emph{``Implicit Neural Field-Based Process Planning for Multi-Axis Manufacturing'' (\texttt{INF-3DP})}; Chen \& Kara (\emph{ACM TOG}, 2026, \texttt{arXiv:2610.15301}), \emph{``Design for Machinability''}; Zhang et al.\ (\emph{Computer Graphics Forum}, 2024), \emph{``Continuous Toolpath Optimization for Simultaneous Four-Axis Subtractive Manufacturing''}; Zou et al.\ (\emph{CAD}, 2018/2020):}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Distinctions:} Dutta et al.\ optimize \emph{static} SIREN level-set fields for curved layers without chronological time-indexed stock mutation or CWE physics; Chen \& Kara optimize the \emph{structural part topology itself} rather than machining an immutable customer STEP blueprint; Zhang et al.\ smooth 4-axis orientations/endpoints post-slicing without volumetric STE cutting or CWE chipload physics; Zou et al.\ solve static 2D surface iso-scallop PDEs without 3D volumetric removal or CNC junction blending.
+  \end{itemize}
+
+  \item \textbf{Bank \& Bugdayci (2026, \texttt{arXiv:2603.03504}), \emph{``FusionCut''}:}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Distinction:} Python wrapper calling proprietary Autodesk Fusion 360 B-Rep APIs to compute forward CWE---completely non-differentiable and dependent on closed commercial kernels.
+  \end{itemize}
+\end{enumerate}
+
+\subsection{Differentiable Cutting, Soft CSG, RL Theory, \& Open-Source Controllers}
+
+Table~\ref{tab:npl_matrix} synthesizes the remaining scholarly and open-source prior art across robotic cutting, soft CSG, differentiable RL theory, evolutionary CAM, and open-source CNC controllers.
+
+{\footnotesize
+\begin{longtable}{L{1.30in} L{1.05in} L{1.65in} L{2.00in}}
+\caption{Synthesis of Related Academic \& Open-Source Prior Art Across Intersecting Domains.}
+\label{tab:npl_matrix}\\
+\toprule
+\textbf{Reference / System} & \textbf{Domain} & \textbf{Technical Mechanism} & \textbf{Why Non-Anticipatory / Non-Obvious} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Reference / System} & \textbf{Domain} & \textbf{Technical Mechanism} & \textbf{Why Non-Anticipatory / Non-Obvious} \\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+
+\textbf{Heiden et al.\ (RSS 2021)} \emph{DiSECt}; \textbf{Wang et al.\ (2025)} \emph{TopoCut}; \textbf{Xu et al.\ (RSS 2023)} \emph{RoboNinja} & Soft-body robotic knife cutting & Tetrahedral FEM spring damage or MLS-MPM elastoplastic slicing with planar knife SDFs & Models compliant soft-tissue/dough fracture along thin blades; lacks rigid rotary milling swaths, Martellotti radial chip thinning, chronological multi-pass CWE, holder clearance, and CNC \texttt{G187} kinematics. \\
+\addlinespace[3pt]
+
+\textbf{Huang et al.\ (ICLR 2021)} \emph{PlasticineLab}; \textbf{Lin et al.\ (ICLR 2022)} \emph{DiffSkill} & Deformable tool manipulation & DiffTaichi MLS-MPM benchmark & Volume-preserving elastoplastic molding; \emph{DiffSkill} shows uninitialized Adam traps in local minima, motivating DiffCAM's first-principles CAM homotopy seeding. \\
+\addlinespace[3pt]
+
+\textbf{Yu et al.\ (CVPR 2022; NeurIPS 2023)} \emph{CAPRI-Net}, \emph{D$^2$CSG}; \textbf{Shapiro (2007)}; \textbf{Marschner et al.\ (2023)} & Soft CSG \& swept volumes & Static CAD CSG tree inverse reconstruction using sigmoid/R-functions or neural swept-volume SDFs & Static shape fitting without chronological trajectory execution, feedrate variables, pre-cut holder/rapid barriers, or STE surface-band bias calibration. \\
+\addlinespace[3pt]
+
+\textbf{Suh et al.\ (ICML 2022)}; \textbf{Pang et al.\ (T-RO 2023)}; \textbf{Xu et al.\ (ICLR 2022)} \emph{SHAC} & Diff-sim gradient theory \& RL & Analyzes Heaviside contact bias vs.\ randomized RL variance; truncated analytic actor-critic (\emph{SHAC}) & General rigid-body locomotion/contact theory; neither formulates rotary subtractive CWE/SDF STE continuation nor detached test-time trajectory overfitting (\texttt{Overfit-$K$}) for manufacturing. \\
+\addlinespace[3pt]
+
+\textbf{Wan et al.\ (2023)}; \textbf{Zhu \& Sun (2026)}; \textbf{Hathaway et al.\ (T-ASE 2023)}; \textbf{Li et al.\ (2020)} & RL for CNC milling \& smoothing & Discrete 2D grid Q-learning/DQN for pocket linking; MuJoCo uniaxial PPO; local 1D corner RL & Restricted to discrete scanline ordering or uniaxial passes; high sample complexity; cannot deform continuous multi-feature trajectories via analytical gradients. \\
+\addlinespace[3pt]
+
+\textbf{Jacs\'o et al.\ (IJAMT 2022)}; \textbf{Chang et al.\ (2023)}; \textbf{Otkur \& Lazoglu (2007)} & Parametric trochoid \& CWE mechanics & B-spline / Double-NURBS trochoid loops optimized via black-box Differential Evolution & Zero-order evolutionary optimization requires prohibitive evaluations on 100--370 segment paths (where DiffCAM STE achieves $4\times$ speedup in 64 calls). \\
+\addlinespace[3pt]
+
+\textbf{Van Hook (1986)}; \textbf{Schn\"os et al.\ (2021)}; \textbf{CAMotics v1.2.0}; \textbf{OpenCAMLib} & Hard dexel / octree NC verification & Hard Boolean Z-buffer, tri-dexel, octree conic sweep, and drop-cutter geometry kernels & Strictly non-differentiable forward verifiers ($\nabla = \mathbf{0}$ in air, undefined at cut kinks). \\
+\addlinespace[3pt]
+
+\textbf{LinuxCNC} (NIST RS274NGC; Ellenberg TP 2014; Ruckig) \& \textbf{Klipper} (O'Connor) & Open-source CNC \& MCU motion control & INI/HAL/tool-table config, parabolic/arc blends (\texttt{G64 P}), S-curve jerk, host-to-MCU compressed step scheduling & Pure controller execution stacks lacking automated CAD-to-CAM synthesis, physics feeds/speeds, or differentiable CWE/kinematic optimization. \\
+\end{longtable}
+}
+
+% ============================================================================
+\section{Deep Evaluation of \texttt{RustCNC} / \texttt{RustCNC-MIT} Configuration Implications}
+\label{sec:rustcnc_implications}
+% ============================================================================
+
+A central mandate of this evaluation is to analyze \textbf{DiffCAM relative to prior work \emph{and} the implications for configuration from \texttt{rustcnc}}. Our source-level audit of \nolinkurl{/home/ntsoi/src/cnc/rustcnc}, \texttt{rustcnc-mit}, \texttt{solidcraft-cam}, \nolinkurl{rustcnc-diffcam-port-5fc4717}, and \texttt{diffcam} reveals both \textbf{major patentable system-level synergies} and \textbf{critical legal/licensing isolation boundaries}.
+
+\subsection{How \texttt{RustCNC} and \texttt{RustCNC-MIT} Handle Configuration Today}
+Across the Rust CNC ecosystem in the workspace, machine, tool, and CAM configuration is structured into four strictly typed, deterministic, declarative layers:
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Controller \& Virtual-Time MCU Configuration (\nolinkurl{crates/ini}, \nolinkurl{crates/task/src/ini_loaders.rs}, \nolinkurl{crates/backend-mcu/src/config.rs}):}
+  Machine dynamics are configured via \texttt{.ini} and \texttt{.hal} files parsed into \texttt{TrajIniConfig} (\nolinkurl{MAX_LINEAR_VELOCITY}, \nolinkurl{MAX_LINEAR_ACCELERATION}, \nolinkurl{ARC_BLEND_ENABLE}, \nolinkurl{ARC_BLEND_OPTIMIZATION_DEPTH}, \nolinkurl{ARC_BLEND_KINK_RATIO}, \nolinkurl{PLANNER_TYPE} selecting trapezoidal vs.\ Ruckig jerk-limited S-curve with \nolinkurl{MAX_LINEAR_JERK}), per-axis \texttt{JointIniConfig}/\allowbreak\texttt{AxisIniConfig}, \texttt{SpindleIniConfig}, and \texttt{McuIni} (\texttt{LOOKAHEAD\_MS} $\in [20, 100]\text{ ms}$, \texttt{GUARD\_MS}, \texttt{WATCHDOG\_MS}, \texttt{HOLD\_DECEL}, streaming 1 kHz \texttt{Q16.16} virtual-time $\tau$ samples to an STM32 hardware stepgen governed by a real-time playback scalar $s(t) \in [0, 1]$).
+
+  \item \textbf{Cryptographically Pinned Machine Digital-Twin Sidecar (\nolinkurl{crates/machine-model}):}
+  \texttt{MachineDefinition} (\texttt{SCHEMA\_VERSION = 1}) complements the \texttt{.ini} file with a JSON sidecar carrying \texttt{ControllerRef} (\texttt{ini\_sha256} and \texttt{hal\_files} SHA-256 digests), a root-first kinematic tree (\texttt{Side::Head} vs.\ \texttt{Side::Table}, \texttt{FiveAxisKinematics}, rotary wrap rules), \texttt{SpindleSpec} (\texttt{min\_rpm}, \texttt{max\_rpm}, \texttt{power\_kw}), \texttt{ToolChangeSpec} (\texttt{Atc}, \texttt{pocket\_count}, \texttt{dwell\_s}), and \texttt{FixtureSpec} clearances---enforced at runtime by \nolinkurl{validate_against_controller(&MachineDefinition, &ControllerSnapshot)} and \nolinkurl{ExecutionPlan::qualify}.
+
+  \item \textbf{Tool Magazine \& Frustum-Validated Tool Specifications (\nolinkurl{crates/tooldata}, \nolinkurl{rustcnc-mit/crates/cam-model/src/tool.rs}):}
+  Maps 1000-pocket controller \texttt{CanonToolTable} (\texttt{.tbl}) entries to 21+ \texttt{CutterProfile} variants, stacked frustum \texttt{HolderSpec}s (rejecting any holder segment extending into \texttt{flute\_length\_mm}), SHA-256-hashed \texttt{MaterializedTool} overrides, and static \texttt{ToolFeedPreset} lookup tables.
+
+  \item \textbf{Declarative CAM Job Documents \& Lazy Reactive Expression Schemas (\texttt{cam-params}, \nolinkurl{rustcnc-mit/crates/cam-model}):}
+  \emph{Crucial Codebase Disambiguation:} Source inspection of \nolinkurl{ui/crates/ui-egui/src/op_auto.rs} (and task \texttt{T859}) confirms that \texttt{OpAuto}/\texttt{OpCheck} in \texttt{rustcnc} is \textbf{exclusively a CAD solid-modeling helper} that probes Boolean intersections to pick \texttt{NewBody} vs.\ \texttt{Join} vs.\ \texttt{Cut} during 3D extrusion/revolve---it does \textbf{not} auto-configure CAM operations! Instead, CAM operations in \texttt{rustcnc}/\allowbreak\texttt{rustcnc-mit}/\allowbreak\texttt{solidcraft-cam} (\texttt{CamDocument} / \texttt{CamJob}) require a human user or script to explicitly select setup WCS, stock mode, CAD faces/loops, tool + static preset, and strategy ID (across 58 deterministic generators), with scalar parameters resolved lazily via algebraic expressions (\texttt{stored\_override} $\to$ \texttt{context\_binding} $\to$ \texttt{default\_expr}, e.g., \texttt{tool\_diameter * 0.3}) subject to strict \texttt{HeightChain} validation (\texttt{clearance\_z > retract\_z > feed\_z >= top\_z > bottom\_z}) and \texttt{UnknownParameter} rejection.
+\end{enumerate}
+
+\subsection{Five Technical \& Patent Implications of \texttt{DiffCAM} for \texttt{RustCNC} Configuration}
+
+Integrating \texttt{DiffCAM} with the IP-isolated \texttt{RustCNC-MIT} / \texttt{SolidCraft-CAM} configuration stack transforms a manually authored CAD/CAM/CNC pipeline into a \textbf{closed-loop, self-configuring, hardware-certified autonomous manufacturing system}, creating \textbf{five distinct technical and legal implications}:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Implication 1 --- Automated ``Zero-Click'' Compilation of Declarative \texttt{CamDocument} / \texttt{CamJob} Configurations (Upstream Synthesis):}
+  Where \texttt{rustcnc-mit} / \texttt{solidcraft-cam} exposes 18 imperative \texttt{cam.*} authoring commands (\texttt{cam.setup.create}, \texttt{cam.tool.preset}, \texttt{cam.op.create}, \dots) backed by static algebraic formulas (\texttt{tool\_fluteLength * 0.75}) that are blind to alloy cutting mechanics, spindle torque/power curves, cantilever deflection, tool-magazine availability, and underside occlusion, \textbf{DiffCAM acts as an automated configuration compiler}. Given only a raw ISO~10303-21 \texttt{.step} or \texttt{.stl} solid, stock alloy, and active tool crib, DiffCAM's bi-level TAMP automatically synthesizes the entire multi-setup \texttt{SetupSpec} (\texttt{G54} + flipped \texttt{G55} \texttt{WorkFrame} with $\det = +1$), \texttt{FixtureSpec} Kurt vise/soft-jaw envelopes, ATC-consolidated \texttt{ToolAssignment}s (with \texttt{helical\_bore}/\texttt{pilot\_drill} fallbacks), validated \texttt{HeightChain}s above local persistent IPW, and physics-clamped feeds/speeds---populating valid \texttt{CamJob} configurations with zero human parameter entry.
+
+  \item \textbf{Implication 2 --- Hardware-Grounded Parameterization of Differentiable Simulation from \texttt{MachineDefinition} \& \texttt{.ini}/\texttt{.tbl} Configurations (Downstream Grounding):}
+  Standalone academic differentiable simulators (including early \texttt{diffcam} prototypes) optimize inside normalized unit cubes with hardcoded velocity/acceleration scalars. Consuming \texttt{rustcnc}'s cryptographically digest-pinned \texttt{MachineDefinition} + \texttt{TrajIniConfig} + \texttt{CanonToolTable} directly grounds DiffCAM's mathematical operators in the exact physical machine that will cut the metal:
+  \begin{itemize}[leftmargin=1.2em]
+    \item \texttt{AxisIniConfig.max\_velocity} and \texttt{TrajIniConfig.max\_linear\_acceleration} parameterize $v_{\max}$, $v_{\text{rapid}}$, and $a_{\max}$ in blended transition time $\tau_k$ and reverse-mode junction pullback $\partial \mathcal{L}/\partial s_k$;
+    \item \texttt{SpindleSpec} (\texttt{min\_rpm}, \texttt{max\_rpm}, \texttt{power\_kw}) and torque curves parameterize Caps 1--3 of the 6-constraint affine feed solver;
+    \item \texttt{ToolChangeSpec.dwell\_s} and active \texttt{.tbl} pockets define $t_{\text{ATC}}$ and the admissible crib $\mathcal{C} \subseteq \mathcal{T}$ in the discrete TAMP objective $J_{\text{task}}(\mathcal{S})$; and
+    \item \texttt{HolderSpec} frustum stacks and \texttt{FixtureSpec} AABBs parameterize the chronological pre-cut collision barriers $\mathcal{L}_{\text{holder}}$ and $\mathcal{B}_{\text{jaw}}$.
+  \end{itemize}
+
+  \item \textbf{Implication 3 --- Coarse-Chord / Segment-Budget Adaptation Between Producer CAM Configurations and Differentiable Horizons (The \texttt{CAM-RUST-1..4} Empirical Discovery):}
+  The paused \texttt{CAM-RUST-1..4} experiment (\nolinkurl{docs/CAM-RUST-HANDOFF-20261110.md}) yielded a non-obvious engineering insight directly relevant to patent enablement: producer-style \texttt{rustcnc} CAM strategies configured with fine arc/helix tolerances emit $800\text{--}1{,}100+$ micro-segments on open adaptive pockets. Feeding unadapted micro-segmented polylines into first-order trajectory optimization degrades gradient conditioning across long horizons, inflates \texttt{float32} adjoint drift (necessitating \texttt{float64}, Decision \texttt{D-05}), and triggers severe junction-blending deceleration penalties ($\|\mathbf{v}_k - \mathbf{v}_{k-1}\|_2 / (2 a_{\max})$) whenever per-segment speeds vary rapidly across short chords. DiffCAM solves this configuration mismatch by decoupling \emph{low-dimensional wall-pinned spatial control parameterizations} ($K_{\text{pos}} \le 40$ B-spline knots or vertical-column groups) from \emph{uniformly subsegmented ($\le 2.0\text{--}2.5\text{ mm}$) chronological CWE + coupled tri-diagonal junction-gradient evaluation} (\texttt{SubsegmentedCWEModel}), and further enables co-optimizing per-operation controller smoothing directives (\texttt{G64 P} / \texttt{G187 P/E} / \texttt{ARC\_BLEND\_*}) alongside the trajectory!
+
+  \item \textbf{Implication 4 --- Closed-Loop Digital-Twin Controller Oracle Qualification \& Virtual-Time $\tau$-Governor Execution:}
+  Rather than trusting smooth relaxation scores or approximate timing heuristics for physical cutting, \texttt{rustcnc} / \texttt{rustcnc-mit} provides: (a) headless real-controller evaluation (\texttt{rustcncd::evaluate} / \texttt{twin eval}) running the actual RS274NGC interpreter and trapezoidal/Ruckig S-curve trajectory planner, (b) dual-representation certified \texttt{[lower\_mm3, upper\_mm3]} voxel volume brackets (\texttt{cam-verify}) and $0.125\text{ mm}$ 3-tier assembly verification (\texttt{posted\_evaluator}), (c) SHA-256 \texttt{ProgramMap} + \texttt{ControllerSnapshot} arming interlocks (\texttt{ExecutionPlan::qualify}), and (d) virtual-time $\tau_{\text{host}} \to \tau_{\text{mcu}}$ lookahead streaming with sub-millisecond MCU governor $s(t)\in[0,1]$ deceleration on probe/hold/underrun events. Using this controller twin as the authoritative acceptance/line-search gate closes the relaxation-to-execution gap with mathematical certainty.
+
+  \item \textbf{Implication 5 --- Unencumbered IP Quarantine \& Freedom-to-Operate Clearance (CRITICAL Legal Safeguard):}
+  \begin{itemize}[leftmargin=1.2em]
+    \item Stage-1 \texttt{rustcnc} combines GPL-2.0-only LinuxCNC translations, GPL-3.0 Klipper translations (legally incompatible for combined binary distribution), and \texttt{PROVENANCE(reference)} behavioral studies of commercial CAM, while \nolinkurl{diffcam-wt/CAM-RUST-*} holds parked reference-derived Python ports.
+    \item Crucially, commits \texttt{757fca5} and \texttt{320cfd9}--\,\texttt{54aa263} on \texttt{diffcam} \texttt{core} \textbf{purged all \nolinkurl{PROVENANCE(reference)} RustCNC strategy ports} and replaced every single subsystem with \textbf{100\% original MIT-licensed first-principles implementations}, matching the strict Two-Wall IP-isolation policy of \texttt{rustcnc-mit} (\texttt{MIT OR Apache-2.0}, enforced by the repository's provenance ledgers and \texttt{deny.toml}).
+    \item \emph{Patent Drafting Consequence:} The patent specification in \texttt{main.tex} is drafted \textbf{strictly over the original algorithmic and architectural abstractions} of \texttt{diffcam} (\texttt{core}) and \texttt{rustcnc-mit}, claiming zero LinuxCNC GPL internals, zero Klipper wire-framing specifics, and zero proprietary commercial CAM heuristics. Because utility patents protect novel functional methods and system architectures independent of source-code copyright, and because the first-principles repositories have unblemished chain of title, the resulting patent portfolio is completely unencumbered by copyleft or third-party derivation claims.
+  \end{itemize}
+\end{enumerate}
+
+% ============================================================================
+\section{Detailed Statutory Analysis: 35 U.S.C.\ \S\S\ 101, 102, 103, and 112}
+\label{sec:statutory_analysis}
+% ============================================================================
+
+\subsection{35 U.S.C.\ \S\ 101 Subject-Matter Eligibility (\emph{Alice} / \emph{Diehr} / \emph{McRO})}
+Under the two-step framework of \emph{Alice Corp.\ v.\ CLS Bank Int'l}, 573 U.S.\ 208 (2014), and the USPTO 2019 Revised Patent Subject Matter Eligibility Guidance (updated July 2024 for AI inventions):
+\begin{itemize}[leftmargin=1.6em]
+  \item \textbf{Step 2A Prong One:} Claims reciting mathematical relationships---such as stabilized log-sum-exp $\operatorname{smooth\_max}_\kappa$, Martellotti chip-thinning $\psi_{\text{thin}}(u_k)$, reverse-mode junction velocity pullbacks, or neural MLP forward passes---involve ``mathematical concepts.''
+  \item \textbf{Step 2A Prong Two (Integration into a Practical Application --- \emph{Diamond v.\ Diehr} \& \emph{McRO}):} Every independent claim in \texttt{main.tex} integrates these mathematical operations into a concrete, physical computer-aided manufacturing and CNC machine-control application: (1) transforming a digital 3D B-Rep/mesh part representation and physical machine/tool-crib parameters into collision-free, gouge-free multi-setup CNC control programs (\texttt{G54}/\texttt{G55}, \texttt{G187}/\texttt{G64}, \texttt{Tn M6}) and/or physically driving a CNC spindle and axes (or virtual-time MCU step generator) to subtractively remove solid metal from a billet (\emph{Diehr}, 450 U.S.\ at 187); and (2) improving the functioning of volumetric CAE/CAM simulation computers themselves by preventing \texttt{float32} exponential overflow and adjoint drift, eliminating OOD neural-surrogate gouging via STE hard-forward gating, and achieving sub-second trajectory optimization via detached $K$-step analytical overfitting (\emph{McRO}, 837 F.3d at 1314). Thus, all claims in \texttt{main.tex} are \textbf{eligible under \S\ 101} without needing to reach \emph{Alice} Step 2B (though unconventional STE + endcap CWE + tri-diagonal junction pullbacks also provide an ``inventive concept'' under Step 2B).
+\end{itemize}
+
+\subsection{35 U.S.C.\ \S\ 102 Novelty \& \S\ 103 Non-Obviousness (\emph{Graham} \& \emph{KSR} Analysis)}
+
+Under \emph{KSR Int'l Co.\ v.\ Teleflex Inc.}, 550 U.S.\ 398 (2007), an examiner attempting an obviousness rejection under \S\ 103 must articulate a rational motivation to combine prior-art references with a reasonable expectation of success, and must account for all \emph{Graham} factors including \textbf{teaching away} and \textbf{unexpected results}. Below we test the strongest conceivable examiner rejections against our five independent claim pillars:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Hypothetical \S\ 103 Combination A (Against Claim 1): \emph{Lichter \& Hadh\'azi (2026)} + \emph{CGTech VERICUT / ModuleWorks (DE 10 2022 104 111 B3)} + \emph{Haas (US 6,317,646 B1)}:}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Examiner's Prima Facie Theory:} Combine Lichter's differentiable NURBS toolpath optimization with ModuleWorks' dexel chip-thinning feedrate control and Haas's \texttt{G187} corner rounding.
+    \item \emph{Why the Combination Fails:} First, Lichter \emph{teaches away} from direct geometric differentiation by asserting that Boolean stock kernels must be replaced with a trained neural surrogate $N_\theta$; neither Lichter nor ModuleWorks discloses an overflow-free log-sum-exp / chronological dexel \textbf{Straight-Through Estimator (STE)} that executes exact Boolean subtraction forward (for feasibility-first selection) while propagating annealed soft spatial gradients backward with pre-cut holder/rapid barriers. Second, neither Haas US 6,317,646 (a forward real-time servo interpolator) nor ModuleWorks discloses \textbf{differentiating acceleration-bounded blended junction duration}
+    \begin{equation}
+      \frac{\partial \mathcal{L}}{\partial s_k} = -\frac{\ell_{\text{eff},k}}{s_k^2} g_{\tau,k} + \frac{\mathbf{g}_{v,k}\cdot \mathbf{d}_k}{\ell_{\varepsilon,k}}
+      \label{eq:pa_junction}
+    \end{equation}
+    across coupled tri-diagonal neighbors $(k-1, k, k+1)$ and chord vectors $\mathbf{d}_k$, nor \textbf{stadium-endcap-normalized immersion} ($\ell_{xy,k}D + \pi R^2$) to prevent short-chord immersion bias, nor \textbf{wall-pinned vertical-column waypoint grouping} keeping plunges strictly vertical. Third, the combination exhibits \textbf{unexpected synergistic results}: ablating MRR/CWE physics causes $+136.7\%$ spindle overload, 3D MRR without Martellotti $\psi_{\text{thin}}$ collapses optimal chip compliance to $41.1\%$ (vs.\ $97.7\%$ in DiffCAM), and joint CWE + \texttt{G187} optimization achieves $41.6\%$ cycle-time savings across $10/10$ \texttt{TITAN} aerospace STEP solids with $0.000\text{ mm}^3$ gouge.
+  \end{itemize}
+
+  \item \textbf{Hypothetical \S\ 103 Combination B (Against Claim 10): \emph{Proto Labs (US 7,840,443 B2)} or \emph{CloudNC} + \emph{DeepMS (2025)} + \emph{Lichter (2026)}:}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Why the Combination Fails:} None of these references discloses coupling (a) 6-cardinal $SO(3)$ setup scoring and $+Z$ roof raycast-occlusion detection that triggers an automated sacrificial carrier-hat \texttt{Op1 (G54)} $\to$ \texttt{M00} $\to$ $180^\circ$ X-axis soft-jaw flip $\mathcal{F}(x,y,z) = (x, -y, -L_z - z)$ into \texttt{Op2 (G55)}, (b) ATC-swap-penalized ($t_{\text{ATC}}$) discrete shop-crib selection with automatic \texttt{helical\_bore}/\texttt{pilot\_drill} fallback synthesis and closed-form 6-cap affine feedrate clamping, and (c) chronological persistent-IPW heightfield propagation ($z_{\text{IPW}}^{(o+1)} \leftarrow z_{\text{final}}^{(o)}$ inverted by $\mathcal{F}$ across setups) directly into facet-safe ($+0.55\Delta x$) EDT/ball-scallop seeds and STE CWE optimization.
+  \end{itemize}
+
+  \item \textbf{Hypothetical \S\ 103 Combination C (Against Claim 17): \emph{Autodesk (US 12,487,565 B2)} + \emph{Xu et al.\ (SHAC, ICLR 2022)}:}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Why the Combination Fails:} Standard deployment of \emph{SHAC} or \emph{PPO} either executes the frozen neural policy zero-shot at test time (which suffers $16.9\%\text{--}24.5\%$ MRR overload and $42.7\%$ optimal $h_{\text{ex}}$ on unseen parts due to finite MLP capacity) or fine-tunes neural network weights across episodes. DiffCAM's \textbf{graph-detachment architecture}---using a local dimension-invariant CWE policy $\boldsymbol{\pi}_{\psi^\star}$ solely to initialize $\boldsymbol{\theta}^{(0)} \in \mathbb{R}^D$ in $3.5\text{ ms}$, detaching $\boldsymbol{\pi}_{\psi^\star}$, and taking $K \in [4, 32]$ direct analytical STE trajectory updates plus chronological air-shortcut verification---yields an unexpected $5\times$--$7\times$ latency improvement and $>54$-percentage-point jump in optimal chip-thickness compliance ($42.7\% \to 97.0\%$ in $0.93\text{ s}$) over RL fine-tuning.
+  \end{itemize}
+
+  \item \textbf{Hypothetical \S\ 103 Combination D (Against Claim 21): \emph{Siemens (US 9,465,380 B2)} + \emph{LinuxCNC / Klipper} + \emph{CloudNC}:}
+  \begin{itemize}[leftmargin=1.2em]
+    \item \emph{Why the Combination Fails:} None of these systems binds a cryptographically digest-verified \texttt{MachineDefinition} kinematic sidecar + controller \texttt{.ini}/\texttt{.tbl} snapshot directly into a differentiable STE cutting \& junction-blending co-optimizer, compiles raw B-Rep CAD into \texttt{HeightChain}- and \texttt{HolderSpec}-validated \texttt{CamJob} schemas without human expression authoring, gates arming via a 3-tier assembly + certified \texttt{[lower, upper]} volume-bracket controller digital twin (\texttt{PlanQualification}), and streams 1 kHz virtual-time $\tau$ trajectories to an MCU playback governor $s(t)\in[0,1]$.
+  \end{itemize}
+\end{enumerate}
+
+\subsection{Claim-to-Prior-Art Mapping Summary}
+
+Table~\ref{tab:claim_mapping} maps the thirty (30) claims drafted in \texttt{diffcam/patent/main.tex} to their statutory class, core distinguishing limitations, and closest prior-art references.
+
+{\footnotesize
+\begin{longtable}{L{0.78in} L{0.98in} L{2.48in} L{1.76in}}
+\caption{Summary Mapping of Drafted Patent Claims (\texttt{main.tex}) Against Closest Prior Art.}
+\label{tab:claim_mapping}\\
+\toprule
+\textbf{Claims} & \textbf{Statutory Class} & \textbf{Core Novel \& Non-Obvious Limitations} & \textbf{Closest Prior Art Overcome} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Claims} & \textbf{Statutory Class} & \textbf{Core Novel \& Non-Obvious Limitations} & \textbf{Closest Prior Art Overcome} \\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+
+\textbf{Claim 1}\newline (\emph{Deps.\ 2--9}) & Method\newline (Core Diff-Sim \& CWE/Junction Opt.) & Wall-pinned drift-free parameterization; dual-mode STE cutting (hard Boolean forward + soft annealed/dexel reverse); stadium-endcap Martellotti CWE adjoints; coupled tri-diagonal \texttt{G64}/\texttt{G187} junction velocity \& chord pullbacks; chronological air shortcutting; 6-cap feed clamp. & Lichter (2026); CNC-Net (2024); ModuleWorks DE 10 2022 104 111; CGTech VERICUT; Haas US 6,317,646; VoluMill US 8,295,972. \\
+\addlinespace[4pt]
+
+\textbf{Claim 10}\newline (\emph{Deps.\ 11--16}) & Method\newline (End-to-End Bi-Level STEP TAMP) & Trimmed $(u,v)$ STEP parsing; 6-cardinal $SO(3)$ setup scoring; $+Z$ raycast-occlusion \texttt{G54}$\to$\texttt{M00}$\to$\texttt{G55} $180^\circ$ carrier-hat soft-jaw flip $\mathcal{F}$; ATC-penalized crib DAG + bore/pilot fallbacks; chronological persistent-IPW into $+0.55\Delta x$ EDT \& 3D ball scallop + STE CWE. & Proto Labs US 7,840,443; CloudNC \emph{CAM Assist}; DeepMS (2025); CNCGEN (2026); Choi \& Jerard (1998). \\
+\addlinespace[4pt]
+
+\textbf{Claim 17}\newline (\emph{Deps.\ 18--20}) & System\newline (Amortized SHAC + Detached Overfit-$K$) & Scale-invariant local CWE MLP trained offline via analytical STE cutting gradients; millisecond zero-shot inference $\boldsymbol{\theta}^{(0)}$; neural graph detachment + $K$-step direct trajectory STE updates + oracle safety line search. & Autodesk US 12,487,565 B2; Xu et al.\ (SHAC, 2022); Suh et al.\ (2022); Hathaway et al.\ (2023). \\
+\addlinespace[4pt]
+
+\textbf{Claim 21}\newline (\emph{Deps.\ 22--27}) & Apparatus / System\newline (RustCNC-MIT Config \& Twin Loop) & Cryptographic SHA-256 \texttt{MachineDefinition} + \texttt{.ini}/\texttt{.tbl} ingestion into differentiable loss; zero-click compilation of \texttt{HeightChain}/\texttt{HolderSpec}-gated \texttt{CamJob}s; headless interpreter/TP + certified volume-bracket \texttt{PlanQualification}; virtual-time $\tau$ MCU governor $s(t)\in[0,1]$. & Siemens US 9,465,380 \& US 6,922,606; FANUC US 7,450,127; LinuxCNC; Klipper; CAMotics. \\
+\addlinespace[4pt]
+
+\textbf{Claim 28}\newline (\emph{Deps.\ 29--30}) & CRM (\emph{Beauregard})\newline (Software Product) & Non-transitory computer-readable medium executing \texttt{float64} dual-mode STE TAMP/CWE compilation, 6-dialect \texttt{ProgramMap} SHA-256 binding, and synchronized 3-pane assembly inspection. & All software/SaaS CAM prior art above. \\
+\end{longtable}
+}
+
+% ============================================================================
+\section{Prosecution Strategy \& Portfolio Recommendations}
+\label{sec:recommendations}
+% ============================================================================
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Immediate Priority Filing Before Any Public Repository Release:} File \texttt{diffcam/patent/main.tex} (alongside a formal Information Disclosure Statement [IDS] on Form PTO/SB/08 citing every patent and NPL reference in Tables~\ref{tab:patent_catalog} and~\ref{tab:npl_matrix} to satisfy the duty of candor under \textbf{37 C.F.R.\ \S\ 1.56}) \emph{prior to} making \texttt{diff-cam} or \texttt{rustcnc-mit} public or publishing camera-ready proceedings.
+  \item \textbf{Anticipate Restriction Practice (35 U.S.C.\ \S\ 121) Strategically:} Because the thirty claims span (I) dual-mode STE + CWE/junction trajectory optimization (Claims 1--9), (II) bi-level multi-setup STEP TAMP + crib fallback synthesis (Claims 10--16), (III) hybrid RL warm-start + detached test-time overfitting (Claims 17--20), and (IV) hardware-grounded machine-configuration compilation + digital-twin/MCU controller execution (Claims 21--27), a USPTO examiner may issue a Restriction Requirement. This is \emph{advantageous}: electing Group I first while filing Divisional Applications under \S\ 121 (protected by the \S\ 121 safe harbor against obviousness-type double patenting) yields a multi-patent family covering cloud CAM SaaS, desktop CAD/CAM plugins, AI inference engines, and physical CNC controllers.
+  \item \textbf{Maintain Strict IP Isolation in Ongoing Engineering:} Continue enforcing \texttt{rustcnc-mit}'s repository IP-isolation policy and keeping \texttt{diffcam} \texttt{core} free of any \nolinkurl{PROVENANCE(reference)} or GPL-derived code so commercial licensees of the patent portfolio can simultaneously license unencumbered MIT/commercial software implementations without copyleft encumbrance.
+\end{enumerate}
+
+\end{document}
