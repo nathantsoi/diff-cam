@@ -1712,6 +1712,41 @@ body {
   gap: 8px;
 }
 
+.machine-bar-group .rpm-num-input {
+  width: 72px;
+}
+
+.machine-bar-group .probe-tnum-input {
+  width: 52px;
+}
+
+.modal-machine-box {
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.modal-machine-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modal-machine-header .field-label {
+  margin-right: auto;
+}
+
+.modal-machine-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
 .setup-stock-card {
   border: 1px solid rgba(56, 189, 248, 0.28);
   border-radius: 8px;
@@ -1961,4 +1996,233 @@ body {
   background: rgba(57, 197, 207, 0.16);
   border: 1px solid rgba(57, 197, 207, 0.45);
   color: #76e3ea;
+}
+
+/* Re-planning & CAD pipeline loading indicator */
+.replan-progress-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(9, 13, 22, 0.72);
+  backdrop-filter: blur(4px);
+  padding: 16px;
+}
+
+.replan-progress-overlay.hidden,
+.modal-progress-box.hidden {
+  display: none;
+}
+
+.replan-progress-card {
+  max-width: 440px;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.94);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.replan-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.replan-progress-titles {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.replan-progress-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #f1f5f9;
+  letter-spacing: 0.01em;
+}
+
+.replan-progress-detail {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.replan-progress-elapsed {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: 99px;
+  padding: 2px 8px;
+  flex-shrink: 0;
+}
+
+.replan-spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(56, 189, 248, 0.22);
+  border-top-color: #38bdf8;
+  animation: replan-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.replan-spinner-sm {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
+}
+
+.replan-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+}
+
+.replan-progress-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 38%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.2), #38bdf8, #34d399);
+  animation: replan-indeterminate 1.4s ease-in-out infinite;
+}
+
+.replan-progress-bar.is-finalizing {
+  width: 100%;
+  animation: replan-pulse 1.1s ease-in-out infinite;
+}
+
+.replan-stage-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.replan-stage-item {
+  position: relative;
+  padding: 5px 9px 5px 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.45);
+  color: #64748b;
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.replan-stage-item::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translateY(-50%);
+  background: rgba(100, 116, 139, 0.45);
+}
+
+.replan-stage-item.is-active {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.12);
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.replan-stage-item.is-active::before {
+  background: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
+}
+
+.replan-stage-item.is-done {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(16, 185, 129, 0.1);
+  color: #6ee7b7;
+}
+
+.replan-stage-item.is-done::before {
+  background: #34d399;
+}
+
+.modal-progress-box {
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: rgba(15, 23, 42, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.modal-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-progress-stage {
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #e0f2fe;
+}
+
+.btn-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-loading::before {
+  content: "";
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  border-top-color: currentColor;
+  animation: replan-spin 0.75s linear infinite;
+}
+
+@keyframes replan-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes replan-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@keyframes replan-pulse {
+  0%,
+  100% {
+    opacity: 0.7;
+  }
+  50% {
+    opacity: 1;
+  }
 }

@@ -1068,7 +1068,7 @@ def _build_auxiliary_libraries(default_holder_mm: str, default_holder_in: str) -
             library_group="Probes",
             entity_type="probe",
             unit_system="millimeters",
-            nominal_label="Renishaw OMP40-2 Optical Spindle Probe (Ø6 mm Ruby, T99)",
+            nominal_label="Renishaw OMP40-2 Optical Spindle Probe (Ø6 mm Ruby)",
             tool_material_id="carbide_uncoated",
             diameter_mm=6.0,
             corner_radius_mm=3.0,
@@ -1090,7 +1090,7 @@ def _build_auxiliary_libraries(default_holder_mm: str, default_holder_in: str) -
             library_group="Probes",
             entity_type="probe",
             unit_system="inches",
-            nominal_label='Renishaw OMP40-2 Optical Spindle Probe (Ø0.2362" / 6 mm Ruby, T99)',
+            nominal_label='Renishaw OMP40-2 Optical Spindle Probe (Ø0.2362" / 6 mm Ruby)',
             tool_material_id="carbide_uncoated",
             diameter_mm=6.0,
             corner_radius_mm=3.0,
@@ -1135,7 +1135,7 @@ def _build_auxiliary_libraries(default_holder_mm: str, default_holder_in: str) -
             library_group="Probes",
             entity_type="probe",
             unit_system="inches",
-            nominal_label='Ø0.1575" (4 mm) Ruby Spindle Touch Probe (T99)',
+            nominal_label='Ø0.1575" (4 mm) Ruby Spindle Touch Probe',
             tool_material_id="carbide_uncoated",
             diameter_mm=4.0,
             corner_radius_mm=2.0,
@@ -1949,8 +1949,9 @@ class StandardToolLibrary:
             }
         return cribs
 
-    def export_viewer_catalog(self) -> Dict[str, Any]:
+    def export_viewer_catalog(self, *, probe_tool_number: int = 10) -> Dict[str, Any]:
         """Export JSON-serializable tool/holder/crib catalog for the 3D WebGL UI and TAMP planner."""
+        prb_tnum = int(probe_tool_number)
         return {
             "schema": "diffcam-viewer-tool-catalog/1",
             "license": "MIT",
@@ -1962,7 +1963,7 @@ class StandardToolLibrary:
                 tool_record_to_viewer_dict(
                     t,
                     holder=self.holder_by_id.get(t.holder_id or ""),
-                    tool_number=99 if t.entity_type == "probe" else None,
+                    tool_number=prb_tnum if t.entity_type == "probe" else None,
                 )
                 for t in self.tools
             ],

@@ -24,6 +24,7 @@ EXAMPLE_PARTS_DIR = WORKSPACE_ROOT / "example_parts"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from cam.feeds_and_speeds import resolve_machine_profile
 from cam.multi_dialect_post import SUPPORTED_MULTI_DIALECTS
 from cam.step_brep import (
     is_step_payload,
@@ -32,6 +33,7 @@ from cam.step_brep import (
     triangles_to_binary_stl_bytes,
 )
 from cam.tamp_planner import (
+    _validate_operations_against_machine,
     execute_tamp_pipeline,
     export_tamp_result_to_viewer_bundle,
     inspect_unmatched_cad_drills,
@@ -142,14 +144,14 @@ def test_tamp_us_vs_metric_library_and_restricted_tool_crib() -> None:
     )
     assert res_crib.safety_pass is True
     assert res_crib.operations[0].op_kind == "wips_probe"
-    assert res_crib.operations[0].tool_number == 99
+    assert res_crib.operations[0].tool_number == 10
     used_ids = {op.tool_record.tool_id for op in res_crib.operations if op.tool_record.entity_type != "probe"}
     assert used_ids.issubset(set(allowed_crib))
     assert any(op.op_kind == "helical_bore" for op in res_crib.operations)
 
 
 def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
-    # Dual-setup G54 + M00 Flip + G55 + T99 WIPS-R (OMP40-2 + OTS) probing across all 6 CNC controller dialects
+    # Dual-setup G54 + M00 Flip + G55 + T10 WIPS-R (OMP40-2 + OTS) probing across all 6 CNC controller dialects
     res_op2 = execute_tamp_pipeline(
         EXAMPLE_PARTS_DIR / "Titan-M4.step",
         part_id="test-m4-dual",
@@ -167,16 +169,16 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     assert res_op2.viewer_variants["chipload_ste"]["engagement"]["probing_time_s"] > 5.0
     assert res_op2.operations[0].setup_index == 1
     assert res_op2.operations[0].work_offset == "G54"
-    assert res_op2.operations[0].tool_number == 99
+    assert res_op2.operations[0].tool_number == 10
     # First operation after M00 part flip (Setup 2) is OMP40-2 re-probing on G55!
     op2_ops = [op for op in res_op2.operations if op.setup_index == 2]
     assert len(op2_ops) >= 2
     assert op2_ops[0].op_kind == "wips_probe"
     assert op2_ops[0].work_offset == "G55"
-    assert op2_ops[0].tool_number == 99
-    assert "99" in res_op2.tools_table
-    assert res_op2.tools_table["99"]["entity_type"] == "probe"
-    assert "omp40_2" in res_op2.tools_table["99"]["tool_id"]
+    assert op2_ops[0].tool_number == 10
+    assert "10" in res_op2.tools_table
+    assert res_op2.tools_table["10"]["entity_type"] == "probe"
+    assert "omp40_2" in res_op2.tools_table["10"]["tool_id"]
     if any(op.op_kind == "op2_levelset_rough" for op in res_op2.operations):
         assert any(op.op_kind == "op2_contour_finish" for op in res_op2.operations)
 
@@ -195,7 +197,7 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     assert sheet["setups"][1]["side_touch_z_mm"] - sheet["setups"][1]["jaw_top_z_mm"] >= 1.27
     assert "ots_position" in sheet
     assert sheet["ots_position"]["clearance_from_vise_x_mm"] >= 50.0
-    assert sheet["tools_schedule"][0]["tool_number"] == 99
+    assert sheet["tools_schedule"][0]["tool_number"] == 10
     assert any(t["ots_mode"] == "ots_length_and_diameter" for t in sheet["tools_schedule"])
 
     opt_segs = res_op2.viewer_variants["chipload_ste"]["segments"]
@@ -236,7 +238,7 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     assert any(op.op_kind == "3d_ball_scallop" for op in res_3d.operations)
     assert any(t["entity_type"] == "ball end mill" for t in res_3d.tools_table.values())
 
-    # Verify workpiece probing + T99 ATC swap are strictly accounted for in total cycle time
+    # Verify workpiece probing + T10 ATC swap are strictly accounted for in total cycle time
     res_no_probe = execute_tamp_pipeline(
         EXAMPLE_PARTS_DIR / "Titan-M1.step",
         part_id="test-m1-no-probe",
@@ -1432,7 +1434,7 @@ def test_soft_jaw_companion_fixture_toolpath_and_cleanup(tmp_path: Path) -> None
 
     assert all(op.work_offset == "G56" and op.setup_index == 1 for op in sj.operations)
     assert sj.operations[0].op_kind == "wips_probe"
-    assert sj.operations[0].tool_number == 99
+    assert sj.operations[0].tool_number == 10
     assert {"levelset_rough", "contour_finish"}.issubset({op.op_kind for op in sj.operations})
 
     assert "G56" in sj.haas_ngc_program
@@ -1527,6 +1529,156 @@ def test_soft_jaw_companion_fixture_toolpath_and_cleanup(tmp_path: Path) -> None
     assert len(occ_cols) >= 10
     col_max_y = [float(ys_m9[np.where(p_mask_pos[ix])[0][-1]]) for ix in occ_cols]
     assert max(col_max_y) - min(col_max_y) >= 3.0
+
+
+def test_http_machine_configuration_presets_validation_and_rpm_cap(tmp_path: Path) -> None:
+    """Verify /api/session machine presets, /api/machine-part 5000/4500 RPM clamping, and 400 validation."""
+    import re
+    import shutil
+    import subprocess
+
+    def _post(port_num: int, path: str, body: dict, cookie: str, csrf: str) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", port_num, timeout=60)
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie, "X-CSRF-Token": csrf},
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+        finally:
+            conn.close()
+
+    m1_stl_bytes = triangles_to_binary_stl_bytes(
+        load_step_brep(EXAMPLE_PARTS_DIR / "Titan-M1.step").oriented_triangles_mm
+    )
+    srv, port, _thread = _start_test_server(tmp_path)
+    try:
+        cookie_hdr, csrf_tok, sess = _get_session_and_csrf(port)
+        assert sess.get("default_machine_profile_id") == "haas_mini_mill_5000"
+        presets = sess.get("machine_presets")
+        assert isinstance(presets, list)
+        assert any(
+            p["id"] == "haas_mini_mill_5000" and p["max_rpm"] == 5000.0 and p.get("probe_tool_number") == 10
+            for p in presets
+        )
+
+        # Reject malformed machine_profile_id and machine_config with HTTP 400
+        base_req = {
+            "source_mode": "upload",
+            "filename": "Titan-M1.stl",
+            "cad_base64": base64.b64encode(m1_stl_bytes).decode("ascii"),
+            "part_title": "Machine Cfg Validation",
+            "unit_system": "inches",
+            "output_units": "inch",
+            "crib_mode": "all_unit",
+            "opt_iters": 3,
+            "prompt_drill_tolerance": False,
+        }
+        for bad_patch in (
+            {"machine_profile_id": "unknown_machine"},
+            {"machine_config": "not_an_object"},
+            {"machine_config": {"max_rpm": 999999}},
+            {"machine_config": {"max_rpm": True}},
+            {"machine_config": {"min_rpm": 5000, "max_rpm": 5000}},
+            {"machine_config": {"probe_tool_number": 0}},
+            {"machine_config": {"probe_tool_number": 100}},
+            {"machine_config": {"probe_tool_number": True}},
+        ):
+            st_bad, _ = _post(port, "/api/machine-part", dict(base_req, **bad_patch), cookie_hdr, csrf_tok)
+            assert st_bad == 400
+
+        # Run with custom 4500 RPM + T15 probe machine configuration
+        st_ok, res_ok = _post(
+            port,
+            "/api/machine-part",
+            dict(
+                base_req,
+                machine_profile_id="haas_mini_mill_5000",
+                machine_config={"max_rpm": 4500, "tool_changer_capacity": 10, "probe_tool_number": 15},
+            ),
+            cookie_hdr,
+            csrf_tok,
+        )
+        assert st_ok == 200, res_ok
+        cid = res_ok["case_entry"]["case_id"]
+        case_doc = json.loads((srv.sim_data_root / "cases" / f"{cid}.json").read_text(encoding="utf-8"))
+        assert case_doc["machine_config"]["max_rpm"] == 4500.0
+        assert case_doc["machine_config"]["probe_tool_number"] == 15
+        assert case_doc["setup_sheet"]["machine"]["max_rpm"] == 4500.0
+        assert case_doc["setup_sheet"]["machine"]["probe_tool_number"] == 15
+        assert "15" in case_doc["tools_table"]
+        assert "99" not in case_doc["tools_table"]
+
+        nc_files = list(srv.haas_root.glob(f"O*_{cid}*.nc"))
+        assert len(nc_files) >= 1
+        for nc_path in nc_files:
+            nc_txt = nc_path.read_text(encoding="utf-8")
+            rpms = [int(m.group(1)) for m in re.finditer(r"(?m)^S(\d+)\b", nc_txt)]
+            assert rpms, f"Expected S commands in {nc_path.name}"
+            assert max(rpms) <= 4500, f"Found RPM > 4500 in {nc_path.name}: {rpms}"
+            if "_softjaws" not in nc_path.name:
+                assert "T15 M6" in nc_txt, f"Expected T15 M6 probe call in {nc_path.name}"
+                assert "G43 H15" in nc_txt, f"Expected G43 H15 probe offset in {nc_path.name}"
+                assert "T99 M6" not in nc_txt, f"Unexpected T99 M6 in {nc_path.name}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Validate travel envelope and ATC pocket count warnings
+    step_res = execute_tamp_pipeline(
+        EXAMPLE_PARTS_DIR / "Titan-M1.step",
+        part_id="titan-warn-check",
+        unit_system="inches",
+        opt_iters_per_op=2,
+        machine_profile=resolve_machine_profile("haas_mini_mill_5000"),
+    )
+    tight_machine = resolve_machine_profile(
+        "custom",
+        {"max_rpm": 5000, "travel_xyz_mm": [80.0, 60.0, 50.0], "tool_changer_capacity": 2},
+    )
+    warn_list: list[str] = []
+    _validate_operations_against_machine(step_res.operations, (105.0, 52.0, 22.0), tight_machine, warn_list)
+    assert any("X-axis travel" in w for w in warn_list)
+    assert any("ATC capacity" in w for w in warn_list)
+
+    # Check UI elements & client-side G-code RPM clamping
+    html_txt = (PROJECT_ROOT / "viewer" / "index.html").read_text(encoding="utf-8")
+    for req_id in (
+        'id="machine-preset-select"',
+        'id="bar-max-rpm"',
+        'id="bar-probe-tool"',
+        'id="mach-machine-preset"',
+        'id="mach-max-rpm"',
+        'id="mach-probe-tool"',
+    ):
+        assert req_id in html_txt
+    node_bin = shutil.which("node")
+    if node_bin:
+        app_js = str((PROJECT_ROOT / "viewer" / "app.js").resolve())
+        proc = subprocess.run(
+            [
+                node_bin,
+                "-e",
+                (
+                    f"const assert = require('assert');\n"
+                    f"const app = require({json.dumps(app_js)});\n"
+                    f"const v = {{ label: 'Test', plan: {{ segments: [{{ kind: 'cut', start: [0,0,0], end: [5,0,0], feed_mm_s: 10, tool_number: 1, spindle_rpm: 8000 }}] }} }};\n"
+                    f"const g = app.synthesizeClientGcode({{ case_id: 't1', tools_table: {{ '1': {{ nominal_label: 'EM', diameter_mm: 6.35 }} }} }}, v, 'haas_ngc', 'inch', {{ maxSpindleRpm: 5000, defaultSpindleRpm: 5000, probeToolNumber: 10 }});\n"
+                    f"assert(g.text.includes('S5000 M03'), g.text);\n"
+                    f"assert(!g.text.includes('S8000'), g.text);\n"
+                    f"assert(g.text.includes('T10 M06'), g.text);\n"
+                    f"assert(!g.text.includes('T99 M06'), g.text);\n"
+                ),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
 
 
 

@@ -6,7 +6,9 @@ from __future__ import annotations
 import pytest
 
 from cam.feeds_and_speeds import (
+    DEFAULT_MACHINE_PROFILE_ID,
     INCH_MM,
+    MACHINE_PRESETS,
     STOCK_MATERIALS,
     TOOL_MATERIALS,
     CutterGeometrySpec,
@@ -16,7 +18,9 @@ from cam.feeds_and_speeds import (
     export_feeds_speeds_catalog_json,
     lookup_endmill_reference_ipt_in,
     radial_chip_thinning_multiplier,
+    resolve_machine_profile,
 )
+from cam.probing import make_probing_config
 
 
 def test_worked_baseline_example_parity() -> None:
@@ -211,4 +215,101 @@ def test_python_and_viewer_js_feeds_speeds_exact_parity() -> None:
     # Thick 3D path tube scales physical width 3x from 0.12mm to 0.36mm
     assert js_out["totalVerts"] == 3 * 24
     assert js_out["wideMaxY"] == pytest.approx(3.0 * js_out["thinMaxY"], rel=1e-5)
+
+
+def test_machine_profile_presets_validation_and_5000rpm_parity() -> None:
+    """Verify 5000 RPM Haas Mini Mill cap, validation rejections, and Python/JS parity."""
+    import json
+    import shutil
+    import subprocess
+    from dataclasses import asdict
+    from pathlib import Path
+
+    assert DEFAULT_MACHINE_PROFILE_ID == "haas_mini_mill_5000"
+    haas5k = MACHINE_PRESETS["haas_mini_mill_5000"]
+    assert haas5k.max_rpm == 5000.0
+    assert haas5k.tool_changer_capacity == 10
+    assert haas5k.probe_tool_number == 10
+
+    for d_in in (0.5, 0.125):
+        cutter = CutterGeometrySpec(diameter_mm=d_in * INCH_MM, flutes=3, stickout_mm=24.0)
+        r_5k = compute_feeds_and_speeds(
+            "al_6061_t6",
+            "carbide_coated",
+            cutter,
+            haas5k.to_envelope(),
+            doc_mm=1.5,
+            woc_mm=0.35 * d_in * INCH_MM,
+        )
+        r_8k = compute_feeds_and_speeds(
+            "al_6061_t6",
+            "carbide_coated",
+            cutter,
+            MACHINE_PRESETS["haas_mini_mill_8000"].to_envelope(),
+            doc_mm=1.5,
+            woc_mm=0.35 * d_in * INCH_MM,
+        )
+        assert r_5k.spindle_rpm == 5000.0
+        assert r_8k.spindle_rpm > 5000.0
+        assert r_5k.feed_mm_s < r_8k.feed_mm_s
+
+    custom_prof = resolve_machine_profile("custom", {"max_rpm": 4500, "tool_changer_capacity": 8})
+    assert custom_prof.id == "custom"
+    assert custom_prof.max_rpm == 4500.0
+    assert custom_prof.tool_changer_capacity == 8
+
+    for bad_pid, bad_cfg in (
+        ("nonexistent_mill", None),
+        ("haas_mini_mill_5000", {"max_rpm": True}),
+        ("haas_mini_mill_5000", {"max_rpm": float("nan")}),
+        ("haas_mini_mill_5000", {"max_rpm": 999999}),
+        ("haas_mini_mill_5000", {"min_rpm": 5000, "max_rpm": 5000}),
+        ("haas_mini_mill_5000", {"travel_xyz_mm": [10.0, 300.0, 250.0]}),
+        ("haas_mini_mill_5000", {"probe_tool_number": 0}),
+        ("haas_mini_mill_5000", {"probe_tool_number": 100}),
+        ("haas_mini_mill_5000", {"probe_tool_number": True}),
+        ("haas_mini_mill_5000", {"unknown_field": 123}),
+    ):
+        with pytest.raises(ValueError):
+            resolve_machine_profile(bad_pid, bad_cfg)
+
+    assert make_probing_config(probe_tool_number=haas5k.probe_tool_number).spindle_probe.tool_number == 10
+    for bad_prb in (0, 100, True, 1.5):
+        with pytest.raises(ValueError):
+            make_probing_config(probe_tool_number=bad_prb)  # type: ignore[arg-type]
+
+    catalog = export_feeds_speeds_catalog_json()
+    assert catalog["default_machine_profile_id"] == "haas_mini_mill_5000"
+    assert any(p["id"] == "haas_mini_mill_5000" for p in catalog["machine_presets"])
+
+    if shutil.which("node") is not None:
+        app_js = Path(__file__).resolve().parents[1] / "viewer" / "app.js"
+        cutter = CutterGeometrySpec(diameter_mm=12.7, flutes=3, stickout_mm=33.66, shank_diameter_mm=12.7)
+        py_5k = compute_feeds_and_speeds(
+            "al_6061_t6", "carbide_coated", cutter, haas5k.to_envelope(), doc_mm=1.5, woc_mm=8.255
+        )
+        js_code = """
+        const fsMod = require(process.argv[1]);
+        const args = JSON.parse(process.argv[2]);
+        console.log(JSON.stringify(fsMod.computeFeedsAndSpeeds(args)));
+        """
+        payload = {
+            "stock_material_id": "al_6061_t6",
+            "tool_material_id": "carbide_coated",
+            "cutter": asdict(cutter),
+            "machine": asdict(haas5k.to_envelope()),
+            "doc_mm": 1.5,
+            "woc_mm": 8.255,
+            "aggressiveness": 1.0,
+        }
+        proc = subprocess.run(
+            ["node", "-e", js_code, str(app_js), json.dumps(payload)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        js_5k = json.loads(proc.stdout)
+        assert js_5k["spindle_rpm"] == pytest.approx(5000.0, abs=1e-4)
+        assert js_5k["spindle_rpm"] == pytest.approx(py_5k.spindle_rpm, abs=1e-4)
+        assert js_5k["feed_mm_s"] == pytest.approx(py_5k.feed_mm_s, abs=1e-4)
 

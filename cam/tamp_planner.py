@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 import struct
 import time
 from dataclasses import asdict, dataclass, field
@@ -79,10 +80,15 @@ from cam.arbitrary_cad_ops import (
     trace_iso_contours_2d,
 )
 from cam.feeds_and_speeds import (
+    DEFAULT_MACHINE_PROFILE_ID,
     INCH_MM,
+    MACHINE_PRESETS,
     MachineEnvelopeSpec,
+    MachineProfile,
     compute_feeds_and_speeds,
     compute_holemaking_feeds_and_speeds,
+    machine_profile_from_envelope,
+    resolve_machine_profile,
 )
 from cam.multi_dialect_post import (
     MultiToolPostOpInput,
@@ -1746,6 +1752,77 @@ class TAMPMultiToolResult:
     output_units: str = "mm"
     gcode_by_units: Dict[str, Dict[str, Dict[str, Any]]] = field(default_factory=dict)
     soft_jaw_result: Optional[TAMPMultiToolResult] = None
+    machine_config: Dict[str, Any] = field(default_factory=dict)
+
+
+def _validate_operations_against_machine(
+    ops: Sequence[PlannedOperationSpec],
+    stock_dims_mm: Tuple[float, float, float],
+    machine_profile: MachineProfile,
+    warnings_out: List[str],
+) -> List[PlannedOperationSpec]:
+    """Validate and enforce machine spindle RPM, travel envelope, and tool-changer limits."""
+    validated: List[PlannedOperationSpec] = []
+    clamped_ops: List[str] = []
+    cutting_tools: set[int] = set()
+    max_rpm = float(machine_profile.max_rpm)
+    min_rpm = float(machine_profile.min_rpm)
+    max_feed = float(machine_profile.max_feed_mm_s)
+
+    for op in ops:
+        is_probe = op.tool_record.entity_type == "probe" or op.op_kind == "wips_probe"
+        if not is_probe:
+            cutting_tools.add(int(op.tool_number))
+        rpm = float(op.spindle_rpm)
+        feed = float(op.base_feed_mm_s)
+        new_op = op
+        if rpm > max_rpm + 1e-6:
+            scale = max_rpm / max(rpm, 1e-6)
+            rpm = max_rpm
+            if not is_probe and op.op_kind != "ots_tool_set":
+                feed = max(0.5, feed * scale)
+            new_op = dataclasses.replace(op, spindle_rpm=round(rpm, 1), base_feed_mm_s=round(feed, 4))
+            clamped_ops.append(f"{op.op_id} (T{op.tool_number})")
+        elif rpm > 0.0 and rpm < min_rpm - 1e-6 and not is_probe and op.op_kind != "ots_tool_set":
+            new_op = dataclasses.replace(op, spindle_rpm=round(min_rpm, 1))
+        if not is_probe and op.op_kind != "ots_tool_set" and new_op.base_feed_mm_s > max_feed + 1e-6:
+            new_op = dataclasses.replace(new_op, base_feed_mm_s=round(max_feed, 4))
+        validated.append(new_op)
+
+    if clamped_ops:
+        warnings_out.append(
+            f"Clamped spindle speed to {int(round(max_rpm))} RPM ({machine_profile.label}) on {len(clamped_ops)} operation(s): "
+            + ", ".join(clamped_ops[:5])
+            + ("…" if len(clamped_ops) > 5 else "")
+        )
+
+    axis_names = ("X", "Y", "Z")
+    for ax_lbl, stock_len, travel_len in zip(axis_names, stock_dims_mm, machine_profile.travel_xyz_mm):
+        if float(stock_len) > float(travel_len) + 1e-6:
+            warnings_out.append(
+                f"Stock {ax_lbl} dimension ({float(stock_len):.1f} mm) exceeds {machine_profile.label} {ax_lbl}-axis travel ({float(travel_len):.1f} mm)."
+            )
+
+    probe_tools = {
+        int(op.tool_number)
+        for op in validated
+        if op.tool_record.entity_type == "probe" or op.op_kind == "wips_probe"
+    }
+    for prb_t in sorted(probe_tools):
+        if prb_t in cutting_tools:
+            warnings_out.append(
+                f"Cutting tool T{prb_t} conflicts with spindle probe tool number T{prb_t}."
+            )
+    used_tools = cutting_tools | probe_tools
+    if len(used_tools) > int(machine_profile.tool_changer_capacity):
+        prb_desc = (
+            f" + probe T{sorted(probe_tools)[0]}" if probe_tools else ""
+        )
+        warnings_out.append(
+            f"Program uses {len(used_tools)} ATC pocket(s) ({len(cutting_tools)} cutting{prb_desc}), exceeding {machine_profile.label} ATC capacity ({machine_profile.tool_changer_capacity} pockets); manual tool swap required."
+        )
+
+    return validated
 
 
 def _inject_ots_tool_setting_ops(
@@ -2705,6 +2782,7 @@ def plan_tamp_operations(
     library: StandardToolLibrary = DEFAULT_TOOL_LIBRARY,
     stock_material_id: str = "al_6061_t6",
     machine: Optional[MachineEnvelopeSpec] = None,
+    machine_profile: Optional[MachineProfile] = None,
     atc_swap_time_s: float = 6.0,
     unit_system: Optional[str] = None,
     allowed_tool_ids: Optional[Sequence[str]] = None,
@@ -2732,6 +2810,7 @@ def plan_tamp_operations(
             enable_spindle_wcs_probe=enable_probing,
             enable_tool_setter=enable_ots_tool_setter,
             probe_after_flip=True,
+            probe_tool_number=(machine_profile.probe_tool_number if machine_profile is not None else None),
         )
     )
 
@@ -2745,7 +2824,7 @@ def plan_tamp_operations(
         or setup_mode == "dual_op1_op2"
     )
     if use_arbitrary:
-        mach_arb = machine or MachineEnvelopeSpec(max_feed_mm_s=28.0)
+        mach_arb = machine or (machine_profile.to_envelope() if machine_profile is not None else MachineEnvelopeSpec(max_feed_mm_s=28.0))
         w_list = warnings_out if warnings_out is not None else []
         return _plan_arbitrary_cad_operations(
             features,
@@ -2763,7 +2842,7 @@ def plan_tamp_operations(
             warnings_out=w_list,
         )
 
-    mach = machine or MachineEnvelopeSpec(max_feed_mm_s=20.0)
+    mach = machine or (machine_profile.to_envelope() if machine_profile is not None else MachineEnvelopeSpec(max_feed_mm_s=20.0))
     ops: List[PlannedOperationSpec] = []
     tool_num_map: Dict[str, int] = {}
     prb_tnum = int(eff_probing.spindle_probe.tool_number)
@@ -3807,12 +3886,20 @@ def _post_seq_all_dialects(
             setup_index=op.setup_index,
             work_offset=op.work_offset,
             tool_number=op.tool_number,
-            tool_label=op.tool_record.nominal_label,
+            tool_label=(
+                re.sub(r"\bT99\b", f"T{op.tool_number}", op.tool_record.nominal_label)
+                if op.tool_record.entity_type == "probe"
+                else op.tool_record.nominal_label
+            ),
             diameter_mm=op.tool_record.diameter_mm,
             spindle_rpm=op.spindle_rpm,
             base_feed_mm_s=op.base_feed_mm_s,
             motion_plan=plan,
-            notes=op.notes,
+            notes=(
+                re.sub(r"\bT99\b", f"T{op.tool_number}", op.notes)
+                if op.tool_record.entity_type == "probe"
+                else op.notes
+            ),
             entity_type=op.tool_record.entity_type,
             stickout_mm=float(op.tool_assembly.holder_bottom_mm),
             side_touch_z_mm=(
@@ -4457,12 +4544,14 @@ def plan_and_execute_soft_jaw_fixture(
     unit_system: Optional[str] = None,
     allowed_tool_ids: Optional[Sequence[str]] = None,
     tool_material_id: Optional[str] = None,
-    atc_swap_time_s: float = 6.0,
+    atc_swap_time_s: Optional[float] = None,
     opt_iters_per_op: int = 25,
     controller_dialect: str = "haas_ngc",
     probing_config: Optional[ProbingConfig] = None,
     enable_chamfer: bool = True,
     output_units: Optional[str] = None,
+    machine: Optional[MachineEnvelopeSpec] = None,
+    machine_profile: Optional[MachineProfile] = None,
 ) -> TAMPMultiToolResult:
     """Synthesize and execute companion G56 6061-T6 soft-jaw machining for a flipped Op2 part."""
     t0 = time.perf_counter()
@@ -4471,9 +4560,22 @@ def plan_and_execute_soft_jaw_fixture(
         if (unit_system is not None or allowed_tool_ids is not None)
         else library
     )
-    eff_probing = probing_config if probing_config is not None else make_probing_config(enabled=True)
     primary_dialect = normalize_multi_dialect(controller_dialect)
-    mach = MachineEnvelopeSpec(max_feed_mm_s=28.0)
+    if machine_profile is not None:
+        eff_profile = machine_profile
+        mach = machine or eff_profile.to_envelope()
+    elif machine is not None:
+        mach = machine
+        eff_profile = machine_profile_from_envelope(machine)
+    else:
+        eff_profile = resolve_machine_profile(DEFAULT_MACHINE_PROFILE_ID)
+        mach = eff_profile.to_envelope()
+    eff_probing = (
+        probing_config
+        if probing_config is not None
+        else make_probing_config(enabled=True, probe_tool_number=eff_profile.probe_tool_number)
+    )
+    eff_atc_swap_s = float(atc_swap_time_s) if atc_swap_time_s is not None else float(eff_profile.tool_change_time_s)
     warnings_list: List[str] = []
 
     def _eff_tool_mat(rec: CatalogToolRecord) -> str:
@@ -4780,7 +4882,17 @@ def plan_and_execute_soft_jaw_fixture(
                     )
                 )
 
-    ops_injected = _inject_ots_tool_setting_ops(ops, eff_probing)
+    sj_stock_dims_pre = (
+        float(stock_max_sj[0] - stock_min_sj[0]),
+        float(stock_max_sj[1] - stock_min_sj[1]),
+        float(cavity.jaw_height_mm),
+    )
+    ops_injected = _validate_operations_against_machine(
+        _inject_ots_tool_setting_ops(ops, eff_probing),
+        sj_stock_dims_pre,
+        eff_profile,
+        warnings_list,
+    )
     ots_pos = compute_ots_table_position_mm(
         stock_min_sj, stock_max_sj, workholding_spec, setup_index=1,
         stylus_disc_diameter_mm=eff_probing.tool_setter.stylus_disc_diameter_mm,
@@ -4982,17 +5094,17 @@ def plan_and_execute_soft_jaw_fixture(
     gcode_by_units_op = {"mm": g_op_mm, "inch": g_op_in}
 
     v_naive = _serialize_multitool_variant_for_viewer(
-        "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features_sj, atc_swap_time_s,
+        "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features_sj, eff_atc_swap_s,
         gcode_by_dialect=gcode_by_units_nv[unit_out_str], primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_nv, output_units=unit_out_str,
     )
     v_same = _serialize_multitool_variant_for_viewer(
-        "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features_sj, atc_swap_time_s,
+        "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features_sj, eff_atc_swap_s,
         gcode_by_dialect=gcode_by_units_sm[unit_out_str], primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_sm, output_units=unit_out_str,
     )
     v_opt = _serialize_multitool_variant_for_viewer(
-        "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features_sj, atc_swap_time_s,
+        "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features_sj, eff_atc_swap_s,
         gcode_by_dialect=gcode_by_units_op[unit_out_str], primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_op, output_units=unit_out_str,
     )
@@ -5004,7 +5116,7 @@ def plan_and_execute_soft_jaw_fixture(
             atc_swaps += 1
         prev_tn = op.tool_number
     unique_tools = len({op.tool_number for op in ops_final})
-    atc_total = atc_swaps * atc_swap_time_s
+    atc_total = atc_swaps * eff_atc_swap_s
 
     audit = _audit_soft_jaw_safety(cavity, features_sj, opt_seq)
     haas_nc = gcode_by_units_op[unit_out_str]["haas_ngc"]["text"]
@@ -5015,6 +5127,8 @@ def plan_and_execute_soft_jaw_fixture(
         if key_tn not in tools_table:
             tdict = tool_record_to_viewer_dict(op.tool_record, holder=op.holder_spec, tool_number=op.tool_number)
             tdict["stickout_mm"] = max(float(tdict.get("stickout_mm", 0.0)), round(float(op.tool_assembly.holder_bottom_mm), 2))
+            if op.tool_record.entity_type == "probe":
+                tdict["nominal_label"] = re.sub(r"\bT99\b", f"T{op.tool_number}", str(tdict.get("nominal_label") or ""))
             if tool_material_id and op.tool_record.entity_type != "probe":
                 tdict["tool_material_id"] = tool_material_id
             tools_table[key_tn] = tdict
@@ -5022,7 +5136,12 @@ def plan_and_execute_soft_jaw_fixture(
     operations_table = [
         {
             "op_index": idx_m, "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
-            "tool_number": op.tool_number, "tool_id": op.tool_record.tool_id, "tool_label": op.tool_record.nominal_label,
+            "tool_number": op.tool_number, "tool_id": op.tool_record.tool_id,
+            "tool_label": (
+                re.sub(r"\bT99\b", f"T{op.tool_number}", op.tool_record.nominal_label)
+                if op.tool_record.entity_type == "probe"
+                else op.tool_record.nominal_label
+            ),
             "holder_label": op.holder_spec.description, "spindle_rpm": round(op.spindle_rpm, 1),
             "base_feed_mm_s": round(op.base_feed_mm_s, 3), "naive_cycle_s": mrow["naive_time_s"],
             "same_cycle_s": mrow["same_speed_time_s"], "opt_cycle_s": mrow["opt_chipload_time_s"], "notes": op.notes,
@@ -5094,6 +5213,7 @@ def plan_and_execute_soft_jaw_fixture(
         operations_table=operations_table,
         probing_config=eff_probing,
         output_units=unit_out_str,
+        machine_config=eff_profile.to_dict(),
     )
 
     t_naive = float(v_naive["cycle_time_s"])
@@ -5138,6 +5258,7 @@ def plan_and_execute_soft_jaw_fixture(
         "inward_relief_mm": cavity.inward_relief_mm,
         "dogbone_count": len(cavity.dogbone_centers_xy_mm),
         "dogbone_radius_mm": cavity.dogbone_radius_mm,
+        "machine_config": eff_profile.to_dict(),
     }
 
     return TAMPMultiToolResult(
@@ -5181,6 +5302,7 @@ def plan_and_execute_soft_jaw_fixture(
         min_vise_clearance_mm=float(audit["min_vise_clearance_mm"]),
         output_units=unit_out_str,
         gcode_by_units=gcode_by_units_op,
+        machine_config=eff_profile.to_dict(),
     )
 
 
@@ -5192,7 +5314,7 @@ def execute_tamp_pipeline(
     program_number: int = 2001,
     stock_material_id: str = "al_6061_t6",
     library: StandardToolLibrary = DEFAULT_TOOL_LIBRARY,
-    atc_swap_time_s: float = 6.0,
+    atc_swap_time_s: Optional[float] = None,
     opt_iters_per_op: int = 45,
     filename_hint: str = "",
     unit_system: Optional[str] = None,
@@ -5210,12 +5332,27 @@ def execute_tamp_pipeline(
     custom_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
     stock_top_margin_mm: float = 1.5,
     drill_tolerance_mm: Optional[float] = None,
+    machine: Optional[MachineEnvelopeSpec] = None,
+    machine_profile: Optional[MachineProfile] = None,
 ) -> TAMPMultiToolResult:
     """End-to-end STEP/STL CAD -> 6-axis B-Rep recognition -> Crib TAMP -> Persistent-IPW DiffCAM -> 6-dialect G-code."""
     t0 = time.perf_counter()
     warnings_list: List[str] = []
     unit_filter = unit_system if unit_system in ("inches", "millimeters") else None
     primary_dialect = normalize_multi_dialect(controller_dialect)
+    if machine_profile is not None:
+        eff_profile = machine_profile
+        eff_mach = machine or eff_profile.to_envelope()
+    elif machine is not None:
+        eff_mach = machine
+        eff_profile = machine_profile_from_envelope(machine)
+    else:
+        eff_profile = resolve_machine_profile(DEFAULT_MACHINE_PROFILE_ID)
+        eff_mach = eff_profile.to_envelope()
+    eff_atc_swap_s = float(atc_swap_time_s) if atc_swap_time_s is not None else float(eff_profile.tool_change_time_s)
+    use_machine_probe_num = (
+        machine_profile is not None or str(probing_profile).strip().lower() == "haas_wips_r"
+    )
     eff_probing = (
         probing_config
         if probing_config is not None
@@ -5225,6 +5362,7 @@ def execute_tamp_pipeline(
             enable_spindle_wcs_probe=enable_probing,
             enable_tool_setter=enable_ots_tool_setter,
             probe_after_flip=True,
+            probe_tool_number=(eff_profile.probe_tool_number if use_machine_probe_num else None),
         )
     )
 
@@ -5235,11 +5373,18 @@ def execute_tamp_pipeline(
         custom_stock_dims_mm=custom_stock_dims_mm,
         force_op2=(setup_mode == "dual_op1_op2"),
     )
-    ops_planned = plan_tamp_operations(
+    stock_dims_pre = (
+        float(features.stock_max_mm[0] - features.stock_min_mm[0]),
+        float(features.stock_max_mm[1] - features.stock_min_mm[1]),
+        float(features.stock_max_mm[2] - features.stock_min_mm[2]),
+    )
+    ops_planned_raw = plan_tamp_operations(
         features,
         library=library,
         stock_material_id=stock_material_id,
-        atc_swap_time_s=atc_swap_time_s,
+        machine=eff_mach,
+        machine_profile=eff_profile,
+        atc_swap_time_s=eff_atc_swap_s,
         unit_system=unit_filter,
         allowed_tool_ids=allowed_tool_ids,
         tool_material_override=tool_material_id,
@@ -5252,6 +5397,9 @@ def execute_tamp_pipeline(
         enable_threading=enable_threading,
         drill_tolerance_mm=drill_tolerance_mm,
         warnings_out=warnings_list,
+    )
+    ops_planned = _validate_operations_against_machine(
+        ops_planned_raw, stock_dims_pre, eff_profile, warnings_list
     )
 
     use_arbitrary = (
@@ -5936,17 +6084,17 @@ def execute_tamp_pipeline(
     gcode_opt = gcode_by_units_opt[unit_out_str]
 
     v_naive = _serialize_multitool_variant_for_viewer(
-        "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features, atc_swap_time_s,
+        "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features, eff_atc_swap_s,
         gcode_by_dialect=gcode_naive, primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_naive, output_units=unit_out_str,
     )
     v_same = _serialize_multitool_variant_for_viewer(
-        "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features, atc_swap_time_s,
+        "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features, eff_atc_swap_s,
         gcode_by_dialect=gcode_same, primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_same, output_units=unit_out_str,
     )
     v_opt = _serialize_multitool_variant_for_viewer(
-        "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features, atc_swap_time_s,
+        "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features, eff_atc_swap_s,
         gcode_by_dialect=gcode_opt, primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_opt, output_units=unit_out_str,
     )
@@ -5959,7 +6107,7 @@ def execute_tamp_pipeline(
             atc_swaps += 1
         prev_tn = op.tool_number
     unique_tools = len({op.tool_number for op in ops_final})
-    atc_total = atc_swaps * atc_swap_time_s
+    atc_total = atc_swaps * eff_atc_swap_s
 
     audit = _audit_multitool_safety(features, opt_seq, op2_jaw_top_z_mm=jaw_top_s2_mm)
     haas_nc = (
@@ -5978,6 +6126,8 @@ def execute_tamp_pipeline(
                 float(tdict.get("stickout_mm", 0.0)),
                 round(float(op.tool_assembly.holder_bottom_mm), 2),
             )
+            if op.tool_record.entity_type == "probe":
+                tdict["nominal_label"] = re.sub(r"\bT99\b", f"T{op.tool_number}", str(tdict.get("nominal_label") or ""))
             if tool_material_id and op.tool_record.entity_type != "probe":
                 tdict["tool_material_id"] = tool_material_id
             tools_table[key_tn] = tdict
@@ -5993,7 +6143,11 @@ def execute_tamp_pipeline(
                 "work_offset": op.work_offset,
                 "tool_number": op.tool_number,
                 "tool_id": op.tool_record.tool_id,
-                "tool_label": op.tool_record.nominal_label,
+                "tool_label": (
+                    re.sub(r"\bT99\b", f"T{op.tool_number}", op.tool_record.nominal_label)
+                    if op.tool_record.entity_type == "probe"
+                    else op.tool_record.nominal_label
+                ),
                 "holder_label": op.holder_spec.description,
                 "spindle_rpm": round(op.spindle_rpm, 1),
                 "base_feed_mm_s": round(op.base_feed_mm_s, 3),
@@ -6087,12 +6241,14 @@ def execute_tamp_pipeline(
             unit_system=unit_filter,
             allowed_tool_ids=allowed_tool_ids,
             tool_material_id=tool_material_id,
-            atc_swap_time_s=atc_swap_time_s,
+            atc_swap_time_s=eff_atc_swap_s,
             opt_iters_per_op=opt_iters_per_op,
             controller_dialect=primary_dialect,
             probing_config=eff_probing,
             enable_chamfer=enable_chamfer,
             output_units=unit_out_str,
+            machine=eff_mach,
+            machine_profile=eff_profile,
         )
         sj_meta = soft_jaw_res.cad_metadata
         soft_jaw_summary = {
@@ -6134,6 +6290,7 @@ def execute_tamp_pipeline(
         auto_stock_dims_mm=auto_dims,
         has_custom_stock=bool(features.has_custom_stock),
         soft_jaw_summary=soft_jaw_summary,
+        machine_config=eff_profile.to_dict(),
     )
 
     cad_metadata: Dict[str, Any] = {
@@ -6164,6 +6321,7 @@ def execute_tamp_pipeline(
         "features_summary": ", ".join(feat_parts),
         "unit_library_label": unit_lib_label,
         "primary_dialect": primary_dialect,
+        "machine_config": eff_profile.to_dict(),
         "warnings": list(warnings_list),
         "plan_options": {
             "unit_system": unit_system or "both",
@@ -6177,6 +6335,8 @@ def execute_tamp_pipeline(
             "enable_threading": bool(enable_threading),
             "opt_iters": int(opt_iters_per_op),
             "drill_tolerance_mm": round(float(drill_tolerance_mm), 4) if drill_tolerance_mm is not None else None,
+            "machine_profile_id": eff_profile.id,
+            "machine_config": eff_profile.to_dict(),
         },
     }
 
@@ -6228,6 +6388,7 @@ def execute_tamp_pipeline(
         output_units=unit_out_str,
         gcode_by_units=gcode_by_units_opt,
         soft_jaw_result=soft_jaw_res,
+        machine_config=eff_profile.to_dict(),
     )
 
 
@@ -6397,7 +6558,8 @@ def export_tamp_result_to_viewer_bundle(
         "nominal_doc_mm": round(float(op0.doc_mm), 3),
         "nominal_woc_mm": round(float(op0.woc_mm), 3),
         "max_accel_mm_s2": 150.0,
-        "rapid_mm_s": 100.0,
+        "rapid_mm_s": float(res.machine_config.get("rapid_xy_mm_s", 100.0)) if res.machine_config else 100.0,
+        "machine_config": dict(res.machine_config) if res.machine_config else None,
         "stock_min_mm": list(feats.stock_min_mm),
         "stock_max_mm": list(feats.stock_max_mm),
         "pocket_min_mm": [pck0.min_xy_mm[0], pck0.min_xy_mm[1], pck0.floor_z_mm],

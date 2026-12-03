@@ -15,9 +15,11 @@ the static mathematical specification in ``HSMAdvisor_chip_load_algorithm.md``:
 
 from __future__ import annotations
 
+import dataclasses
 import math
+import re
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -108,6 +110,363 @@ class MachineEnvelopeSpec:
     spindle_power_kw: float = 5.6
     max_machine_torque_nm: float = 23.0
     max_cutting_force_n: float = 1200.0
+
+
+@dataclass(frozen=True)
+class MachineProfile:
+    """Full CNC machine configuration aligned with Fusion machine properties."""
+
+    id: str
+    label: str
+    vendor: str
+    model: str
+    default_dialect: str
+    spindle_taper: str
+    min_rpm: float
+    max_rpm: float
+    spindle_power_kw: float
+    max_machine_torque_nm: float
+    peak_torque_rpm: float
+    max_cutting_force_n: float
+    max_feed_mm_s: float
+    rapid_xy_mm_s: float
+    rapid_z_mm_s: float
+    travel_xyz_mm: Tuple[float, float, float]
+    tool_changer_capacity: int
+    tool_change_time_s: float
+    probe_tool_number: int = 10
+    coolants: Tuple[str, ...] = ("flood",)
+
+    def to_envelope(self) -> MachineEnvelopeSpec:
+        """Convert to the physical :class:`MachineEnvelopeSpec` used by feeds & speeds."""
+        return MachineEnvelopeSpec(
+            min_rpm=float(self.min_rpm),
+            max_rpm=float(self.max_rpm),
+            max_feed_mm_s=float(self.max_feed_mm_s),
+            rapid_xy_mm_s=float(self.rapid_xy_mm_s),
+            rapid_z_mm_s=float(self.rapid_z_mm_s),
+            spindle_power_kw=float(self.spindle_power_kw),
+            max_machine_torque_nm=float(self.max_machine_torque_nm),
+            max_cutting_force_n=float(self.max_cutting_force_n),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        return {
+            "id": self.id,
+            "label": self.label,
+            "vendor": self.vendor,
+            "model": self.model,
+            "default_dialect": self.default_dialect,
+            "spindle_taper": self.spindle_taper,
+            "min_rpm": float(self.min_rpm),
+            "max_rpm": float(self.max_rpm),
+            "spindle_power_kw": float(self.spindle_power_kw),
+            "max_machine_torque_nm": float(self.max_machine_torque_nm),
+            "peak_torque_rpm": float(self.peak_torque_rpm),
+            "max_cutting_force_n": float(self.max_cutting_force_n),
+            "max_feed_mm_s": float(self.max_feed_mm_s),
+            "rapid_xy_mm_s": float(self.rapid_xy_mm_s),
+            "rapid_z_mm_s": float(self.rapid_z_mm_s),
+            "travel_xyz_mm": [float(c) for c in self.travel_xyz_mm],
+            "tool_changer_capacity": int(self.tool_changer_capacity),
+            "tool_change_time_s": float(self.tool_change_time_s),
+            "probe_tool_number": int(self.probe_tool_number),
+            "coolants": list(self.coolants),
+        }
+
+
+DEFAULT_MACHINE_PROFILE_ID: str = "haas_mini_mill_5000"
+
+MACHINE_PRESETS: Dict[str, MachineProfile] = {
+    "haas_mini_mill_5000": MachineProfile(
+        id="haas_mini_mill_5000",
+        label="Haas Mini Mill (5,000 RPM)",
+        vendor="Haas Automation",
+        model="Mini Mill",
+        default_dialect="haas_ngc",
+        spindle_taper="CT40",
+        min_rpm=100.0,
+        max_rpm=5000.0,
+        spindle_power_kw=5.6,
+        max_machine_torque_nm=45.0,
+        peak_torque_rpm=1200.0,
+        max_cutting_force_n=1200.0,
+        max_feed_mm_s=50.0,
+        rapid_xy_mm_s=150.0,
+        rapid_z_mm_s=100.0,
+        travel_xyz_mm=(406.4, 304.8, 254.0),
+        tool_changer_capacity=10,
+        tool_change_time_s=4.2,
+        probe_tool_number=10,
+    ),
+    "haas_mini_mill_6000": MachineProfile(
+        id="haas_mini_mill_6000",
+        label="Haas Mini Mill NGC (6,000 RPM)",
+        vendor="Haas Automation",
+        model="Mini Mill NGC",
+        default_dialect="haas_ngc",
+        spindle_taper="CT40",
+        min_rpm=100.0,
+        max_rpm=6000.0,
+        spindle_power_kw=5.6,
+        max_machine_torque_nm=45.0,
+        peak_torque_rpm=1200.0,
+        max_cutting_force_n=1200.0,
+        max_feed_mm_s=50.0,
+        rapid_xy_mm_s=150.0,
+        rapid_z_mm_s=100.0,
+        travel_xyz_mm=(406.4, 304.8, 254.0),
+        tool_changer_capacity=10,
+        tool_change_time_s=4.2,
+        probe_tool_number=10,
+    ),
+    "haas_mini_mill_8000": MachineProfile(
+        id="haas_mini_mill_8000",
+        label="Haas Super Mini Mill (8,000 RPM)",
+        vendor="Haas Automation",
+        model="Super Mini Mill",
+        default_dialect="haas_ngc",
+        spindle_taper="CT40",
+        min_rpm=100.0,
+        max_rpm=8000.0,
+        spindle_power_kw=5.6,
+        max_machine_torque_nm=23.0,
+        peak_torque_rpm=2000.0,
+        max_cutting_force_n=1200.0,
+        max_feed_mm_s=50.0,
+        rapid_xy_mm_s=120.0,
+        rapid_z_mm_s=80.0,
+        travel_xyz_mm=(406.4, 304.8, 254.0),
+        tool_changer_capacity=10,
+        tool_change_time_s=3.5,
+        probe_tool_number=10,
+    ),
+    "haas_vf2_8100": MachineProfile(
+        id="haas_vf2_8100",
+        label="Haas VF-2 (8,100 RPM)",
+        vendor="Haas Automation",
+        model="VF-2",
+        default_dialect="haas_ngc",
+        spindle_taper="CT40",
+        min_rpm=100.0,
+        max_rpm=8100.0,
+        spindle_power_kw=22.4,
+        max_machine_torque_nm=122.0,
+        peak_torque_rpm=2000.0,
+        max_cutting_force_n=3500.0,
+        max_feed_mm_s=275.0,
+        rapid_xy_mm_s=423.0,
+        rapid_z_mm_s=423.0,
+        travel_xyz_mm=(762.0, 406.4, 508.0),
+        tool_changer_capacity=20,
+        tool_change_time_s=4.2,
+        probe_tool_number=20,
+    ),
+    "fanuc_robodrill_24000": MachineProfile(
+        id="fanuc_robodrill_24000",
+        label="FANUC Robodrill α-D21MiB5 (24,000 RPM)",
+        vendor="FANUC",
+        model="Robodrill α-D21MiB5",
+        default_dialect="robodrill",
+        spindle_taper="BT30",
+        min_rpm=100.0,
+        max_rpm=24000.0,
+        spindle_power_kw=11.0,
+        max_machine_torque_nm=35.0,
+        peak_torque_rpm=3000.0,
+        max_cutting_force_n=1600.0,
+        max_feed_mm_s=120.0,
+        rapid_xy_mm_s=400.0,
+        rapid_z_mm_s=400.0,
+        travel_xyz_mm=(500.0, 400.0, 330.0),
+        tool_changer_capacity=21,
+        tool_change_time_s=1.6,
+        probe_tool_number=21,
+    ),
+    "tormach_1100mx_10000": MachineProfile(
+        id="tormach_1100mx_10000",
+        label="Tormach 1100MX (10,000 RPM)",
+        vendor="Tormach",
+        model="1100MX",
+        default_dialect="rs274",
+        spindle_taper="BT30",
+        min_rpm=100.0,
+        max_rpm=10000.0,
+        spindle_power_kw=1.5,
+        max_machine_torque_nm=10.5,
+        peak_torque_rpm=1500.0,
+        max_cutting_force_n=600.0,
+        max_feed_mm_s=45.0,
+        rapid_xy_mm_s=127.0,
+        rapid_z_mm_s=127.0,
+        travel_xyz_mm=(457.2, 279.4, 412.75),
+        tool_changer_capacity=12,
+        tool_change_time_s=6.0,
+        probe_tool_number=99,
+    ),
+}
+
+_MACHINE_FLOAT_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "min_rpm": (10.0, 30000.0),
+    "max_rpm": (200.0, 60000.0),
+    "spindle_power_kw": (0.2, 100.0),
+    "max_machine_torque_nm": (1.0, 1000.0),
+    "peak_torque_rpm": (50.0, 30000.0),
+    "max_cutting_force_n": (50.0, 50000.0),
+    "max_feed_mm_s": (1.0, 1000.0),
+    "rapid_xy_mm_s": (1.0, 2000.0),
+    "rapid_z_mm_s": (1.0, 2000.0),
+    "tool_change_time_s": (0.5, 60.0),
+}
+_MACHINE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "tool_changer_capacity": (1, 200),
+    "probe_tool_number": (1, 99),
+}
+_MACHINE_META_SAFE_RE = re.compile(r"[^A-Za-z0-9 _.,/+()-]+")
+_MACHINE_PASSTHROUGH_META_KEYS = frozenset({"id", "default_dialect", "coolants"})
+_MACHINE_TEXT_META_KEYS = frozenset({"label", "vendor", "model", "spindle_taper"})
+
+
+def _parse_finite_float(raw: Any, field_name: str, lo: float, hi: float) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"machine_config.{field_name} must be a finite number.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"machine_config.{field_name} must be a finite number.") from exc
+    if not math.isfinite(val) or val < lo or val > hi:
+        raise ValueError(f"machine_config.{field_name} must be between {lo:g} and {hi:g}.")
+    return float(val)
+
+
+def resolve_machine_profile(
+    profile_id: Optional[str] = None,
+    overrides: Optional[Mapping[str, Any]] = None,
+) -> MachineProfile:
+    """Resolve a validated :class:`MachineProfile` from a preset ID and optional overrides."""
+    if profile_id is None or str(profile_id).strip() == "":
+        pid = DEFAULT_MACHINE_PROFILE_ID
+    elif not isinstance(profile_id, str):
+        raise ValueError("machine_profile_id must be a string.")
+    else:
+        pid = profile_id.strip().lower()
+
+    if pid == "custom":
+        base = dataclasses.replace(
+            MACHINE_PRESETS[DEFAULT_MACHINE_PROFILE_ID],
+            id="custom",
+            label="Custom CNC Mill",
+            vendor="Custom",
+            model="Custom",
+        )
+    elif pid in MACHINE_PRESETS:
+        base = MACHINE_PRESETS[pid]
+    else:
+        raise ValueError(f"Unsupported machine_profile_id: {profile_id!r}.")
+
+    if overrides is None:
+        return base
+    if not isinstance(overrides, Mapping):
+        raise ValueError("machine_config must be a mapping.")
+
+    updates: Dict[str, Any] = {}
+    numeric_changed = False
+    for key, raw_val in overrides.items():
+        if key in _MACHINE_PASSTHROUGH_META_KEYS:
+            continue
+        if key in _MACHINE_TEXT_META_KEYS:
+            if raw_val is not None:
+                if not isinstance(raw_val, str):
+                    raise ValueError(f"machine_config.{key} must be a string.")
+                cleaned = _MACHINE_META_SAFE_RE.sub("", raw_val).strip()[:48]
+                if cleaned:
+                    updates[key] = cleaned
+            continue
+        if key in _MACHINE_FLOAT_BOUNDS:
+            lo, hi = _MACHINE_FLOAT_BOUNDS[key]
+            val = _parse_finite_float(raw_val, key, lo, hi)
+            updates[key] = val
+            if abs(val - float(getattr(base, key))) > 1e-6:
+                numeric_changed = True
+            continue
+        if key in _MACHINE_INT_BOUNDS:
+            lo_i, hi_i = _MACHINE_INT_BOUNDS[key]
+            if isinstance(raw_val, bool):
+                raise ValueError(f"machine_config.{key} must be an integer.")
+            try:
+                ival = int(raw_val)
+                if isinstance(raw_val, float) and (not math.isfinite(raw_val) or float(ival) != raw_val):
+                    raise ValueError("non-integer float")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"machine_config.{key} must be an integer between {lo_i} and {hi_i}.") from exc
+            if ival < lo_i or ival > hi_i:
+                raise ValueError(f"machine_config.{key} must be between {lo_i} and {hi_i}.")
+            updates[key] = ival
+            if ival != int(getattr(base, key)):
+                numeric_changed = True
+            continue
+        if key == "travel_xyz_mm":
+            if not isinstance(raw_val, (list, tuple)) or len(raw_val) != 3:
+                raise ValueError("machine_config.travel_xyz_mm must be a 3-element [X, Y, Z] array.")
+            trip = tuple(
+                _parse_finite_float(c, f"travel_xyz_mm[{idx}]", 50.0, 5000.0)
+                for idx, c in enumerate(raw_val)
+            )
+            updates["travel_xyz_mm"] = trip
+            if any(abs(a - b) > 1e-6 for a, b in zip(trip, base.travel_xyz_mm)):
+                numeric_changed = True
+            continue
+        raise ValueError(f"Unsupported machine_config field: {key!r}.")
+
+    resolved = dataclasses.replace(base, **updates)
+    if resolved.min_rpm >= resolved.max_rpm:
+        raise ValueError("machine_config.min_rpm must be strictly less than max_rpm.")
+
+    if numeric_changed and pid != "custom":
+        resolved = dataclasses.replace(
+            resolved,
+            id="custom",
+            label=f"{base.model} ({int(round(resolved.max_rpm)):,} RPM Custom)",
+        )
+    elif pid == "custom" and "label" not in updates:
+        resolved = dataclasses.replace(
+            resolved,
+            label=f"Custom CNC Mill ({int(round(resolved.max_rpm)):,} RPM)",
+        )
+    return resolved
+
+
+def machine_profile_from_envelope(env: MachineEnvelopeSpec) -> MachineProfile:
+    """Wrap a bare :class:`MachineEnvelopeSpec` in a :class:`MachineProfile`."""
+    base = MACHINE_PRESETS[DEFAULT_MACHINE_PROFILE_ID]
+    is_default_5k = (
+        abs(env.min_rpm - base.min_rpm) <= 1e-6
+        and abs(env.max_rpm - base.max_rpm) <= 1e-6
+        and abs(env.spindle_power_kw - base.spindle_power_kw) <= 1e-6
+        and abs(env.max_machine_torque_nm - base.max_machine_torque_nm) <= 1e-6
+        and abs(env.max_cutting_force_n - base.max_cutting_force_n) <= 1e-6
+        and abs(env.max_feed_mm_s - base.max_feed_mm_s) <= 1e-6
+        and abs(env.rapid_xy_mm_s - base.rapid_xy_mm_s) <= 1e-6
+        and abs(env.rapid_z_mm_s - base.rapid_z_mm_s) <= 1e-6
+    )
+    if is_default_5k:
+        return base
+    return dataclasses.replace(
+        base,
+        id="custom",
+        label=f"Custom CNC Envelope ({int(round(env.max_rpm)):,} RPM)",
+        vendor="Custom",
+        model="Custom",
+        min_rpm=float(env.min_rpm),
+        max_rpm=float(env.max_rpm),
+        max_feed_mm_s=float(env.max_feed_mm_s),
+        rapid_xy_mm_s=float(env.rapid_xy_mm_s),
+        rapid_z_mm_s=float(env.rapid_z_mm_s),
+        spindle_power_kw=float(env.spindle_power_kw),
+        max_machine_torque_nm=float(env.max_machine_torque_nm),
+        max_cutting_force_n=float(env.max_cutting_force_n),
+    )
 
 
 @dataclass(frozen=True)
@@ -601,7 +960,7 @@ def compute_feeds_and_speeds(
 
 
 def export_feeds_speeds_catalog_json() -> Dict[str, object]:
-    """Export material, tool, and diameter lookup tables for exact frontend parity."""
+    """Export material, tool, machine preset, and diameter lookup tables for exact frontend parity."""
     return {
         "inch_mm": INCH_MM,
         "endmill_diameter_ipt_table_in": [
@@ -610,6 +969,8 @@ def export_feeds_speeds_catalog_json() -> Dict[str, object]:
         "stock_materials": [asdict(m) for m in STOCK_MATERIALS.values()],
         "tool_materials": [asdict(t) for t in TOOL_MATERIALS.values()],
         "default_machine": asdict(MachineEnvelopeSpec()),
+        "default_machine_profile_id": DEFAULT_MACHINE_PROFILE_ID,
+        "machine_presets": [p.to_dict() for p in MACHINE_PRESETS.values()],
     }
 
 

@@ -240,8 +240,9 @@ def _emit_probing_cycle(
     cfg: MachineConfig,
     xyz_p: int,
     feed_p: int,
+    probe_tool_number: int = 99,
 ) -> None:
-    """Append authentic controller-specific spindle probe WCS calibration blocks (``T99``)."""
+    """Append authentic controller-specific spindle probe WCS calibration blocks."""
     w_num, p_idx = _wcs_number_for_probe(work_offset)
     sx_out = fmt_real(float(len_out(max(1.0, float(stock_dims_mm[0])), cfg)), xyz_p, force_decimal=True)
     sy_out = fmt_real(float(len_out(max(1.0, float(stock_dims_mm[1])), cfg)), xyz_p, force_decimal=True)
@@ -249,14 +250,15 @@ def _emit_probing_cycle(
     z_approach_out = fmt_real(float(len_out(10.0, cfg)), xyz_p, force_decimal=True)
     z_web_depth_out = fmt_real(float(len_out(-5.0, cfg)), xyz_p, force_decimal=True)
     f_probe = fmt_real(float(feed_out(1500.0, cfg)), feed_p, force_decimal=True)
+    t_num = int(probe_tool_number)
 
     lines.append(
         f"(--- SETUP {setup_index} SPINDLE PROBE WCS DATUM {work_offset} ---)"
     )
-    lines.append("T99 M6")
+    lines.append(f"T{t_num} M6")
     lines.append(work_offset)
     lines.append("G90 G0 X0.0 Y0.0")
-    lines.append(f"G43 H99 Z{z_safe_out}")
+    lines.append(f"G43 H{t_num} Z{z_safe_out}")
 
     if dialect_id == "haas_ngc":
         lines.extend(
@@ -322,7 +324,10 @@ def format_multitool_program(
     units = _normalize_output_units(unit_output)
     cfg = MachineConfig(units=units)
 
-    has_any_probe_op = any(op.op_kind == "wips_probe" or int(op.tool_number) == 99 for op in ops)
+    has_any_probe_op = any(
+        op.op_kind == "wips_probe" or "probe" in str(op.op_id).lower() or int(op.tool_number) == 99
+        for op in ops
+    )
     eff_probing = (
         probing_config
         if probing_config is not None

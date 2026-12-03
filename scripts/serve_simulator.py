@@ -53,7 +53,13 @@ WORKSPACE_ROOT = PROJECT_ROOT.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from cam.feeds_and_speeds import STOCK_MATERIALS, TOOL_MATERIALS
+from cam.feeds_and_speeds import (
+    DEFAULT_MACHINE_PROFILE_ID,
+    MACHINE_PRESETS,
+    STOCK_MATERIALS,
+    TOOL_MATERIALS,
+    resolve_machine_profile,
+)
 from cam.multi_dialect_post import SUPPORTED_MULTI_DIALECTS
 from cam.probing import PROBING_DRIVERS
 from cam.step_brep import is_step_payload
@@ -680,6 +686,8 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 "tool_catalog": srv.tool_catalog_cache,
                 "example_parts": ex_list,
                 "dynamic_cases": dyn_cases,
+                "default_machine_profile_id": DEFAULT_MACHINE_PROFILE_ID,
+                "machine_presets": [p.to_dict() for p in MACHINE_PRESETS.values()],
             },
             set_sid=sid,
         )
@@ -915,6 +923,28 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported controller_dialect."})
             return
 
+        raw_machine_profile_id = req_data.get("machine_profile_id")
+        if raw_machine_profile_id is not None and raw_machine_profile_id != "":
+            if not isinstance(raw_machine_profile_id, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported machine_profile_id."})
+                return
+            machine_profile_id_clean = raw_machine_profile_id.strip().lower()
+            if machine_profile_id_clean not in MACHINE_PRESETS and machine_profile_id_clean != "custom":
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported machine_profile_id."})
+                return
+        else:
+            machine_profile_id_clean = DEFAULT_MACHINE_PROFILE_ID
+
+        raw_machine_config = req_data.get("machine_config")
+        if raw_machine_config is not None and not isinstance(raw_machine_config, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "machine_config must be a JSON object."})
+            return
+        try:
+            resolved_machine = resolve_machine_profile(machine_profile_id_clean, raw_machine_config)
+        except ValueError as mach_err:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(mach_err)})
+            return
+
         try:
             opt_iters = max(4, min(80, int(req_data.get("opt_iters", 28))))
         except (TypeError, ValueError):
@@ -1119,6 +1149,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 custom_stock_dims_mm=custom_stock_dims_mm,
                 stock_top_margin_mm=stock_top_margin_mm,
                 drill_tolerance_mm=drill_tolerance_mm,
+                machine_profile=resolved_machine,
             )
             _, manifest_entry = export_tamp_result_to_viewer_bundle(
                 res,

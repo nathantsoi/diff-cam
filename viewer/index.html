@@ -90,6 +90,15 @@
         <select id="tool-mat-select" class="select-input" aria-label="Select cutting tool substrate and coating"></select>
       </label>
 
+      <div id="bar-machine-group" class="field-group machine-bar-group">
+        <span class="field-label">Machine · Max RPM · Probe T#</span>
+        <div class="stock-xyz-row">
+          <select id="machine-preset-select" class="select-input" aria-label="Select CNC machine profile"></select>
+          <input id="bar-max-rpm" class="stock-num-input rpm-num-input" type="number" step="100" min="200" max="60000" value="5000" aria-label="Maximum spindle RPM" title="Machine maximum spindle speed (RPM)" />
+          <input id="bar-probe-tool" class="stock-num-input probe-tnum-input" type="number" step="1" min="1" max="99" value="10" aria-label="Probe tool number" title="Spindle probe tool/pocket number (T#)" />
+        </div>
+      </div>
+
       <div id="bar-stock-group" class="field-group stock-bar-group">
         <div class="stock-bar-label-row">
           <span class="field-label">Stock (<span id="bar-stock-unit">mm</span>)</span>
@@ -194,6 +203,28 @@
         <canvas id="gl-canvas"></canvas>
 
         <div id="sbs-overlay" class="sbs-overlay hidden" aria-live="polite"></div>
+
+        <div id="replan-progress-overlay" class="replan-progress-overlay hidden" role="status" aria-live="polite" aria-busy="true">
+          <div class="replan-progress-card">
+            <div class="replan-progress-head">
+              <span class="replan-spinner" aria-hidden="true"></span>
+              <div class="replan-progress-titles">
+                <div id="replan-progress-title" class="replan-progress-title">Re-Planning Toolpaths…</div>
+                <div id="replan-progress-detail" class="replan-progress-detail">Preparing CAD &amp; machine configuration…</div>
+              </div>
+              <span id="replan-progress-elapsed" class="replan-progress-elapsed">0.0s</span>
+            </div>
+            <div class="replan-progress-track" aria-hidden="true">
+              <div id="replan-progress-bar" class="replan-progress-bar"></div>
+            </div>
+            <ol id="replan-stage-list" class="replan-stage-list">
+              <li class="replan-stage-item" data-stage="0">B-Rep Feature &amp; Workholding Analysis</li>
+              <li class="replan-stage-item" data-stage="1">Tool Crib TAMP &amp; Feeds/Speeds Solve</li>
+              <li class="replan-stage-item" data-stage="2">Persistent-IPW CWE &amp; Soft-Jaw Optimization</li>
+              <li class="replan-stage-item" data-stage="3">Multi-Dialect G-Code Post &amp; 3D Reload</li>
+            </ol>
+          </div>
+        </div>
 
         <div id="hud-dro" class="hud-dro" aria-live="polite">
           <div class="dro-header-row">
@@ -409,6 +440,58 @@
           </label>
         </div>
 
+        <div class="modal-machine-box">
+          <div class="modal-machine-header">
+            <span class="field-label">Machine Configuration</span>
+            <select id="mach-machine-preset" class="select-input" aria-label="Select CNC machine preset"></select>
+          </div>
+          <div id="mach-machine-summary" class="modal-stock-sub">
+            Haas Automation Mini Mill · CT40 · 10-pocket ATC · 16.0 &times; 12.0 &times; 10.0 in (406.4 &times; 304.8 &times; 254.0 mm)
+          </div>
+          <div class="modal-machine-grid">
+            <label class="field-group" for="mach-max-rpm">
+              <span class="field-label">Max Spindle RPM</span>
+              <input id="mach-max-rpm" class="select-input" type="number" step="100" min="200" max="60000" value="5000" />
+            </label>
+            <label class="field-group" for="mach-min-rpm">
+              <span class="field-label">Min Spindle RPM</span>
+              <input id="mach-min-rpm" class="select-input" type="number" step="50" min="10" max="30000" value="100" />
+            </label>
+            <label class="field-group" for="mach-power-kw">
+              <span class="field-label">Spindle Power (kW)</span>
+              <input id="mach-power-kw" class="select-input" type="number" step="0.1" min="0.2" max="100" value="5.6" />
+            </label>
+            <label class="field-group" for="mach-torque-nm">
+              <span class="field-label">Max Torque (Nm)</span>
+              <input id="mach-torque-nm" class="select-input" type="number" step="0.5" min="1" max="1000" value="45" />
+            </label>
+            <label class="field-group" for="mach-max-feed">
+              <span class="field-label">Max Feed (mm/s)</span>
+              <input id="mach-max-feed" class="select-input" type="number" step="1" min="1" max="1000" value="50" />
+            </label>
+            <label class="field-group" for="mach-atc-tools">
+              <span class="field-label">ATC Pockets</span>
+              <input id="mach-atc-tools" class="select-input" type="number" step="1" min="1" max="200" value="10" />
+            </label>
+            <label class="field-group" for="mach-probe-tool">
+              <span class="field-label">Probe Tool (T#)</span>
+              <input id="mach-probe-tool" class="select-input" type="number" step="1" min="1" max="99" value="10" />
+            </label>
+            <label class="field-group" for="mach-travel-x">
+              <span class="field-label">Travel X (mm)</span>
+              <input id="mach-travel-x" class="select-input" type="number" step="1" min="50" max="5000" value="406.4" />
+            </label>
+            <label class="field-group" for="mach-travel-y">
+              <span class="field-label">Travel Y (mm)</span>
+              <input id="mach-travel-y" class="select-input" type="number" step="1" min="50" max="5000" value="304.8" />
+            </label>
+            <label class="field-group" for="mach-travel-z">
+              <span class="field-label">Travel Z (mm)</span>
+              <input id="mach-travel-z" class="select-input" type="number" step="1" min="50" max="5000" value="254" />
+            </label>
+          </div>
+        </div>
+
         <div class="modal-stock-box">
           <div class="modal-stock-header">
             <span class="field-label">Workpiece Stock Size (<span id="mach-stock-unit-label">mm</span>)</span>
@@ -447,6 +530,17 @@
           <label class="toggle-pill"><input type="checkbox" id="chk-mach-chamfer" checked="checked"> <span>Auto Chamfer / Countersink</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-mach-thread" checked="checked"> <span>Auto Helical Thread Milling</span></label>
           <button type="button" id="btn-jump-crib" class="btn btn-tiny">Configure Tool Crib (<span id="modal-crib-count">0</span> selected) &rarr;</button>
+        </div>
+
+        <div id="mach-modal-progress" class="modal-progress-box hidden" role="status" aria-live="polite">
+          <div class="modal-progress-row">
+            <span class="replan-spinner replan-spinner-sm" aria-hidden="true"></span>
+            <span id="mach-modal-stage" class="modal-progress-stage">Analyzing CAD &amp; workholding…</span>
+            <span id="mach-modal-elapsed" class="replan-progress-elapsed">0.0s</span>
+          </div>
+          <div class="replan-progress-track" aria-hidden="true">
+            <div class="replan-progress-bar"></div>
+          </div>
         </div>
 
         <div id="mach-status-box" class="status-banner hidden" aria-live="polite"></div>

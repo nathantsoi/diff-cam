@@ -275,6 +275,136 @@
     },
   };
 
+  const DEFAULT_MACHINE_PROFILE_ID = "haas_mini_mill_5000";
+  const DEFAULT_MACHINE_PRESETS = [
+    {
+      id: "haas_mini_mill_5000",
+      label: "Haas Mini Mill (5,000 RPM)",
+      vendor: "Haas Automation",
+      model: "Mini Mill",
+      default_dialect: "haas_ngc",
+      spindle_taper: "CT40",
+      min_rpm: 100.0,
+      max_rpm: 5000.0,
+      spindle_power_kw: 5.6,
+      max_machine_torque_nm: 45.0,
+      peak_torque_rpm: 1200.0,
+      max_cutting_force_n: 1200.0,
+      max_feed_mm_s: 50.0,
+      rapid_xy_mm_s: 150.0,
+      rapid_z_mm_s: 100.0,
+      travel_xyz_mm: [406.4, 304.8, 254.0],
+      tool_changer_capacity: 10,
+      tool_change_time_s: 4.2,
+      probe_tool_number: 10,
+    },
+    {
+      id: "haas_mini_mill_6000",
+      label: "Haas Mini Mill NGC (6,000 RPM)",
+      vendor: "Haas Automation",
+      model: "Mini Mill NGC",
+      default_dialect: "haas_ngc",
+      spindle_taper: "CT40",
+      min_rpm: 100.0,
+      max_rpm: 6000.0,
+      spindle_power_kw: 5.6,
+      max_machine_torque_nm: 45.0,
+      peak_torque_rpm: 1200.0,
+      max_cutting_force_n: 1200.0,
+      max_feed_mm_s: 50.0,
+      rapid_xy_mm_s: 150.0,
+      rapid_z_mm_s: 100.0,
+      travel_xyz_mm: [406.4, 304.8, 254.0],
+      tool_changer_capacity: 10,
+      tool_change_time_s: 4.2,
+      probe_tool_number: 10,
+    },
+    {
+      id: "haas_mini_mill_8000",
+      label: "Haas Super Mini Mill (8,000 RPM)",
+      vendor: "Haas Automation",
+      model: "Super Mini Mill",
+      default_dialect: "haas_ngc",
+      spindle_taper: "CT40",
+      min_rpm: 100.0,
+      max_rpm: 8000.0,
+      spindle_power_kw: 5.6,
+      max_machine_torque_nm: 23.0,
+      peak_torque_rpm: 2000.0,
+      max_cutting_force_n: 1200.0,
+      max_feed_mm_s: 50.0,
+      rapid_xy_mm_s: 120.0,
+      rapid_z_mm_s: 80.0,
+      travel_xyz_mm: [406.4, 304.8, 254.0],
+      tool_changer_capacity: 10,
+      tool_change_time_s: 3.5,
+      probe_tool_number: 10,
+    },
+    {
+      id: "haas_vf2_8100",
+      label: "Haas VF-2 (8,100 RPM)",
+      vendor: "Haas Automation",
+      model: "VF-2",
+      default_dialect: "haas_ngc",
+      spindle_taper: "CT40",
+      min_rpm: 100.0,
+      max_rpm: 8100.0,
+      spindle_power_kw: 22.4,
+      max_machine_torque_nm: 122.0,
+      peak_torque_rpm: 2000.0,
+      max_cutting_force_n: 3500.0,
+      max_feed_mm_s: 275.0,
+      rapid_xy_mm_s: 423.0,
+      rapid_z_mm_s: 423.0,
+      travel_xyz_mm: [762.0, 406.4, 508.0],
+      tool_changer_capacity: 20,
+      tool_change_time_s: 4.2,
+      probe_tool_number: 20,
+    },
+    {
+      id: "fanuc_robodrill_24000",
+      label: "FANUC Robodrill α-D21MiB5 (24,000 RPM)",
+      vendor: "FANUC",
+      model: "Robodrill α-D21MiB5",
+      default_dialect: "robodrill",
+      spindle_taper: "BT30",
+      min_rpm: 100.0,
+      max_rpm: 24000.0,
+      spindle_power_kw: 11.0,
+      max_machine_torque_nm: 35.0,
+      peak_torque_rpm: 3000.0,
+      max_cutting_force_n: 1600.0,
+      max_feed_mm_s: 120.0,
+      rapid_xy_mm_s: 400.0,
+      rapid_z_mm_s: 400.0,
+      travel_xyz_mm: [500.0, 400.0, 330.0],
+      tool_changer_capacity: 21,
+      tool_change_time_s: 1.6,
+      probe_tool_number: 21,
+    },
+    {
+      id: "tormach_1100mx_10000",
+      label: "Tormach 1100MX (10,000 RPM)",
+      vendor: "Tormach",
+      model: "1100MX",
+      default_dialect: "rs274",
+      spindle_taper: "BT30",
+      min_rpm: 100.0,
+      max_rpm: 10000.0,
+      spindle_power_kw: 1.5,
+      max_machine_torque_nm: 10.5,
+      peak_torque_rpm: 1500.0,
+      max_cutting_force_n: 600.0,
+      max_feed_mm_s: 45.0,
+      rapid_xy_mm_s: 127.0,
+      rapid_z_mm_s: 127.0,
+      travel_xyz_mm: [457.2, 279.4, 412.75],
+      tool_changer_capacity: 12,
+      tool_change_time_s: 6.0,
+      probe_tool_number: 99,
+    },
+  ];
+
   // --- Clean-Room Feeds, Speeds, Chip Thinning & Physical Constraint Solver ---
   function lerpClamped(x1, x2, y1, y2, x) {
     if (Math.abs(x2 - x1) <= 1e-15) return Number(y1);
@@ -668,6 +798,7 @@
           stock_material_id: settings.stockMaterialId,
           tool_material_id: settings.toolMaterialId,
           cutter: cSpec,
+          machine: settings.machineConfig || undefined,
           doc_mm: Math.max(0.25, tDoc),
           woc_mm: Math.max(0.10, tWoc),
           aggressiveness: settings.aggressiveness,
@@ -716,11 +847,15 @@
       }
       if (!s.engaged) {
         // Unengaged air G1 station in Optimization Mode: sprint within machine/RL envelope
+        const airMaxFeed = Math.max(
+          10.0,
+          Number((settings.machineConfig && settings.machineConfig.max_feed_mm_s) || 48.0)
+        );
         if (isRl) {
           const rlMult = Math.max(0.55, Math.min(2.1, Number(s.feed_mm_s || origMeanCut) / origMeanCut));
-          speeds[i] = Math.min(48.0, baseFeedS * Math.max(1.15, rlMult));
+          speeds[i] = Math.min(airMaxFeed, baseFeedS * Math.max(1.15, rlMult));
         } else {
-          speeds[i] = Math.min(48.0, Math.max(baseFeedS * 2.6, 30.0));
+          speeds[i] = Math.min(airMaxFeed, Math.max(baseFeedS * 2.6, Math.min(30.0, airMaxFeed)));
         }
         continue;
       }
@@ -732,6 +867,7 @@
           stock_material_id: settings.stockMaterialId,
           tool_material_id: settings.toolMaterialId,
           cutter: tb.cutter,
+          machine: settings.machineConfig || undefined,
           doc_mm: apLocal,
           woc_mm: aeLocal,
           aggressiveness: settings.aggressiveness,
@@ -744,7 +880,8 @@
         // RL neural policy modulates around baseline feed, bounded by local physics ceiling
         const rlRatio = Math.max(0.45, Math.min(1.95, Number(s.feed_mm_s || origMeanCut) / origMeanCut));
         const rlFeed = baseFeedS * rlRatio;
-        speeds[i] = Math.max(1.5, Math.min(rlFeed, localRes.feed_mm_s * 1.18, 48.0));
+        const rlCap = Math.max(10.0, Number((settings.machineConfig && settings.machineConfig.max_feed_mm_s) || 48.0));
+        speeds[i] = Math.max(1.5, Math.min(rlFeed, localRes.feed_mm_s * 1.18, rlCap));
       } else {
         // Direct DiffCAM: exact station-level optimal chipload feed from local (a_p, a_e)
         speeds[i] = Math.max(1.5, Number(localRes.feed_mm_s));
@@ -848,6 +985,7 @@
         phi_eng_deg: Number(src.phi_eng_deg || 0.0),
         fz_mm: Number(fzMm.toFixed(5)),
         hex_mm: Number(hexMm.toFixed(5)),
+        spindle_rpm: isMetro || isRapid ? Number(src.spindle_rpm || 0) : Math.round(tRpm),
         tool_number: Number(src.tool_number || 1),
         tool_id: src.tool_id || (tb.rec && tb.rec.tool_id) || "",
         tool_radius_mm: Number(src.tool_radius_mm || (tCutter.diameter_mm * 0.5)),
@@ -4340,6 +4478,35 @@
     );
     const zSideS1 = computeSafeSideTouchZMm(0.0, 3.5, jawTopS1, smin[2]);
     const rStylus = 3.0; // Ø6.0 mm Renishaw OMP40-2 ruby ball
+    let explicitCaseProbeTool = 0;
+    if (caseData.machine_config && Number(caseData.machine_config.probe_tool_number) > 0) {
+      explicitCaseProbeTool = Number(caseData.machine_config.probe_tool_number);
+    } else if (caseData.tools_table && typeof caseData.tools_table === "object") {
+      const tblEntries = Array.isArray(caseData.tools_table)
+        ? caseData.tools_table
+        : Object.values(caseData.tools_table);
+      const prbEntry = tblEntries.find(
+        (t) => t && String(t.entity_type || "").toLowerCase() === "probe" && Number(t.tool_number || t.t_number || 0) > 0
+      );
+      if (prbEntry) {
+        explicitCaseProbeTool = Number(prbEntry.tool_number || prbEntry.t_number);
+      } else if (caseData.tools_table["99"]) {
+        explicitCaseProbeTool = 99;
+      }
+    }
+    if (!explicitCaseProbeTool && Array.isArray(derivedOps)) {
+      const prbOp = derivedOps.find(
+        (o) => o && String(o.opKind || o.kind || "").toLowerCase() === "wips_probe" && Number(o.toolNumber || o.tool_number || 0) > 0
+      );
+      if (prbOp) {
+        explicitCaseProbeTool = Number(prbOp.toolNumber || prbOp.tool_number);
+      }
+    }
+    const sheetProbeTool =
+      explicitCaseProbeTool ||
+      (state.machineConfig && Number(state.machineConfig.probe_tool_number)) ||
+      10;
+    const prbTag = "T" + sheetProbeTool;
 
     const fixedRef =
       clampAxis === "Y"
@@ -4382,7 +4549,7 @@
           { id: "Y_POS", label: "5. +Y Billet Wall", xyz_mm: [cx, Number((smax[1] + rStylus).toFixed(3)), zSideS1] },
         ],
         checklist: [
-          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T99, Ø6.0 mm ruby ball) in ATC.",
+          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (" + prbTag + ", Ø6.0 mm ruby ball) in ATC.",
           "Seat " +
             lx.toFixed(1) +
             " × " +
@@ -4394,11 +4561,11 @@
             " mm parallels in Kurt DX6 (" +
             Number(s1Wh.grip_z_mm || 2.0).toFixed(1) +
             " mm grip bite); tap down flush.",
-          "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm (+0.39 in) above top surface; set rough initial G54 XYZ.",
-          "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
+          "Handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm (+0.39 in) above top surface; set rough initial G54 XYZ.",
+          "Press Cycle Start: " + prbTag + " OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
         checklist_mm: [
-          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T99, Ø6.0 mm ruby ball) in ATC.",
+          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (" + prbTag + ", Ø6.0 mm ruby ball) in ATC.",
           "Seat " +
             lx.toFixed(1) +
             " × " +
@@ -4410,11 +4577,11 @@
             " mm parallels in Kurt DX6 (" +
             Number(s1Wh.grip_z_mm || 2.0).toFixed(1) +
             " mm grip bite); tap down flush.",
-          "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm above top surface; set rough initial G54 XYZ.",
-          "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
+          "Handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm above top surface; set rough initial G54 XYZ.",
+          "Press Cycle Start: " + prbTag + " OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
         checklist_in: [
-          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T99, Ø0.2362 in ruby ball) in ATC.",
+          "Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (" + prbTag + ", Ø0.2362 in ruby ball) in ATC.",
           "Seat " +
             (lx / INCH_MM).toFixed(3) +
             " × " +
@@ -4426,8 +4593,8 @@
             " in parallels in Kurt DX6 (" +
             (Number(s1Wh.grip_z_mm || 2.0) / INCH_MM).toFixed(3) +
             " in grip bite); tap down flush.",
-          "Handle-jog T99 OMP40-2 ruby tip over billet top-center within ±0.20 in XY and Z = +0.394 in above top surface; set rough initial G54 XYZ.",
-          "Press Cycle Start: T99 OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
+          "Handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±0.20 in XY and Z = +0.394 in above top surface; set rough initial G54 XYZ.",
+          "Press Cycle Start: " + prbTag + " OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
       },
     ];
@@ -4477,7 +4644,7 @@
             " mm > jaw top " +
             jawTopS2.toFixed(2) +
             " mm).",
-          "Press Cycle Start: T99 OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
+          "Press Cycle Start: " + prbTag + " OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
         checklist_mm: [
           "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
@@ -4487,7 +4654,7 @@
             " mm > jaw top " +
             jawTopS2.toFixed(2) +
             " mm).",
-          "Press Cycle Start: T99 OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
+          "Press Cycle Start: " + prbTag + " OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
         checklist_in: [
           "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
@@ -4497,12 +4664,12 @@
             " in > jaw top " +
             (jawTopS2 / INCH_MM).toFixed(4) +
             " in).",
-          "Press Cycle Start: T99 OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
+          "Press Cycle Start: " + prbTag + " OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
       });
     }
 
-    // Build combined per-tool list (T99 OMP40-2 Spindle Probe + all cutting tools)
+    // Build combined per-tool list (OMP40-2 Spindle Probe + all cutting tools)
     const opsByTnum = new Map();
     for (const op of derivedOps) {
       const tn = Number(op.toolNumber || 1);
@@ -4511,8 +4678,8 @@
     }
 
     const rawToolMap = new Map();
-    rawToolMap.set(99, {
-      tool_number: 99,
+    rawToolMap.set(sheetProbeTool, {
+      tool_number: sheetProbeTool,
       tool_id: "probe_omp40_2_mm_6mm",
       entity_type: "probe",
       diameter_mm: 6.0,
@@ -4551,8 +4718,8 @@
     }
 
     const sortedTnums = Array.from(rawToolMap.keys()).sort((a, b) => {
-      if (a === 99) return -1;
-      if (b === 99) return 1;
+      if (a === sheetProbeTool) return -1;
+      if (b === sheetProbeTool) return 1;
       return a - b;
     });
 
@@ -4562,8 +4729,8 @@
       const dMm = Number(rec.diameter_mm || 2.0 * Number(rec.cutter_radius_mm || 3.0));
       const stickMm = Number(rec.stickout_mm || rec.holder_bottom_mm || 30.0);
       const fluteMm = Number(rec.flute_length_mm || 0.5 * stickMm);
-      const flutes = Math.max(1, Number(rec.flutes || (tn === 99 ? 1 : 3)));
-      const etype = String(rec.entity_type || (tn === 99 ? "probe" : "flat end mill"));
+      const flutes = Math.max(1, Number(rec.flutes || (tn === sheetProbeTool ? 1 : 3)));
+      const etype = String(rec.entity_type || (tn === sheetProbeTool ? "probe" : "flat end mill"));
       const lbl = String(rec.nominal_label || rec.label || "Tool T" + tn);
       const hld = String(rec.holder_description || rec.holder_id || "BT30 / CAT40 Collet");
       const otsInfo = classifyOtsModeForTool(etype, dMm, true);
@@ -4591,7 +4758,7 @@
             (dMm / INCH_MM).toFixed(4);
       const usedOps =
         opsByTnum.get(tn) ||
-        (tn === 99 ? (hasOp2 ? ["Pre-Op1 (G54)", "Post-Flip (G55)"] : ["Pre-Op1 (G54)"]) : ["Op1 (G54)"]);
+        (tn === sheetProbeTool ? (hasOp2 ? ["Pre-Op1 (G54)", "Post-Flip (G55)"] : ["Pre-Op1 (G54)"]) : ["Op1 (G54)"]);
       toolsSchedule.push({
         tool_number: tn,
         offset_registers: "H" + tn + (otsInfo.mode === "ots_length_and_diameter" ? " / D" + tn : ""),
@@ -4632,7 +4799,7 @@
         spindle_probe: {
           model_id: "renishaw_omp40_2",
           label: "Renishaw OMP40-2 Optical Spindle Probe",
-          tool_number: 99,
+          tool_number: sheetProbeTool,
           stylus_diameter_mm: 6.0,
           stylus_length_mm: 50.0,
           body_diameter_mm: 40.0,
@@ -4995,6 +5162,9 @@
     pendingUploadFile: null,
     pendingUploadBase64: "",
     machiningBusy: false,
+    replanProgressTimer: null,
+    replanProgressStartMs: 0,
+    replanLoadingStageFinal: false,
     draftStockDimsMm: [100.0, 50.0, 20.0],
     draftStockTopMarginMm: 1.5,
     draftStockDirty: false,
@@ -5011,6 +5181,9 @@
     aggressiveness: 1.0, // 0.40 .. 1.80
     stockMaterialId: "al_6061_t6",
     toolMaterialId: "carbide_coated",
+    machinePresets: DEFAULT_MACHINE_PRESETS.slice(),
+    machineProfileId: DEFAULT_MACHINE_PROFILE_ID,
+    machineConfig: Object.assign({}, DEFAULT_MACHINE_PRESETS[0]),
     baselinePhysics: null,
 
     // Appearance & Thick Ribbon Colorization State
@@ -5970,17 +6143,33 @@
     }
   }
 
+  function getActiveMachineEnvelope() {
+    const mc = state.machineConfig || DEFAULT_MACHINE_PRESETS[0];
+    return {
+      min_rpm: Math.max(10.0, Number(mc.min_rpm || 100.0)),
+      max_rpm: Math.max(200.0, Number(mc.max_rpm || 5000.0)),
+      max_feed_mm_s: Math.max(1.0, Number(mc.max_feed_mm_s || 50.0)),
+      rapid_xy_mm_s: Math.max(1.0, Number(mc.rapid_xy_mm_s || 150.0)),
+      rapid_z_mm_s: Math.max(1.0, Number(mc.rapid_z_mm_s || 100.0)),
+      spindle_power_kw: Math.max(0.2, Number(mc.spindle_power_kw || 5.6)),
+      max_machine_torque_nm: Math.max(1.0, Number(mc.max_machine_torque_nm || 45.0)),
+      max_cutting_force_n: Math.max(50.0, Number(mc.max_cutting_force_n || 1200.0)),
+    };
+  }
+
   function reapplyPhysicsPolicyToCase(preserveTimeFrac) {
     if (!state.currentCase) return;
     const cutter = buildCutterSpecFromCase(state.currentCase);
     const nomDoc = Number(state.currentCase.nominal_doc_mm || 3.0);
     const nomWoc = Number(state.currentCase.nominal_woc_mm || 1.75);
+    const activeMachine = getActiveMachineEnvelope();
 
     const baseRes = computeFeedsAndSpeeds(
       {
         stock_material_id: state.stockMaterialId,
         tool_material_id: state.toolMaterialId,
         cutter,
+        machine: activeMachine,
         doc_mm: nomDoc,
         woc_mm: nomWoc,
         aggressiveness: state.aggressiveness,
@@ -5995,6 +6184,7 @@
       aggressiveness: state.aggressiveness,
       stockMaterialId: state.stockMaterialId,
       toolMaterialId: state.toolMaterialId,
+      machineConfig: activeMachine,
     };
 
     for (const v of state.currentCase.variants) {
@@ -6142,11 +6332,20 @@
       [0.14, 0.72, 0.55]
     );
 
+    const sjProbeNum =
+      (parentCase.setup_sheet &&
+        parentCase.setup_sheet.probe_package &&
+        parentCase.setup_sheet.probe_package.spindle_probe &&
+        Number(parentCase.setup_sheet.probe_package.spindle_probe.tool_number)) ||
+      (parentCase.machine_config && Number(parentCase.machine_config.probe_tool_number)) ||
+      (state.machineConfig && Number(state.machineConfig.probe_tool_number)) ||
+      10;
+    const sjProbeKey = String(sjProbeNum);
     const sjTools = {
-      "99": {
-        tool_number: 99,
+      [sjProbeKey]: {
+        tool_number: sjProbeNum,
         tool_id: "probe_omp40_2",
-        nominal_label: "Renishaw OMP40-2 Probe Ø6 mm",
+        nominal_label: "Renishaw OMP40-2 Probe Ø6 mm (T" + sjProbeNum + ")",
         entity_type: "probe",
         diameter_mm: 6.0,
         cutter_radius_mm: 3.0,
@@ -6190,7 +6389,7 @@
     };
 
     const sjOps = [
-      { op_index: 1, op_id: "sj_op1_wips_probe", op_kind: "wips_probe", setup_index: 1, work_offset: "G56", tool_number: 99, tool_label: sjTools["99"].nominal_label, holder_label: "BT30 Probe", spindle_rpm: 0, base_feed_mm_s: 25.0 },
+      { op_index: 1, op_id: "sj_op1_wips_probe", op_kind: "wips_probe", setup_index: 1, work_offset: "G56", tool_number: sjProbeNum, tool_label: sjTools[sjProbeKey].nominal_label, holder_label: "BT30 Probe", spindle_rpm: 0, base_feed_mm_s: 25.0 },
       { op_index: 2, op_id: "sj_op_pocket_rough", op_kind: "levelset_rough", setup_index: 1, work_offset: "G56", tool_number: 1, tool_label: sjTools["1"].nominal_label, holder_label: "BT30 ER20", spindle_rpm: 12000, base_feed_mm_s: 22.0 },
       { op_index: 3, op_id: "sj_op_contour_finish", op_kind: "contour_finish", setup_index: 1, work_offset: "G56", tool_number: 2, tool_label: sjTools["2"].nominal_label, holder_label: "BT30 ER16", spindle_rpm: 14000, base_feed_mm_s: 16.0 },
     ];
@@ -6541,7 +6740,7 @@
         probe_tools_in_program: false,
         probe_package: (parentCase.setup_sheet && parentCase.setup_sheet.probe_package) || {
           package_label: "Haas WIPS-R (Renishaw OMP40-2 + OTS)",
-          spindle_probe: { tool_number: 99, stylus_diameter_mm: 6.0, pre_position_z_mm: 10.0, xy_jog_tolerance_mm: 5.0 },
+          spindle_probe: { tool_number: sjProbeNum, stylus_diameter_mm: 6.0, pre_position_z_mm: 10.0, xy_jog_tolerance_mm: 5.0 },
         },
         stock_dims_mm: [Number((stockMaxSj[0] - stockMinSj[0]).toFixed(2)), Number((stockMaxSj[1] - stockMinSj[1]).toFixed(2)), jawH],
         part_dims_mm: [jawW, jawT, jawH],
@@ -6579,7 +6778,7 @@
             checklist_mm: [
               'Bolt twin 152.4 × 44.45 × 25.4 mm (6" × 1.75" × 1.00") 6061-T6 soft-jaw blanks to the Kurt DX6 carriers (SHCS heads recessed below Z -13.5 mm).',
               "Clamp a precision " + spacerGapMm.toFixed(2) + " mm steel preload spacer on the vise bed (top at Z " + spacerTopZ.toFixed(2) + " mm) between the jaws to remove screw backlash.",
-              "Jog T99 OMP40-2 +10 mm above the fixed soft jaw midpoint and seed rough G56.",
+              "Jog T" + sjProbeNum + " OMP40-2 +10 mm above the fixed soft jaw midpoint and seed rough G56.",
               "Press Cycle Start: G56 probes fixed jaw Z0, " +
                 uAxis +
                 " web, and " +
@@ -6652,7 +6851,32 @@
     const speedPol = String(optCfg.speedPolicy || state.speedPolicy || "optimal_chipload");
     const aggr = Number(optCfg.aggressiveness !== undefined ? optCfg.aggressiveness : state.aggressiveness || 1.0);
     const defaultRpm = Number(
-      optCfg.defaultSpindleRpm || (state.baselinePhysics && state.baselinePhysics.spindle_rpm) || 8000
+      optCfg.defaultSpindleRpm || (state.baselinePhysics && state.baselinePhysics.spindle_rpm) || 5000
+    );
+    const maxRpmCap = Number(
+      optCfg.maxSpindleRpm || (state.machineConfig && state.machineConfig.max_rpm) || 60000
+    );
+    const minRpmFloor = Number(
+      optCfg.minSpindleRpm || (state.machineConfig && state.machineConfig.min_rpm) || 100
+    );
+    const probeToolNum = Math.max(
+      1,
+      Math.min(
+        99,
+        Math.round(
+          Number(
+            optCfg.probeToolNumber ||
+              (caseData &&
+                caseData.setup_sheet &&
+                caseData.setup_sheet.probe_package &&
+                caseData.setup_sheet.probe_package.spindle_probe &&
+                caseData.setup_sheet.probe_package.spindle_probe.tool_number) ||
+              (caseData && caseData.machine_config && caseData.machine_config.probe_tool_number) ||
+              (state.machineConfig && state.machineConfig.probe_tool_number) ||
+              10
+          )
+        )
+      )
     );
 
     const smoothCmd =
@@ -6730,7 +6954,10 @@
       !probeToolsInProgram || hasExplicitOtsOps
         ? []
         : otsToolSpecs.filter(
-            (item) => String(item.tSpec.entity_type || "").toLowerCase() !== "probe" && item.tNum < 90
+            (item) =>
+              String(item.tSpec.entity_type || "").toLowerCase() !== "probe" &&
+              item.tNum !== probeToolNum &&
+              item.tNum < 90
           );
     if (cuttingForOts.length > 0) {
       lines.push("(--- HAAS WIPS-R : RENISHAW OTS AUTO TOOL SETTING ---)");
@@ -6768,14 +6995,17 @@
       if (dial === "fanuc" || dial === "makino") lines.push("G90");
     }
 
-    // If case does not already start with an explicit T99 probe segment, emit Step-1 OMP40-2 WCS probe!
+    // If case does not already start with an explicit probe segment, emit Step-1 OMP40-2 WCS probe!
     const sminFb = (caseData.stock_min_mm || [-25, -20, -10]).map(Number);
     const smaxFb = (caseData.stock_max_mm || [25, 20, 0]).map(Number);
     const sxFb = fmtC(Math.max(4.0, smaxFb[0] - sminFb[0]));
     const syFb = fmtC(Math.max(4.0, smaxFb[1] - sminFb[1]));
     const firstIsProbe =
       segs.length > 0 &&
-      (Number(segs[0].tool_number || 1) >= 90 || String(segs[0].entity_type || "").toLowerCase() === "probe");
+      (String(segs[0].op_kind || "").toLowerCase() === "wips_probe" ||
+        Number(segs[0].tool_number || 1) === probeToolNum ||
+        Number(segs[0].tool_number || 1) >= 90 ||
+        String(segs[0].entity_type || "").toLowerCase() === "probe");
     if (!firstIsProbe) {
       const initWcsInfo = wcsCodesForOffset(
         caseData && caseData.is_soft_jaw_fixture
@@ -6785,10 +7015,10 @@
       const fPrbFast = isInch ? (1500.0 / INCH_MM).toFixed(1) : "1500.0";
       const fPrbSlow = isInch ? (150.0 / INCH_MM).toFixed(1) : "150.0";
       lines.push("(--- STEP 1 : RENISHAW OMP40-2 WCS PROBE " + initWcsInfo.wcs + " ---)");
-      lines.push("T99 M06");
+      lines.push("T" + probeToolNum + " M06");
       lines.push(initWcsInfo.wcs);
       lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
-      lines.push("G43 H99 Z" + fmtC(25.0));
+      lines.push("G43 H" + probeToolNum + " Z" + fmtC(25.0));
       if (dial === "haas_ngc") {
         lines.push("G65 P9832 (WIPS-R OMP40-2 OPTICAL PROBE ON)");
         lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
@@ -6853,7 +7083,11 @@
           if (dial === "fanuc" || dial === "makino") lines.push("G90");
         }
         const tSpec = resolveToolSpecForSegment(caseData, s);
-        const isProbe = String(tSpec.entity_type || "").toLowerCase() === "probe" || nextTool >= 90;
+        const isProbe =
+          String(tSpec.entity_type || "").toLowerCase() === "probe" ||
+          nextOpKind === "wips_probe" ||
+          nextTool === probeToolNum ||
+          nextTool >= 90;
         const isOtsOp = nextOpKind === "ots_tool_set";
         if (nextTool !== curTool) {
           lines.push("(TOOL T" + nextTool + " - " + sanitizeGcodeComment(tSpec.nominal_label || tSpec.entity_type) + ")");
@@ -6928,7 +7162,10 @@
             lines.push("G65 P9857 " + bArg + " T" + nextTool + ". D" + fmtC(dMm) + " (OTS SET H" + nextTool + ")");
           }
         } else {
-          const rpm = Math.max(400, Math.round(Number(s.spindle_rpm || defaultRpm)));
+          const rpm = Math.min(
+            Math.round(maxRpmCap),
+            Math.max(Math.round(minRpmFloor), Math.round(Number(s.spindle_rpm || defaultRpm)))
+          );
           lines.push("S" + rpm + " M03");
           lines.push("G43 H" + nextTool + " Z" + fmtC(s.start && s.start[2] !== undefined ? s.start[2] : 15.0));
           lines.push("M08");
@@ -7005,6 +7242,38 @@
       return { dialect: dial, units: u, lines: ["(NO PROGRAM LOADED)"], segToLine: [], lineToSeg: new Map() };
     }
 
+    const activeMaxRpm = Math.round(Number((state.machineConfig && state.machineConfig.max_rpm) || 5000));
+    const activeProbeTool = Math.round(Number((state.machineConfig && state.machineConfig.probe_tool_number) || 10));
+    const caseMachCfg =
+      caseData.machine_config ||
+      (caseData.setup_sheet && caseData.setup_sheet.machine) ||
+      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      null;
+    const caseMaxRpm = Math.round(Number((caseMachCfg && caseMachCfg.max_rpm) || 8000));
+    const caseProbeFromSheet =
+      caseData.setup_sheet &&
+      caseData.setup_sheet.probe_package &&
+      caseData.setup_sheet.probe_package.spindle_probe &&
+      Number(caseData.setup_sheet.probe_package.spindle_probe.tool_number);
+    let caseProbeFromMeta =
+      caseProbeFromSheet || (caseMachCfg && Number(caseMachCfg.probe_tool_number)) || 0;
+    if (!caseProbeFromMeta && caseData.tools_table && typeof caseData.tools_table === "object") {
+      const tblEntries = Array.isArray(caseData.tools_table)
+        ? caseData.tools_table
+        : Object.values(caseData.tools_table);
+      const prbRec = tblEntries.find(
+        (t) => t && String(t.entity_type || "").toLowerCase() === "probe" && Number(t.tool_number || t.t_number || 0) > 0
+      );
+      if (prbRec) caseProbeFromMeta = Number(prbRec.tool_number || prbRec.t_number);
+    }
+    if (!caseProbeFromMeta && Array.isArray(caseData.operations_table)) {
+      const prbOp = caseData.operations_table.find(
+        (o) => o && String(o.op_kind || "").toLowerCase() === "wips_probe" && Number(o.tool_number || 0) > 0
+      );
+      if (prbOp) caseProbeFromMeta = Number(prbOp.tool_number);
+    }
+    const caseProbeTool = Math.round(Number(caseProbeFromMeta || 10));
+
     const cacheKey = [
       caseData.case_id,
       variant.id,
@@ -7014,6 +7283,9 @@
       state.aggressiveness.toFixed(2),
       state.stockMaterialId,
       state.toolMaterialId,
+      state.machineProfileId,
+      activeMaxRpm,
+      activeProbeTool,
     ].join("|");
     if (state.gcodeProgramCache && state.gcodeProgramCache.key === cacheKey) {
       return state.gcodeProgramCache;
@@ -7023,7 +7295,9 @@
     const isDefaultShop =
       state.speedPolicy === "optimal_chipload" &&
       Math.abs(state.aggressiveness - 1.0) < 1e-3 &&
-      (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId);
+      (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId) &&
+      Math.abs(activeMaxRpm - caseMaxRpm) <= 1 &&
+      activeProbeTool === caseProbeTool;
 
     // Prefer server-posted shop G-code when embedded, running default policy, AND matching requested output units
     let embedded = null;
@@ -7076,7 +7350,10 @@
       stockMaterialId: state.stockMaterialId,
       speedPolicy: state.speedPolicy,
       aggressiveness: state.aggressiveness,
-      defaultSpindleRpm: state.baselinePhysics ? state.baselinePhysics.spindle_rpm : 8000,
+      defaultSpindleRpm: state.baselinePhysics ? state.baselinePhysics.spindle_rpm : activeMaxRpm,
+      maxSpindleRpm: activeMaxRpm,
+      minSpindleRpm: Number((state.machineConfig && state.machineConfig.min_rpm) || 100),
+      probeToolNumber: activeProbeTool,
     });
     progObj.key = cacheKey;
     state.gcodeProgramCache = progObj;
@@ -7597,6 +7874,16 @@
     if (!state.userSelectedUnits && caseData.output_units) {
       state.displayUnits = normalizeDisplayUnits(caseData.output_units);
       syncUnitButtonsUi();
+    }
+    const caseMach =
+      caseData.machine_config ||
+      (caseData.setup_sheet && caseData.setup_sheet.machine) ||
+      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      null;
+    if (caseMach && typeof caseMach === "object") {
+      hydrateMachineStateFromConfig(caseMach);
+    } else {
+      syncMachineBarUi();
     }
 
     for (let i = 0; i < 3; i++) {
@@ -8310,8 +8597,9 @@
 
     const replanBtn = el("button", {
       type: "button",
-      className: "btn btn-tiny btn-primary",
+      className: "btn btn-tiny btn-primary js-replan-btn",
       text: state.serverInteractive ? "Re-Plan Part w/ Crib" : "+ Machine CAD w/ Crib",
+      disabled: Boolean(state.machiningBusy),
     });
     replanBtn.addEventListener("click", () => {
       const canReplanCurrent = Boolean(
@@ -8446,7 +8734,9 @@
     const preZ = Number((setupObj.probe_start_xyz_mm && setupObj.probe_start_xyz_mm[2]) || 10.0);
     const xyTol = Number(setupObj.xy_jog_tolerance_mm || 5.0);
     const spSpec = (sheet.probe_package && sheet.probe_package.spindle_probe) || {};
-    const prbTnum = Number(spSpec.tool_number || 99);
+    const prbTnum = Number(
+      spSpec.tool_number || (state.machineConfig && state.machineConfig.probe_tool_number) || 10
+    );
 
     // Scale stock aspect ratio cleanly inside Left Top-View panel (center x=116, y=116)
     const maxAspect = Math.max(lx / 112.0, ly / 76.0, 1e-6);
@@ -9001,6 +9291,87 @@
       }
     }
 
+    const activeMach =
+      sheet.machine ||
+      (state.currentCase && state.currentCase.machine_config) ||
+      (state.currentCase && state.currentCase.cad_metadata && state.currentCase.cad_metadata.machine_config) ||
+      state.machineConfig;
+    if (activeMach && typeof activeMach === "object") {
+      const trav = Array.isArray(activeMach.travel_xyz_mm) && activeMach.travel_xyz_mm.length === 3
+        ? activeMach.travel_xyz_mm
+        : [406.4, 304.8, 254.0];
+      const fmtTravel = trav
+        .map((d) => (isInSheet ? (Number(d || 0) / INCH_MM).toFixed(2) : Number(d || 0).toFixed(1)))
+        .join(" × ") + (isInSheet ? " in" : " mm");
+      const machWarnList = Array.isArray(
+        state.currentCase && state.currentCase.cad_metadata && state.currentCase.cad_metadata.warnings
+      )
+        ? state.currentCase.cad_metadata.warnings
+        : [];
+      const machCardChildren = [
+        el("div", { className: "setup-card-header" }, [
+          el("div", {
+            className: "setup-card-title",
+            text: "Machine Configuration — " + String(activeMach.label || "Haas Mini Mill"),
+          }),
+          el("span", {
+            className: "stock-mode-badge",
+            text:
+              String(activeMach.spindle_taper || "CT40") +
+              " · " +
+              String(activeMach.tool_changer_capacity || 10) +
+              "T ATC · Probe T" +
+              String(activeMach.probe_tool_number || 10),
+          }),
+        ]),
+        el("div", { className: "setup-stock-summary-grid" }, [
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Spindle Speed Envelope" }),
+            el("div", {
+              className: "setup-meta-val mono",
+              text:
+                Math.round(Number(activeMach.min_rpm || 100)) +
+                " – " +
+                Math.round(Number(activeMach.max_rpm || 5000)) +
+                " RPM",
+            }),
+          ]),
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Spindle Power / Torque" }),
+            el("div", {
+              className: "setup-meta-val mono",
+              text:
+                Number(activeMach.spindle_power_kw || 5.6).toFixed(1) +
+                " kW · " +
+                Number(activeMach.max_machine_torque_nm || 45).toFixed(1) +
+                " Nm",
+            }),
+          ]),
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Max Feed / Rapid XY" }),
+            el("div", {
+              className: "setup-meta-val mono",
+              text:
+                formatFeedRate(Number(activeMach.max_feed_mm_s || 50), uSheet) +
+                " · " +
+                formatFeedRate(Number(activeMach.rapid_xy_mm_s || 150), uSheet),
+            }),
+          ]),
+          el("div", { className: "setup-meta-box" }, [
+            el("div", { className: "setup-meta-label", text: "Axis Travel (X × Y × Z)" }),
+            el("div", { className: "setup-meta-val mono", text: fmtTravel }),
+          ]),
+        ]),
+      ];
+      if (machWarnList.length > 0) {
+        const warnNodes = machWarnList.map((w) =>
+          el("div", { className: "modal-stock-sub", text: "Warning: " + String(w) })
+        );
+        machCardChildren.push(el("div", null, warnNodes));
+      }
+      container.appendChild(el("div", { className: "setup-stock-card" }, machCardChildren));
+    }
+
     const copySheetBtn = el("button", {
       type: "button",
       className: "btn btn-tiny",
@@ -9020,10 +9391,13 @@
       }
     });
 
+    const activePrbTnum = Math.round(Number((state.machineConfig && state.machineConfig.probe_tool_number) || 10));
     const probeOp = (state.operations || []).find(
       (o) =>
         Number(o.setupIndex || 1) === Number(activeSetup.setup_index || 1) &&
-        (String(o.kind || "").indexOf("probe") >= 0 || Number(o.toolNumber) >= 90)
+        (String(o.opKind || o.kind || "").toLowerCase().indexOf("probe") >= 0 ||
+          Number(o.toolNumber) === activePrbTnum ||
+          Number(o.toolNumber) >= 90)
     );
     const headerActions = [copySheetBtn];
     if (probeOp) {
@@ -9965,6 +10339,194 @@
       }
       toolSel.value = state.toolMaterialId;
     }
+    populateMachinePresetDropdowns();
+  }
+
+  function findMachinePreset(presetId) {
+    const pid = String(presetId || "").trim().toLowerCase();
+    return state.machinePresets.find((p) => p && p.id === pid) || null;
+  }
+
+  function populateMachinePresetDropdowns() {
+    for (const selId of ["machine-preset-select", "mach-machine-preset"]) {
+      const sel = document.getElementById(selId);
+      if (!sel) continue;
+      sel.replaceChildren();
+      for (const p of state.machinePresets) {
+        sel.appendChild(
+          el("option", {
+            value: p.id,
+            text: p.label,
+          })
+        );
+      }
+      sel.appendChild(
+        el("option", {
+          value: "custom",
+          text: "Custom CNC Machine",
+        })
+      );
+      sel.value = findMachinePreset(state.machineProfileId) ? state.machineProfileId : "custom";
+    }
+    syncMachineBarUi();
+  }
+
+  function syncMachineBarUi() {
+    const sel = document.getElementById("machine-preset-select");
+    if (sel) {
+      sel.value = findMachinePreset(state.machineProfileId) ? state.machineProfileId : "custom";
+    }
+    const rpmInp = document.getElementById("bar-max-rpm");
+    if (rpmInp && state.machineConfig) {
+      rpmInp.value = String(Math.round(Number(state.machineConfig.max_rpm || 5000)));
+    }
+    const probeInp = document.getElementById("bar-probe-tool");
+    if (probeInp && state.machineConfig) {
+      probeInp.value = String(Math.round(Number(state.machineConfig.probe_tool_number || 10)));
+    }
+  }
+
+  function ingestMachinePresets(presets, defaultId) {
+    if (Array.isArray(presets) && presets.length > 0) {
+      state.machinePresets = presets.map((p) => Object.assign({}, p));
+    }
+    if (typeof defaultId === "string" && findMachinePreset(defaultId) && !state.currentCase) {
+      state.machineProfileId = defaultId;
+      state.machineConfig = Object.assign({}, findMachinePreset(defaultId));
+    }
+    populateMachinePresetDropdowns();
+  }
+
+  function hydrateMachineStateFromConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") return;
+    const preset = cfg.id ? findMachinePreset(cfg.id) : null;
+    const base = preset || state.machinePresets[0] || DEFAULT_MACHINE_PRESETS[0];
+    state.machineConfig = Object.assign({}, base, cfg);
+    state.machineProfileId = preset ? preset.id : "custom";
+    syncMachineBarUi();
+  }
+
+  function applyMachinePreset(presetId, syncDialect) {
+    const preset = findMachinePreset(presetId);
+    if (!preset) {
+      state.machineProfileId = "custom";
+      syncMachineBarUi();
+      return;
+    }
+    state.machineProfileId = preset.id;
+    state.machineConfig = Object.assign({}, preset);
+    if (syncDialect && preset.default_dialect && DIALECT_LABELS[preset.default_dialect]) {
+      state.gcodeDialect = preset.default_dialect;
+      const machDial = document.getElementById("mach-dialect");
+      if (machDial) machDial.value = preset.default_dialect;
+    }
+    syncMachineBarUi();
+  }
+
+  function updateModalMachineSummary(cfg) {
+    const elSum = document.getElementById("mach-machine-summary");
+    if (!elSum || !cfg) return;
+    const trav = Array.isArray(cfg.travel_xyz_mm) && cfg.travel_xyz_mm.length === 3
+      ? cfg.travel_xyz_mm
+      : [406.4, 304.8, 254.0];
+    const modalOut = document.getElementById("mach-output-units");
+    const u = normalizeDisplayUnits(modalOut ? modalOut.value : state.displayUnits);
+    const travText = trav
+      .map((v) => (u === "inch" ? (Number(v || 0) / INCH_MM).toFixed(2) : Number(v || 0).toFixed(1)))
+      .join(" × ") + (u === "inch" ? " in" : " mm");
+    elSum.textContent =
+      String(cfg.vendor || "Custom") +
+      " " +
+      String(cfg.model || "CNC Mill") +
+      " · " +
+      String(cfg.spindle_taper || "CT40") +
+      " · " +
+      String(cfg.tool_changer_capacity || 10) +
+      "-pocket ATC · Probe T" +
+      String(cfg.probe_tool_number || 10) +
+      " · Travel " +
+      travText;
+  }
+
+  function syncModalMachineInputs() {
+    const sel = document.getElementById("mach-machine-preset");
+    if (sel) {
+      sel.value = findMachinePreset(state.machineProfileId) ? state.machineProfileId : "custom";
+    }
+    const cfg = state.machineConfig || DEFAULT_MACHINE_PRESETS[0];
+    const trav = Array.isArray(cfg.travel_xyz_mm) && cfg.travel_xyz_mm.length === 3
+      ? cfg.travel_xyz_mm
+      : [406.4, 304.8, 254.0];
+    const pairs = [
+      ["mach-max-rpm", Math.round(Number(cfg.max_rpm || 5000))],
+      ["mach-min-rpm", Math.round(Number(cfg.min_rpm || 100))],
+      ["mach-power-kw", Number(cfg.spindle_power_kw || 5.6)],
+      ["mach-torque-nm", Number(cfg.max_machine_torque_nm || 45.0)],
+      ["mach-max-feed", Number(cfg.max_feed_mm_s || 50.0)],
+      ["mach-atc-tools", Math.round(Number(cfg.tool_changer_capacity || 10))],
+      ["mach-probe-tool", Math.round(Number(cfg.probe_tool_number || 10))],
+      ["mach-travel-x", Number(trav[0] || 406.4)],
+      ["mach-travel-y", Number(trav[1] || 304.8)],
+      ["mach-travel-z", Number(trav[2] || 254.0)],
+    ];
+    for (const [id, val] of pairs) {
+      const inp = document.getElementById(id);
+      if (inp) inp.value = String(val);
+    }
+    updateModalMachineSummary(cfg);
+  }
+
+  function readModalMachineConfig() {
+    const presetSel = document.getElementById("mach-machine-preset");
+    const pid = presetSel ? String(presetSel.value || state.machineProfileId || DEFAULT_MACHINE_PROFILE_ID) : state.machineProfileId;
+    const base = findMachinePreset(pid) || state.machineConfig || DEFAULT_MACHINE_PRESETS[0];
+
+    function readFinite(id, label, lo, hi, isInt) {
+      const inp = document.getElementById(id);
+      if (!inp) return { ok: true, value: isInt ? 10 : 0 };
+      const v = Number(String(inp.value || "").trim());
+      if (!Number.isFinite(v) || v < lo || v > hi) {
+        return { ok: false, error: label + " must be between " + lo + " and " + hi + "." };
+      }
+      return { ok: true, value: isInt ? Math.round(v) : v };
+    }
+
+    const rMaxRpm = readFinite("mach-max-rpm", "Max Spindle RPM", 200, 60000, false);
+    if (!rMaxRpm.ok) return rMaxRpm;
+    const rMinRpm = readFinite("mach-min-rpm", "Min Spindle RPM", 10, 30000, false);
+    if (!rMinRpm.ok) return rMinRpm;
+    if (rMinRpm.value >= rMaxRpm.value) {
+      return { ok: false, error: "Min Spindle RPM must be less than Max Spindle RPM." };
+    }
+    const rPower = readFinite("mach-power-kw", "Spindle Power (kW)", 0.2, 100, false);
+    if (!rPower.ok) return rPower;
+    const rTorque = readFinite("mach-torque-nm", "Max Torque (Nm)", 1, 1000, false);
+    if (!rTorque.ok) return rTorque;
+    const rFeed = readFinite("mach-max-feed", "Max Feed (mm/s)", 1, 1000, false);
+    if (!rFeed.ok) return rFeed;
+    const rAtc = readFinite("mach-atc-tools", "ATC Pockets", 1, 200, true);
+    if (!rAtc.ok) return rAtc;
+    const rProbe = readFinite("mach-probe-tool", "Probe Tool (T#)", 1, 99, true);
+    if (!rProbe.ok) return rProbe;
+    const rTx = readFinite("mach-travel-x", "Travel X (mm)", 50, 5000, false);
+    if (!rTx.ok) return rTx;
+    const rTy = readFinite("mach-travel-y", "Travel Y (mm)", 50, 5000, false);
+    if (!rTy.ok) return rTy;
+    const rTz = readFinite("mach-travel-z", "Travel Z (mm)", 50, 5000, false);
+    if (!rTz.ok) return rTz;
+
+    const cfg = Object.assign({}, base, {
+      id: pid === "custom" ? "custom" : base.id,
+      min_rpm: rMinRpm.value,
+      max_rpm: rMaxRpm.value,
+      spindle_power_kw: rPower.value,
+      max_machine_torque_nm: rTorque.value,
+      max_feed_mm_s: rFeed.value,
+      tool_changer_capacity: rAtc.value,
+      probe_tool_number: rProbe.value,
+      travel_xyz_mm: [rTx.value, rTy.value, rTz.value],
+    });
+    return { ok: true, profileId: pid, config: cfg };
   }
 
   function ingestToolCatalog(toolCat) {
@@ -10311,6 +10873,9 @@
       if (sess.tool_catalog) {
         ingestToolCatalog(sess.tool_catalog);
       }
+      if (Array.isArray(sess.machine_presets) && sess.machine_presets.length > 0) {
+        ingestMachinePresets(sess.machine_presets, sess.default_machine_profile_id);
+      }
       if (Array.isArray(sess.example_parts) && sess.example_parts.length > 0) {
         state.exampleParts = sess.example_parts;
       }
@@ -10503,6 +11068,7 @@
     if (machTool) machTool.value = state.toolMaterialId;
     const machDial = document.getElementById("mach-dialect");
     if (machDial) machDial.value = state.gcodeDialect;
+    syncModalMachineInputs();
     const topZEl = document.getElementById("mach-stock-top-z");
     if (topZEl) topZEl.value = formatStockInputValue(1.5, modalU);
     syncModalStockUnitLabels();
@@ -10692,6 +11258,129 @@
     setUploadModalStatus("", false);
   }
 
+  const REPLAN_PROGRESS_STAGES = [
+    "B-Rep Feature & Workholding Analysis",
+    "Tool Crib TAMP & Feeds/Speeds Solve",
+    "Persistent-IPW CWE & Soft-Jaw Optimization",
+    "Multi-Dialect G-Code Post & 3D Reload",
+  ];
+
+  function computeReplanProgressState(elapsedMs, isFinalizing) {
+    const elapsedS = Math.max(0, Number(elapsedMs || 0) / 1000);
+    let stageIndex = 0;
+    if (isFinalizing) {
+      stageIndex = 3;
+    } else if (elapsedS >= 12.0) {
+      stageIndex = 2;
+    } else if (elapsedS >= 3.0) {
+      stageIndex = 1;
+    }
+    return {
+      stageIndex,
+      stageLabel: REPLAN_PROGRESS_STAGES[stageIndex] || REPLAN_PROGRESS_STAGES[0],
+      elapsedText: elapsedS.toFixed(1) + "s",
+    };
+  }
+
+  function renderReplanProgressTick() {
+    if (typeof document === "undefined") return;
+    const elapsedMs = state.replanProgressStartMs > 0 ? Date.now() - state.replanProgressStartMs : 0;
+    const info = computeReplanProgressState(elapsedMs, Boolean(state.replanLoadingStageFinal));
+
+    const elapsedEl = document.getElementById("replan-progress-elapsed");
+    if (elapsedEl) elapsedEl.textContent = info.elapsedText;
+    const modalElapsedEl = document.getElementById("mach-modal-elapsed");
+    if (modalElapsedEl) modalElapsedEl.textContent = info.elapsedText;
+    const modalStageEl = document.getElementById("mach-modal-stage");
+    if (modalStageEl) modalStageEl.textContent = info.stageLabel + "…";
+
+    const barEl = document.getElementById("replan-progress-bar");
+    if (barEl) {
+      barEl.classList.toggle("is-finalizing", Boolean(state.replanLoadingStageFinal));
+    }
+
+    const stageList = document.getElementById("replan-stage-list");
+    if (stageList) {
+      const items = stageList.querySelectorAll(".replan-stage-item");
+      for (let i = 0; i < items.length; i++) {
+        const idx = Number(items[i].getAttribute("data-stage"));
+        items[i].classList.toggle("is-done", idx < info.stageIndex);
+        items[i].classList.toggle("is-active", idx === info.stageIndex);
+      }
+    }
+  }
+
+  function formatReplanDetailSummary(payload) {
+    const mach =
+      (payload && payload.machine_config && typeof payload.machine_config === "object"
+        ? payload.machine_config
+        : state.machineConfig) || DEFAULT_MACHINE_PRESETS[0];
+    const machLabel = String(mach.label || mach.model || "CNC Mill");
+    const maxRpm = Math.round(Number(mach.max_rpm || 5000));
+    const probeNum = Math.round(Number(mach.probe_tool_number || 10));
+    const stockTag = payload && payload.stock_mode === "custom" ? "Custom Stock" : "Auto Stock";
+    return machLabel + " (" + maxRpm.toLocaleString("en-US") + " RPM) · Probe T" + probeNum + " · " + stockTag;
+  }
+
+  function setReplanLoadingUi(active, opts) {
+    if (state.replanProgressTimer) {
+      clearInterval(state.replanProgressTimer);
+      state.replanProgressTimer = null;
+    }
+    const overlay = typeof document !== "undefined" ? document.getElementById("replan-progress-overlay") : null;
+    const modalProg = typeof document !== "undefined" ? document.getElementById("mach-modal-progress") : null;
+    const titleEl = typeof document !== "undefined" ? document.getElementById("replan-progress-title") : null;
+    const detailEl = typeof document !== "undefined" ? document.getElementById("replan-progress-detail") : null;
+    const runBtn = typeof document !== "undefined" ? document.getElementById("btn-run-machining") : null;
+    const replanTopBtn = typeof document !== "undefined" ? document.getElementById("btn-replan-current") : null;
+    const extraReplanBtns = typeof document !== "undefined" ? document.querySelectorAll(".js-replan-btn") : [];
+
+    if (!active) {
+      state.replanProgressStartMs = 0;
+      state.replanLoadingStageFinal = false;
+      if (overlay) overlay.classList.add("hidden");
+      if (modalProg) modalProg.classList.add("hidden");
+      if (runBtn) runBtn.classList.remove("btn-loading");
+      if (replanTopBtn) replanTopBtn.classList.remove("btn-loading");
+      for (let i = 0; i < extraReplanBtns.length; i++) {
+        extraReplanBtns[i].disabled = false;
+        extraReplanBtns[i].classList.remove("btn-loading");
+      }
+      return;
+    }
+
+    const cfg = opts || {};
+    state.replanProgressStartMs = Date.now();
+    state.replanLoadingStageFinal = false;
+    if (titleEl) {
+      titleEl.textContent = cfg.isReplan ? "Re-Planning Toolpaths…" : "Planning CAD Toolpaths…";
+    }
+    if (detailEl) {
+      detailEl.textContent = formatReplanDetailSummary(cfg.payload);
+    }
+    if (overlay) overlay.classList.remove("hidden");
+    if (modalProg) modalProg.classList.toggle("hidden", !cfg.fromModal);
+    if (runBtn) runBtn.classList.add("btn-loading");
+    if (replanTopBtn) replanTopBtn.classList.add("btn-loading");
+    for (let i = 0; i < extraReplanBtns.length; i++) {
+      extraReplanBtns[i].disabled = true;
+      extraReplanBtns[i].classList.add("btn-loading");
+    }
+    renderReplanProgressTick();
+    state.replanProgressTimer = setInterval(renderReplanProgressTick, 200);
+  }
+
+  function advanceReplanLoadingToReload() {
+    state.replanLoadingStageFinal = true;
+    if (typeof document !== "undefined") {
+      const detailEl = document.getElementById("replan-progress-detail");
+      if (detailEl) {
+        detailEl.textContent = "Loading updated 3D toolpaths, stock meshes & G-code…";
+      }
+    }
+    renderReplanProgressTick();
+  }
+
   async function submitMachiningRequest(payload, fromModal) {
     if (state.machiningBusy) return;
     if (!state.serverInteractive || !state.csrfToken) {
@@ -10702,6 +11391,11 @@
     }
 
     state.machiningBusy = true;
+    setReplanLoadingUi(true, {
+      fromModal: Boolean(fromModal),
+      isReplan: Boolean(payload && payload.source_mode === "replan_case"),
+      payload,
+    });
     const runBtn = document.getElementById("btn-run-machining");
     const replanTopBtn = document.getElementById("btn-replan-current");
     const applyStockBtn = document.getElementById("btn-apply-stock");
@@ -10740,6 +11434,7 @@
         throw new Error(data.error || ("Machining planner returned HTTP " + resp.status));
       }
       if (data && data.needs_drill_tolerance) {
+        setReplanLoadingUi(false);
         if (fromModal) {
           setUploadModalStatus("Exact drill size not found — enter drill tolerance to continue.", false);
         }
@@ -10760,6 +11455,15 @@
       if (payload.controller_dialect) {
         state.gcodeDialect = payload.controller_dialect;
       }
+      if (payload.machine_config && typeof payload.machine_config === "object") {
+        hydrateMachineStateFromConfig(
+          Object.assign(
+            {},
+            payload.machine_config,
+            payload.machine_profile_id ? { id: payload.machine_profile_id } : {}
+          )
+        );
+      }
       if (payload.output_units) {
         state.displayUnits = normalizeDisplayUnits(payload.output_units);
         state.userSelectedUnits = true;
@@ -10777,6 +11481,7 @@
         if (caseSel) caseSel.value = data.case_entry.case_json_url;
       }
       state.stlCache.clear();
+      advanceReplanLoadingToReload();
       closeUploadModal();
 
       const nextUrl = (data.case_entry && data.case_entry.case_json_url) || data.case_json_url;
@@ -10789,6 +11494,7 @@
       else showError(errMsg);
     } finally {
       state.machiningBusy = false;
+      setReplanLoadingUi(false);
       if (runBtn) {
         runBtn.disabled = false;
         runBtn.textContent = "Plan Tools & Optimize Trajectories";
@@ -10832,6 +11538,8 @@
       stock_material_id: state.stockMaterialId,
       tool_material_id: state.toolMaterialId,
       controller_dialect: state.gcodeDialect,
+      machine_profile_id: state.machineProfileId || DEFAULT_MACHINE_PROFILE_ID,
+      machine_config: Object.assign({}, state.machineConfig || DEFAULT_MACHINE_PRESETS[0]),
       opt_iters: 24,
       enable_probing: prbEl ? Boolean(prbEl.checked) : true,
       probing_profile: profEl ? String(profEl.value || "haas_wips_r") : "haas_wips_r",
@@ -10982,6 +11690,97 @@
         reapplyPhysicsPolicyToCase(true);
       }
     });
+
+    const machinePresetSel = document.getElementById("machine-preset-select");
+    if (machinePresetSel) {
+      machinePresetSel.addEventListener("change", (e) => {
+        const val = String(e.target.value || DEFAULT_MACHINE_PROFILE_ID);
+        applyMachinePreset(val, false);
+        reapplyPhysicsPolicyToCase(true);
+      });
+    }
+
+    const barMaxRpmInp = document.getElementById("bar-max-rpm");
+    if (barMaxRpmInp) {
+      barMaxRpmInp.addEventListener("change", (e) => {
+        const rpmVal = Number(String(e.target.value || "").trim());
+        const minRpm = Number((state.machineConfig && state.machineConfig.min_rpm) || 100);
+        if (!Number.isFinite(rpmVal) || rpmVal < 200 || rpmVal > 60000 || rpmVal <= minRpm) {
+          barMaxRpmInp.value = String(Math.round(Number((state.machineConfig && state.machineConfig.max_rpm) || 5000)));
+          showError("Max Spindle RPM must be between " + Math.max(200, Math.round(minRpm + 1)) + " and 60000.");
+          return;
+        }
+        state.machineConfig = Object.assign({}, state.machineConfig || DEFAULT_MACHINE_PRESETS[0], {
+          max_rpm: Math.round(rpmVal),
+        });
+        const basePreset = findMachinePreset(state.machineProfileId);
+        if (!basePreset || Math.abs(basePreset.max_rpm - rpmVal) > 1e-6) {
+          state.machineProfileId = "custom";
+          state.machineConfig.id = "custom";
+          state.machineConfig.label = "Custom CNC Mill (" + Math.round(rpmVal) + " RPM)";
+        }
+        syncMachineBarUi();
+        reapplyPhysicsPolicyToCase(true);
+      });
+    }
+
+    const barProbeInp = document.getElementById("bar-probe-tool");
+    if (barProbeInp) {
+      barProbeInp.addEventListener("change", (e) => {
+        const raw = Number(String(e.target.value || "").trim());
+        const tVal = Math.round(raw);
+        if (!Number.isFinite(raw) || raw !== tVal || tVal < 1 || tVal > 99) {
+          barProbeInp.value = String(Math.round(Number((state.machineConfig && state.machineConfig.probe_tool_number) || 10)));
+          showError("Probe Tool (T#) must be an integer between 1 and 99.");
+          return;
+        }
+        state.machineConfig = Object.assign({}, state.machineConfig || DEFAULT_MACHINE_PRESETS[0], {
+          probe_tool_number: tVal,
+        });
+        const basePreset = findMachinePreset(state.machineProfileId);
+        if (!basePreset || Math.round(Number(basePreset.probe_tool_number || 10)) !== tVal) {
+          state.machineProfileId = "custom";
+          state.machineConfig.id = "custom";
+          state.machineConfig.label = "Custom CNC Mill (Probe T" + tVal + ")";
+        }
+        syncMachineBarUi();
+        reapplyPhysicsPolicyToCase(true);
+      });
+    }
+
+    const modalMachPreset = document.getElementById("mach-machine-preset");
+    if (modalMachPreset) {
+      modalMachPreset.addEventListener("change", (e) => {
+        const val = String(e.target.value || DEFAULT_MACHINE_PROFILE_ID);
+        applyMachinePreset(val, true);
+        syncModalMachineInputs();
+      });
+    }
+
+    for (const mInpId of [
+      "mach-max-rpm",
+      "mach-min-rpm",
+      "mach-power-kw",
+      "mach-torque-nm",
+      "mach-max-feed",
+      "mach-atc-tools",
+      "mach-probe-tool",
+      "mach-travel-x",
+      "mach-travel-y",
+      "mach-travel-z",
+    ]) {
+      const mInp = document.getElementById(mInpId);
+      if (mInp) {
+        mInp.addEventListener("input", () => {
+          const mpSel = document.getElementById("mach-machine-preset");
+          if (mpSel) mpSel.value = "custom";
+          const parsedMach = readModalMachineConfig();
+          if (parsedMach.ok) {
+            updateModalMachineSummary(parsedMach.config);
+          }
+        });
+      }
+    }
 
     document.getElementById("cam-iso").addEventListener("click", () => {
       state.cam.yaw = -0.78;
@@ -11337,6 +12136,11 @@
             return;
           }
         }
+        const parsedMach = readModalMachineConfig();
+        if (!parsedMach.ok) {
+          setUploadModalStatus(parsedMach.error, true);
+          return;
+        }
         const exSel = document.getElementById("example-part-select");
         const payload = {
           source_mode: state.uploadSourceMode,
@@ -11352,6 +12156,8 @@
           stock_material_id: document.getElementById("mach-stock-mat").value,
           tool_material_id: document.getElementById("mach-tool-mat").value,
           controller_dialect: document.getElementById("mach-dialect").value,
+          machine_profile_id: parsedMach.profileId,
+          machine_config: parsedMach.config,
           opt_iters: Number(document.getElementById("mach-opt-iters").value || 28),
           enable_probing: document.getElementById("chk-mach-probing").checked,
           probing_profile: document.getElementById("mach-probing-profile")
@@ -11425,6 +12231,12 @@
       state.manifest = manifest;
       if (manifest.feeds_and_speeds_catalog) {
         state.catalog = manifest.feeds_and_speeds_catalog;
+        if (Array.isArray(manifest.feeds_and_speeds_catalog.machine_presets)) {
+          ingestMachinePresets(
+            manifest.feeds_and_speeds_catalog.machine_presets,
+            manifest.feeds_and_speeds_catalog.default_machine_profile_id
+          );
+        }
       }
       if (manifest.tool_catalog) {
         ingestToolCatalog(manifest.tool_catalog);
@@ -11514,6 +12326,7 @@
       caseHasCompanionSoftJaws,
       computeContouredSoftJawProfile,
       buildFallbackSoftJawCase,
+      computeReplanProgressState,
     };
   }
 

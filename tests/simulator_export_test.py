@@ -533,6 +533,10 @@ const sjGcode = app.synthesizeClientGcode(sjFallback, sjFallback.variants[0], "h
 assert(sjGcode.text.includes("G56"), "Soft-jaw client G-code must emit G56");
 assert(sjGcode.text.includes("S3."), "Soft-jaw client G-code must probe G56 via S3.");
 assert(sjGcode.text.includes("P9812"), "Soft-jaw client G-code must probe preload gap with G65 P9812");
+assert(sjGcode.text.includes("T10 M06"), "Default Haas Mini Mill soft-jaw probe must emit T10 M06");
+const sheetHaas10 = app.resolveCaseSetupSheet(Object.assign({}, dualCase, { machine_config: { probe_tool_number: 10 }, operations_table: [] }), null);
+assert.strictEqual(sheetHaas10.tools_schedule[0].tool_number, 10);
+assert.strictEqual(sheetHaas10.probe_package.spindle_probe.tool_number, 10);
 assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x__softjaws" }), false);
 assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x", is_soft_jaw_fixture: true }), false);
 assert.strictEqual(app.isDeletableCustomCase({ case_id: "custom-x" }), true);
@@ -586,6 +590,14 @@ for (let i = 0; i < curvedVise2.positions.length; i++) {
 const curvedSj = app.buildFallbackSoftJawCase(curvedCase, hourglassPos);
 assert(curvedSj.inline_target_mesh.vertexCount > 1000);
 assert(curvedSj.variants[0].plan.segments.length > 25, "Contoured rough+finish paths must emit > 25 segments");
+
+// 8. Re-planning progress stage & elapsed formatting helper
+assert.strictEqual(app.computeReplanProgressState(500, false).stageIndex, 0);
+assert.strictEqual(app.computeReplanProgressState(5000, false).stageIndex, 1);
+assert.strictEqual(app.computeReplanProgressState(15000, false).stageIndex, 2);
+const finalProg = app.computeReplanProgressState(18000, true);
+assert.strictEqual(finalProg.stageIndex, 3);
+assert.strictEqual(finalProg.elapsedText, "18.0s");
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],
@@ -604,6 +616,11 @@ def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
         "fixture-mode-group",
         "btn-mode-part",
         "btn-mode-softjaws",
+        "replan-progress-overlay",
+        "replan-progress-title",
+        "replan-progress-elapsed",
+        "replan-stage-list",
+        "mach-modal-progress",
     ):
         assert f'id="{required_id}"' in html, f"Missing {required_id} in viewer/index.html"
     css = (viewer_dir / "styles.css").read_text(encoding="utf-8").lower()

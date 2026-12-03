@@ -126,9 +126,10 @@ def classify_ots_tool_mode(
     """Return ``(ots_mode_id, human_label)`` for ``tool`` under ``config``."""
     etype = str(tool.entity_type or "").strip().lower()
     if etype == "probe" or int(tool.tool_number) == int(config.spindle_probe.tool_number):
+        t_num = int(config.spindle_probe.tool_number)
         return (
             "spindle_probe_master",
-            "Master Spindle Probe (H99 / Stylus Sphere Calibrated)",
+            f"Master Spindle Probe (H{t_num} / Stylus Sphere Calibrated)",
         )
     if not config.enabled or not config.enable_tool_setter:
         return ("manual_offset", "Manual Tool Length / Diameter Offset")
@@ -965,10 +966,25 @@ def make_probing_config(
     enable_tool_setter: bool = True,
     probe_tools_in_program: bool = False,
     probe_after_flip: bool = True,
+    probe_tool_number: Optional[int] = None,
 ) -> ProbingConfig:
     """Construct a validated :class:`ProbingConfig` for ``profile_id``."""
     drv = get_probing_driver(profile_id)
     base = drv.default_config()
+    if probe_tool_number is not None:
+        if isinstance(probe_tool_number, bool):
+            raise ValueError("probe_tool_number must be an integer between 1 and 99.")
+        try:
+            t_prb = int(probe_tool_number)
+            if isinstance(probe_tool_number, float) and float(t_prb) != probe_tool_number:
+                raise ValueError("non-integer float")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("probe_tool_number must be an integer between 1 and 99.") from exc
+        if t_prb < 1 or t_prb > 99:
+            raise ValueError("probe_tool_number must be between 1 and 99.")
+        spindle_probe = dataclasses.replace(base.spindle_probe, tool_number=t_prb)
+    else:
+        spindle_probe = base.spindle_probe
     return dataclasses.replace(
         base,
         enabled=bool(enabled),
@@ -976,6 +992,7 @@ def make_probing_config(
         enable_tool_setter=bool(enable_tool_setter),
         probe_tools_in_program=bool(probe_tools_in_program),
         probe_after_flip=bool(probe_after_flip),
+        spindle_probe=spindle_probe,
     )
 
 
@@ -998,6 +1015,7 @@ def build_setup_sheet(
     auto_stock_dims_mm: Optional[Tuple[float, float, float]] = None,
     has_custom_stock: bool = False,
     soft_jaw_summary: Optional[Dict[str, Any]] = None,
+    machine_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a complete operator Setup Sheet & Per-Tool OTS schedule for the webapp."""
     unit_norm = "inch" if str(output_units).lower() in {"in", "inch", "inches", "imperial", "g20"} else "mm"
@@ -1209,6 +1227,7 @@ def build_setup_sheet(
         "part_max_mm": [round(float(v), 3) for v in part_max_mm],
         "has_op2_flip": has_op2,
         "soft_jaw_fixture": soft_jaw_summary,
+        "machine": dict(machine_config) if machine_config is not None else None,
         "setups": setups_out,
         "tools_schedule": tools_schedule,
     }
@@ -1311,6 +1330,7 @@ def build_soft_jaw_setup_sheet(
     operations_table: Sequence[Dict[str, Any]],
     probing_config: Optional[ProbingConfig] = None,
     output_units: str = "mm",
+    machine_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build an operator Setup Sheet for machining companion G56 Kurt DX6 6061-T6 soft jaws."""
     unit_norm = "inch" if str(output_units).lower() in {"in", "inch", "inches", "imperial", "g20"} else "mm"
@@ -1455,6 +1475,7 @@ def build_soft_jaw_setup_sheet(
         "spacer_top_z_mm": round(float(spacer_top_z_mm), 3),
         "seat_z_mm": round(float(seat_z_mm), 3),
         "dogbone_count": int(dogbone_count),
+        "machine": dict(machine_config) if machine_config is not None else None,
         "setups": setups_out,
         "tools_schedule": tools_schedule,
     }
