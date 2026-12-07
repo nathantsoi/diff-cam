@@ -321,6 +321,8 @@
     </aside>
   </main>
 
+  <main id="standalone-setup-sheet" class="standalone-sheet hidden" aria-label="Printable Operator Setup Sheet"></main>
+
   <div id="upload-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
     <div class="modal-card">
       <div class="modal-header">
@@ -350,12 +352,16 @@
             <span class="field-label">Select Reference STEP Part (`example_parts/`)</span>
             <select id="example-part-select" class="select-input"></select>
           </label>
+          <div id="example-resume-bar" class="example-resume-bar hidden">
+            <span id="example-resume-info" class="example-resume-info"></span>
+            <a id="example-resume-link" class="btn btn-tiny btn-accent" href="/">Resume Latest Toolpath &rarr;</a>
+          </div>
         </div>
 
         <div id="uploaded-parts-box" class="uploaded-parts-box hidden" role="region" aria-label="Previously uploaded parts">
           <div class="uploaded-parts-header">
             <span class="field-label">Previously Uploaded Parts (<span id="uploaded-parts-count">0</span>)</span>
-            <span class="uploaded-parts-sub">Load into setup form to review/edit, or permanently delete from server</span>
+            <span class="uploaded-parts-sub">Resume the latest toolpath directly, edit setup parameters, or permanently delete</span>
           </div>
           <div id="uploaded-parts-list" class="uploaded-parts-list"></div>
         </div>

@@ -8864,6 +8864,38 @@
     }
   }
 
+  function parseViewModeFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get("view") || "").trim().toLowerCase();
+      return raw === "setup-sheet" ? "setup-sheet" : "simulator";
+    } catch (_err) {
+      return "simulator";
+    }
+  }
+
+  function parseUnitsFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get("units") || "").trim().toLowerCase();
+      if (raw === "inch" || raw === "in" || raw === "inches") return "inch";
+      if (raw === "mm" || raw === "millimeters") return "mm";
+      return "";
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function parseFixtureFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get("fixture") || "").trim().toLowerCase();
+      return raw === "soft_jaws" ? "soft_jaws" : "part";
+    } catch (_err) {
+      return "part";
+    }
+  }
+
   function buildPartUrl(pathname, searchStr, partId) {
     const basePath = String(pathname || "/") || "/";
     try {
@@ -8880,6 +8912,57 @@
     } catch (_err) {
       return basePath;
     }
+  }
+
+  function buildSetupSheetUrl(pathname, partId, opts) {
+    const basePath = String(pathname || "/") || "/";
+    const cleaned = String(partId || "").trim();
+    const normId = cleaned.endsWith("__softjaws") ? cleaned.slice(0, -10) : cleaned;
+    if (!normId || normId.length > 96 || !SAFE_PART_ID_RE.test(normId)) {
+      return basePath;
+    }
+    try {
+      const params = new URLSearchParams();
+      params.set("part", normId);
+      params.set("view", "setup-sheet");
+      const o = opts || {};
+      if (o.units === "inch" || o.units === "mm") {
+        params.set("units", o.units);
+      }
+      if (o.fixture === "soft_jaws") {
+        params.set("fixture", "soft_jaws");
+      }
+      return basePath + "?" + params.toString();
+    } catch (_err) {
+      return basePath;
+    }
+  }
+
+  function findLatestToolpathedCaseForExample(exampleId, manifestCases, uploadedCases) {
+    const normEx = String(exampleId || "").trim().toLowerCase();
+    if (!normEx) return null;
+    const isSoftJawEntry = (c) =>
+      !c || Boolean(c.is_soft_jaw_fixture) || String(c.case_id || "").endsWith("__softjaws");
+    const uploadedSorted = Array.isArray(uploadedCases)
+      ? uploadedCases
+          .filter((c) => !isSoftJawEntry(c))
+          .slice()
+          .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0))
+      : [];
+    const fromUploaded = uploadedSorted.find((c) => {
+      const cid = String(c.case_id || "").toLowerCase();
+      const srcId = String(c.source_cad_id || "").toLowerCase();
+      return srcId === normEx || cid === normEx || cid.startsWith("custom-" + normEx + "-");
+    });
+    if (fromUploaded) return fromUploaded;
+    const manList = Array.isArray(manifestCases) ? manifestCases : [];
+    const fromMan = manList.find((c) => {
+      if (isSoftJawEntry(c)) return false;
+      const cid = String(c.case_id || "").toLowerCase();
+      const srcId = String(c.source_cad_id || "").toLowerCase();
+      return cid === normEx || srcId === normEx;
+    });
+    return fromMan || null;
   }
 
   function syncUrlForPart(partId, pushHistory) {
@@ -10422,6 +10505,27 @@
       }
     });
 
+    const ownerCurCase = getActiveOwnerPartCase() || state.currentCase;
+    const popoutPartId = String(
+      (ownerCurCase && ownerCurCase.case_id) ||
+        (state.currentCase && state.currentCase.case_id) ||
+        sheet.part_id ||
+        ""
+    );
+    const popoutSheetBtn = popoutPartId
+      ? el("a", {
+          href: buildSetupSheetUrl("/", popoutPartId, {
+            units: uSheet,
+            fixture: isSoftJawView ? "soft_jaws" : "part",
+          }),
+          target: "_blank",
+          rel: "noopener noreferrer",
+          className: "btn btn-tiny btn-accent",
+          text: "Pop Out / Print ↗",
+          title: "Open printable & shareable Setup Sheet in a standalone page",
+        })
+      : null;
+
     const activePrbTnum = Math.round(Number((state.machineConfig && state.machineConfig.probe_tool_number) || 10));
     const probeOp = (state.operations || []).find(
       (o) =>
@@ -10431,6 +10535,9 @@
           Number(o.toolNumber) >= 90)
     );
     const headerActions = [copySheetBtn];
+    if (popoutSheetBtn) {
+      headerActions.push(popoutSheetBtn);
+    }
     if (probeOp) {
       const scrubProbeBtn = el("button", {
         type: "button",
@@ -12034,6 +12141,39 @@
         })
       );
     }
+    updateExampleResumeBar();
+  }
+
+  function updateExampleResumeBar() {
+    const bar = document.getElementById("example-resume-bar");
+    const infoEl = document.getElementById("example-resume-info");
+    const linkEl = document.getElementById("example-resume-link");
+    const sel = document.getElementById("example-part-select");
+    if (!bar || !infoEl || !linkEl) return;
+
+    const exId = sel ? String(sel.value || "").trim() : "";
+    const manifestCases = state.manifest && Array.isArray(state.manifest.cases) ? state.manifest.cases : [];
+    const match = exId ? findLatestToolpathedCaseForExample(exId, manifestCases, state.uploadedCases) : null;
+    if (!match || !match.case_id) {
+      bar.classList.add("hidden");
+      linkEl.setAttribute("href", "#");
+      linkEl.onclick = null;
+      return;
+    }
+
+    const caseId = String(match.case_id);
+    const caseUrl = String(match.case_json_url || ("/data/cases/" + caseId + ".json"));
+    const title = String(match.part_title || caseId);
+    const updatedTs = Number(match.updated_at || 0);
+    const updatedStr = updatedTs > 0 ? (" · " + new Date(updatedTs * 1000).toLocaleString()) : "";
+    infoEl.textContent = "Most recent toolpathed version: " + title + " (" + caseId + ")" + updatedStr;
+    linkEl.setAttribute("href", buildPartUrl("/", "", caseId));
+    linkEl.onclick = (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      loadCase(caseUrl, "chipload_ste");
+    };
+    bar.classList.remove("hidden");
   }
 
   function upsertCaseOptionInDropdown(caseEntry) {
@@ -12083,6 +12223,7 @@
     } else {
       state.uploadedCases.unshift(Object.assign({}, caseEntry));
     }
+    state.uploadedCases.sort((a, b) => Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0));
   }
 
   function removeCaseFromDropdown(caseId) {
@@ -12112,7 +12253,12 @@
     const countEl = document.getElementById("uploaded-parts-count");
     if (!box || !listEl) return;
 
-    const visibleItems = state.serverInteractive ? state.uploadedCases.filter(isDeletableCustomCase) : [];
+    const visibleItems = state.serverInteractive
+      ? state.uploadedCases
+          .filter(isDeletableCustomCase)
+          .slice()
+          .sort((a, b) => Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0))
+      : [];
     if (countEl) countEl.textContent = String(visibleItems.length);
     if (visibleItems.length === 0) {
       listEl.replaceChildren();
@@ -12124,13 +12270,19 @@
     const activeId = ownerCur ? String(ownerCur.case_id || "") : "";
     const selectedId = state.selectedUploadedCase ? String(state.selectedUploadedCase.case_id || "") : "";
     const rows = [];
-    for (const entry of visibleItems) {
+    for (let i = 0; i < visibleItems.length; i++) {
+      const entry = visibleItems[i];
       const cid = String(entry.case_id);
       const title = String(entry.part_title || cid);
       const fam = String(entry.family || "Custom CAD");
       const caseUrl = String(entry.case_json_url || ("/data/cases/" + cid + ".json"));
+      const updatedTs = Number(entry.updated_at || 0);
+      const updatedStr = updatedTs > 0 ? (" · " + new Date(updatedTs * 1000).toLocaleString()) : "";
 
       const titleChildren = [el("span", { className: "uploaded-part-title", text: title })];
+      if (i === 0 && visibleItems.length > 1) {
+        titleChildren.push(el("span", { className: "uploaded-part-latest-badge", text: "Latest" }));
+      }
       if (selectedId === cid) {
         titleChildren.push(el("span", { className: "uploaded-part-active-badge", text: "Selected" }));
       } else if (activeId === cid) {
@@ -12138,13 +12290,25 @@
       }
       const infoEl = el("div", { className: "uploaded-part-info" }, [
         el("div", { className: "uploaded-part-title-row" }, titleChildren),
-        el("div", { className: "uploaded-part-meta", text: cid + " · " + fam }),
+        el("div", { className: "uploaded-part-meta", text: cid + " · " + fam + updatedStr }),
       ]);
+
+      const resumeLink = el("a", {
+        href: buildPartUrl("/", "", cid),
+        className: "btn btn-tiny btn-accent",
+        text: "Resume \u2192",
+        title: "Open most recent toolpathed session directly",
+      });
+      resumeLink.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        loadCase(caseUrl, "chipload_ste");
+      });
 
       const loadBtn = el("button", {
         type: "button",
         className: selectedId === cid ? "btn btn-tiny btn-active" : "btn btn-tiny",
-        text: selectedId === cid ? "Loaded" : "Load",
+        text: selectedId === cid ? "Editing" : "Edit Setup",
       });
       loadBtn.disabled = Boolean(state.deleteBusy || state.previewBusy || state.machiningBusy);
       loadBtn.addEventListener("click", () => {
@@ -12160,7 +12324,7 @@
       rows.push(
         el("div", { className: "uploaded-part-row" }, [
           infoEl,
-          el("div", { className: "uploaded-part-actions" }, [loadBtn, delBtn]),
+          el("div", { className: "uploaded-part-actions" }, [resumeLink, loadBtn, delBtn]),
         ])
       );
     }
@@ -12467,6 +12631,7 @@
       }
       syncDeleteButtonUi();
       renderUploadedPartsList();
+      updateExampleResumeBar();
     } catch (_err) {
       populateExamplePartsSelect();
       syncDeleteButtonUi();
@@ -13079,6 +13244,7 @@
       bUp.classList.remove("btn-active");
       pEx.classList.remove("hidden");
       pUp.classList.add("hidden");
+      updateExampleResumeBar();
       requestPartPreview();
     } else {
       bUp.classList.add("btn-active");
@@ -13930,6 +14096,7 @@
     const exPartSel = document.getElementById("example-part-select");
     if (exPartSel) {
       exPartSel.addEventListener("change", () => {
+        updateExampleResumeBar();
         if (state.uploadSourceMode === "example") {
           requestPartPreview();
         }
@@ -14682,12 +14849,435 @@
     updateModalCribBadge();
   }
 
+  function renderStandaloneSetupSheetPage(caseData, opts) {
+    const root = document.getElementById("standalone-setup-sheet");
+    if (!root) return;
+    document.body.classList.add("setup-sheet-standalone");
+    root.classList.remove("hidden");
+
+    const options = opts || {};
+    const curUnits = normalizeDisplayUnits(options.units || state.displayUnits || "inch");
+    state.displayUnits = curUnits;
+    const isIn = curUnits === "inch";
+
+    if (!caseData) {
+      document.title = "Setup Sheet Not Found | DiffCAM";
+      root.replaceChildren(
+        el("div", { className: "standalone-sheet-toolbar no-print" }, [
+          el("div", { className: "standalone-sheet-toolbar-group" }, [
+            el("a", { href: "/", className: "btn btn-tiny", text: "\u2190 Open 3D Simulator" }),
+          ]),
+        ]),
+        el("div", { className: "standalone-card" }, [
+          el("h1", { className: "standalone-title", text: "Setup Sheet Not Found" }),
+          el("p", {
+            className: "standalone-sub",
+            text: String(options.errorMessage || "Missing or unknown part ID in URL (?part=<case_id>&view=setup-sheet)."),
+          }),
+        ])
+      );
+      return;
+    }
+
+    const variants = Array.isArray(caseData.variants) ? caseData.variants : [];
+    const variant = variants.find((v) => v && v.variant_id === "chipload_ste") || variants[0] || {};
+    const sheet = resolveCaseSetupSheet(caseData, variant);
+    const pkg = sheet.probe_package || {};
+    const stockInfo = resolveCaseStockInfo(caseData, variant);
+    const setups = Array.isArray(sheet.setups) ? sheet.setups : [];
+    const toolsSched = Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : [];
+    const derivedOps = deriveCaseOperations(caseData, variant);
+    const rawPartId = String(
+      options.ownerPartId || caseData.source_owner_case_id || sheet.part_id || caseData.case_id || ""
+    );
+    const isSoftJawFixture = Boolean(
+      options.fixture === "soft_jaws" || sheet.is_soft_jaw_fixture || caseData.is_soft_jaw_fixture
+    );
+
+    const fmtDims = (dims) => {
+      if (!Array.isArray(dims) || dims.length < 3) return "-";
+      return isIn
+        ? (Number(dims[0]) / INCH_MM).toFixed(3) +
+            " \u00d7 " +
+            (Number(dims[1]) / INCH_MM).toFixed(3) +
+            " \u00d7 " +
+            (Number(dims[2]) / INCH_MM).toFixed(3) +
+            " in"
+        : Number(dims[0]).toFixed(1) +
+            " \u00d7 " +
+            Number(dims[1]).toFixed(1) +
+            " \u00d7 " +
+            Number(dims[2]).toFixed(1) +
+            " mm";
+    };
+
+    const partTitle = String(sheet.part_title || sheet.part_id || rawPartId || "Machined Part");
+    document.title = partTitle + " \u2014 Setup Sheet | DiffCAM";
+
+    const btnUnitIn = el("button", {
+      type: "button",
+      className: isIn ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      text: "Inch (G20)",
+    });
+    const btnUnitMm = el("button", {
+      type: "button",
+      className: !isIn ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      text: "mm (G21)",
+    });
+    const switchUnits = (nextU) => {
+      if (typeof window !== "undefined" && window.history && window.history.replaceState && rawPartId) {
+        const nextUrl = buildSetupSheetUrl(window.location.pathname || "/", rawPartId, {
+          units: nextU,
+          fixture: isSoftJawFixture ? "soft_jaws" : "part",
+        });
+        window.history.replaceState(null, "", nextUrl);
+      }
+      renderStandaloneSetupSheetPage(caseData, {
+        ownerPartId: rawPartId,
+        units: nextU,
+        fixture: isSoftJawFixture ? "soft_jaws" : "part",
+      });
+    };
+    btnUnitIn.addEventListener("click", () => switchUnits("inch"));
+    btnUnitMm.addEventListener("click", () => switchUnits("mm"));
+
+    const copyLinkBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Copy Share Link" });
+    copyLinkBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(window.location.href);
+          copyLinkBtn.textContent = "Link Copied \u2713";
+          setTimeout(() => {
+            copyLinkBtn.textContent = "Copy Share Link";
+          }, 1400);
+        }
+      } catch (_err) {
+        copyLinkBtn.textContent = "Copy N/A";
+      }
+    });
+
+    const copyMdBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Copy Markdown" });
+    copyMdBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(formatSetupSheetMarkdown(sheet, curUnits));
+          copyMdBtn.textContent = "Markdown Copied \u2713";
+          setTimeout(() => {
+            copyMdBtn.textContent = "Copy Markdown";
+          }, 1400);
+        }
+      } catch (_err) {
+        copyMdBtn.textContent = "Copy N/A";
+      }
+    });
+
+    const printBtn = el("button", {
+      type: "button",
+      className: "btn btn-tiny btn-primary",
+      text: "Print / Save PDF",
+    });
+    printBtn.addEventListener("click", () => {
+      if (typeof window !== "undefined" && window.print) window.print();
+    });
+
+    const toolbar = el("div", { className: "standalone-sheet-toolbar no-print" }, [
+      el("div", { className: "standalone-sheet-toolbar-group" }, [
+        el("a", {
+          href: buildPartUrl("/", "", rawPartId),
+          className: "btn btn-tiny",
+          text: "\u2190 Open 3D Simulator",
+        }),
+        btnUnitIn,
+        btnUnitMm,
+      ]),
+      el("div", { className: "standalone-sheet-toolbar-group" }, [copyLinkBtn, copyMdBtn, printBtn]),
+    ]);
+
+    const kvBox = (label, value) =>
+      el("div", { className: "standalone-kv-box" }, [
+        el("span", { className: "standalone-kv-label", text: label }),
+        el("span", { className: "standalone-kv-val", text: value }),
+      ]);
+
+    const headerCard = el("section", { className: "standalone-card" }, [
+      el("div", { className: "standalone-card-head" }, [
+        el("div", {}, [
+          el("h1", { className: "standalone-title", text: partTitle }),
+          el("p", {
+            className: "standalone-sub",
+            text:
+              String(sheet.program_number || "O0001") +
+              " \u00b7 " +
+              String(pkg.package_label || "Haas WIPS-R (Renishaw OMP40-2 + OTS)") +
+              (sheet.stock_material_label ? " \u00b7 " + String(sheet.stock_material_label) : ""),
+          }),
+        ]),
+        el("span", {
+          className: "standalone-badge",
+          text: isSoftJawFixture
+            ? "OP2 SOFT JAWS (G56)"
+            : setups.length >= 2
+              ? setups.length + " SETUPS (G54 + G55)"
+              : "1 SETUP (G54)",
+        }),
+      ]),
+      el("div", { className: "standalone-kv-grid" }, [
+        kvBox("Program / Case ID", String(sheet.program_number || "O0001") + " (" + String(sheet.part_id || rawPartId) + ")"),
+        kvBox("Display / G-Code Units", isIn ? "INCH (G20)" : "MM (G21)"),
+        kvBox(isSoftJawFixture ? "Soft Jaw Blank" : "Starting Stock Billet", fmtDims(stockInfo.stockDimsMm)),
+        kvBox("Finished Part Envelope", fmtDims(stockInfo.partDimsMm)),
+        kvBox(
+          "Top Face Allowance / Mode",
+          formatLength(stockInfo.topMarginMm || 0, curUnits, 2, 3) +
+            " \u00b7 " +
+            (sheet.probe_tools_in_program ? "In-Program OTS" : "Pre-Measured OTS Offsets")
+        ),
+      ]),
+    ]);
+
+    const cards = [toolbar, headerCard];
+
+    for (const st of setups) {
+      const whm = computeSetupWorkholdingMetrics(sheet, st);
+      const isOp2 = Number(st.setup_index || 1) >= 2;
+      const wcs = String(st.work_offset || (isOp2 ? "G55" : "G54"));
+      const preZ = Number((st.probe_start_xyz_mm && st.probe_start_xyz_mm[2]) || 10.0);
+      const xyTol = Number(st.xy_jog_tolerance_mm || 5.0);
+      const preTipText = isIn
+        ? "X0 Y0 (\u00b1" + (xyTol / INCH_MM).toFixed(2) + " in), Z +" + (preZ / INCH_MM).toFixed(2) + " in"
+        : "X0 Y0 (\u00b1" + xyTol.toFixed(0) + " mm), Z +" + preZ.toFixed(0) + " mm";
+      const recParText = whm.isSoftJawSetup
+        ? "Soft Jaws \u00b7 Bite " + formatLength(whm.gripZMm, curUnits, 2, 3)
+        : isIn
+          ? whm.recInLabel +
+            " (" +
+            (whm.recInMm / INCH_MM).toFixed(3) +
+            " in) \u00b7 " +
+            formatLength(whm.recInGripMm, curUnits, 2, 3) +
+            " bite"
+          : whm.recMmLabel + " \u00b7 " + formatLength(whm.recMmGripMm, curUnits, 2, 3) + " bite";
+      const stickoutSub = whm.isSoftJawSetup
+        ? " (Bite " + formatLength(whm.gripZMm, curUnits, 2, 3) + ")"
+        : " (w/ " +
+          (isIn ? whm.recInLabel : whm.recMmLabel) +
+          ": " +
+          formatLength(isIn ? whm.recInStickoutMm : whm.recMmStickoutMm, curUnits, 2, 3) +
+          ")";
+      const fmtCap = (mmVal) =>
+        isIn ? (Number(mmVal || 0) / INCH_MM).toFixed(3) + " in" : Number(mmVal || 0).toFixed(2) + " mm";
+      const parLine = isOp2
+        ? "Soft Jaws \u00b7 Above Vise: " +
+          fmtCap(whm.stockAboveViseMm) +
+          " \u00b7 Bite: " +
+          fmtCap(whm.gripZMm) +
+          " \u00b7 Jaw Height: " +
+          fmtCap(whm.jawHeightMm)
+        : "Parallels: " +
+          (isIn ? whm.recInLabel + " (" + (whm.recInMm / INCH_MM).toFixed(3) + " in)" : whm.recMmLabel) +
+          " \u00b7 Above Vise: " +
+          fmtCap(isIn ? whm.recInStickoutMm : whm.recMmStickoutMm) +
+          " \u00b7 Jaw Height: " +
+          fmtCap(whm.jawHeightMm) +
+          " \u00b7 Bite: " +
+          fmtCap(isIn ? whm.recInGripMm : whm.recMmGripMm);
+      const noteLine = isOp2
+        ? "After M00: Flip 180\u00b0 around X \u2192 Re-Probe " + wcs + " Top & XY"
+        : isIn
+          ? "Pre-Run: Jog Ruby Tip +" + (preZ / INCH_MM).toFixed(2) + " in Over Billet Center (\u00b1" + (xyTol / INCH_MM).toFixed(2) + " in)"
+          : "Pre-Run: Jog Ruby Tip +" + preZ.toFixed(0) + " mm Over Billet Center (\u00b1" + xyTol.toFixed(0) + " mm)";
+      const checklistItems = isIn
+        ? st.checklist_in || st.checklist || []
+        : st.checklist_mm || st.checklist || [];
+
+      cards.push(
+        el("section", { className: "standalone-card" }, [
+          el("div", { className: "standalone-card-head" }, [
+            el("div", {}, [
+              el("h2", {
+                className: "standalone-title",
+                text:
+                  "Setup " +
+                  st.setup_index +
+                  " (" +
+                  wcs +
+                  ") \u2014 " +
+                  (isOp2 ? "Post-Flip Re-Probe" : isSoftJawFixture ? "Soft Jaw Carving" : "Initial Step-1 Probe"),
+              }),
+              el("p", { className: "standalone-sub", text: String(st.vise_configuration || "Kurt DX6 Vise") }),
+            ]),
+            el("span", { className: "standalone-badge", text: String(st.stage_badge || (wcs + " PROBE")) }),
+          ]),
+          el("div", { className: "standalone-kv-grid" }, [
+            kvBox(wcs + " WCS Datum Origin", "Top-Center (X0, Y0, Z0)"),
+            kvBox("Pre-Run OMP40-2 Tip Pos", preTipText),
+            kvBox(
+              "Side Web Touch Z (Safe)",
+              "Z " +
+                formatCoord(st.side_touch_z_mm !== undefined ? st.side_touch_z_mm : -3.5, curUnits) +
+                " (> Jaw " +
+                formatCoord(st.jaw_top_z_mm !== undefined ? st.jaw_top_z_mm : -5.0, curUnits) +
+                ")"
+            ),
+            kvBox(
+              "Clamping Face (Jaw Height)",
+              formatLength(whm.jawHeightMm, curUnits, 2, 3) + " (Bite " + formatLength(whm.gripZMm, curUnits, 2, 3) + ")"
+            ),
+            kvBox("Stock Top Above Vise Top", formatLength(whm.stockAboveViseMm, curUnits, 2, 3) + stickoutSub),
+            kvBox(
+              whm.isSoftJawSetup ? "Workholding Seating" : "Recommended Parallels (Target " + formatLength(whm.exactParallelMm, curUnits, 2, 3) + ")",
+              recParText
+            ),
+          ]),
+          el("div", { className: "setup-diagram-wrap" }, [
+            buildSetupSheetDiagramSvg(sheet, st),
+            el("div", { className: "setup-diagram-caption" }, [
+              el("div", { className: "setup-diagram-caption-par", text: parLine }),
+              el("div", { className: "setup-diagram-caption-note", text: noteLine }),
+            ]),
+          ]),
+          el(
+            "ol",
+            { className: "standalone-checklist" },
+            checklistItems.map((line) => el("li", { text: String(line) }))
+          ),
+        ])
+      );
+    }
+
+    if (toolsSched.length > 0) {
+      const toolTableRows = toolsSched.map((t) => {
+        const isPrb = isProbeToolRecord(t);
+        const effG = getEffectiveToolGeometry(t);
+        const fmtDia = (mmVal) => {
+          const v = Number(mmVal || 0);
+          return isIn ? (v / INCH_MM).toFixed(4) + '"' : v.toFixed(2) + " mm";
+        };
+        const fmtLen = (mmVal) => formatLength(Number(mmVal || 0), curUnits, 1, 3);
+        const geomText = isPrb
+          ? fmtDia(t.diameter_mm || 6.0) +
+            " Ruby \u00b7 Stickout " +
+            fmtLen(effG.stickout_mm) +
+            " \u00b7 Shaft " +
+            fmtDia(effG.shank_diameter_mm)
+          : fmtDia(t.diameter_mm) +
+            " \u00b7 " +
+            effG.flutes +
+            " FL \u00b7 LOC " +
+            fmtLen(effG.flute_length_mm) +
+            " \u00b7 Stickout " +
+            fmtLen(effG.stickout_mm);
+        const geomSub = isPrb
+          ? String(pkg.spindle_probe_holder || "CAT40 OMP40-2")
+          : "Exposed Shaft: " +
+            fmtLen(effG.exposed_shank_mm) +
+            " \u00b7 OAL: " +
+            fmtLen(effG.overall_length_mm) +
+            " \u00b7 Shank: " +
+            fmtDia(effG.shank_diameter_mm);
+        return el("tr", {}, [
+          el("td", {}, [
+            el("div", { className: "standalone-mono", text: "T" + t.tool_number }),
+            el("div", { className: "standalone-sub", text: String(t.offset_registers || "") }),
+          ]),
+          el("td", {}, [
+            el("div", { text: String(t.label || "") }),
+            el("div", {
+              className: "standalone-sub",
+              text: String(t.holder_label || "") + " \u00b7 Used: " + (t.used_in_ops || []).join(", "),
+            }),
+          ]),
+          el("td", {}, [
+            el("div", { className: "standalone-mono", text: geomText }),
+            el("div", { className: "standalone-sub", text: geomSub }),
+          ]),
+          el("td", {}, [
+            el("div", {
+              className: "standalone-mono",
+              text: String(
+                isPrb ? "OMP40-2 WCS" : t.ots_mode === "ots_length_and_diameter" ? "OTS Len+Dia (B3)" : "OTS Len (B1)"
+              ),
+            }),
+            el("div", {
+              className: "standalone-sub",
+              text: String(isIn ? t.ots_macro_preview_in || t.ots_macro_preview || "" : t.ots_macro_preview_mm || t.ots_macro_preview || ""),
+            }),
+          ]),
+        ]);
+      });
+      cards.push(
+        el("section", { className: "standalone-card" }, [
+          el("div", { className: "standalone-card-head" }, [
+            el("h2", {
+              className: "standalone-title",
+              text: "Program Tool List & WIPS-R Offsets (" + toolsSched.length + " Tools)",
+            }),
+            el("span", {
+              className: "standalone-badge",
+              text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
+            }),
+          ]),
+          el("table", { className: "standalone-table" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { text: "Tool / Reg" }),
+                el("th", { text: "Tool & Holder (Used In)" }),
+                el("th", { text: "Cutter & Shaft Geometry" }),
+                el("th", { text: "WIPS-R Calibration" }),
+              ]),
+            ]),
+            el("tbody", {}, toolTableRows),
+          ]),
+        ])
+      );
+    }
+
+    if (derivedOps.length > 0) {
+      const opTableRows = derivedOps.map((op) =>
+        el("tr", {}, [
+          el("td", { className: "standalone-mono", text: "Op" + op.opIndex }),
+          el("td", { className: "standalone-mono", text: "Setup " + op.setupIndex + " (" + op.workOffset + ")" }),
+          el("td", { className: "standalone-mono", text: "T" + op.toolNumber + " \u00b7 " + String(op.toolLabel || "") }),
+          el("td", {}, [
+            el("div", { text: String(op.shortKind || op.opKind || "") }),
+            op.notes ? el("div", { className: "standalone-sub", text: String(op.notes) }) : null,
+          ]),
+          el("td", { className: "standalone-mono", text: op.durationS.toFixed(1) + "s" }),
+        ])
+      );
+      cards.push(
+        el("section", { className: "standalone-card" }, [
+          el("div", { className: "standalone-card-head" }, [
+            el("h2", { className: "standalone-title", text: "Operations Sequence (" + derivedOps.length + " Ops)" }),
+            el("span", {
+              className: "standalone-badge",
+              text: "Est. Total " + derivedOps.reduce((acc, o) => acc + Number(o.durationS || 0), 0).toFixed(1) + "s",
+            }),
+          ]),
+          el("table", { className: "standalone-table" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { text: "Op" }),
+                el("th", { text: "Setup / WCS" }),
+                el("th", { text: "Tool" }),
+                el("th", { text: "Operation / Notes" }),
+                el("th", { text: "Est. Time" }),
+              ]),
+            ]),
+            el("tbody", {}, opTableRows),
+          ]),
+        ])
+      );
+    }
+
+    root.replaceChildren(...cards);
+  }
+
   // --- Bootstrap ---
   async function boot() {
     try {
-      const canvas = document.getElementById("gl-canvas");
-      renderer = initWebGL(canvas);
-      bindEvents(canvas);
+      const searchStr = typeof window !== "undefined" && window.location ? window.location.search : "";
+      const viewMode = parseViewModeFromSearch(searchStr);
+      const requestedPartId = parsePartIdFromSearch(searchStr);
 
       const manifest = await fetchJson("/data/manifest.json");
       state.manifest = manifest;
@@ -14706,6 +15296,46 @@
       if (Array.isArray(manifest.example_parts) && manifest.example_parts.length > 0) {
         state.exampleParts = manifest.example_parts;
       }
+
+      if (viewMode === "setup-sheet") {
+        await probeInteractiveServer();
+        const urlUnits = parseUnitsFromSearch(searchStr);
+        const urlFixture = parseFixtureFromSearch(searchStr);
+        const entry = requestedPartId ? findCaseOptionByPartId(requestedPartId) : null;
+        if (!entry || !entry.case_json_url) {
+          renderStandaloneSetupSheetPage(null, {
+            errorMessage: requestedPartId
+              ? 'No toolpathed case found for part "' + requestedPartId + '".'
+              : "No part ID specified in URL.",
+            units: urlUnits,
+          });
+          return;
+        }
+        let partData = await fetchJson(entry.case_json_url);
+        if (urlFixture === "soft_jaws") {
+          const sjUrl = entry.soft_jaw_case_json_url || partData.soft_jaw_case_json_url;
+          if (sjUrl) {
+            try {
+              partData = await fetchJson(sjUrl);
+            } catch (_err) {
+              partData = buildFallbackSoftJawCase(partData);
+            }
+          } else {
+            partData = buildFallbackSoftJawCase(partData);
+          }
+        }
+        renderStandaloneSetupSheetPage(partData, {
+          ownerPartId: requestedPartId,
+          units: urlUnits || partData.output_units || partData.preferred_units || "inch",
+          fixture: urlFixture,
+        });
+        return;
+      }
+
+      const canvas = document.getElementById("gl-canvas");
+      renderer = initWebGL(canvas);
+      bindEvents(canvas);
+
       populateFeedsSpeedsDropdowns(state.catalog);
       populateExamplePartsSelect();
 
@@ -14732,10 +15362,6 @@
 
       await probeInteractiveServer();
 
-      const requestedPartId =
-        typeof window !== "undefined" && window.location
-          ? parsePartIdFromSearch(window.location.search)
-          : "";
       const requestedEntry = requestedPartId ? findCaseOptionByPartId(requestedPartId) : null;
       if (requestedEntry && requestedEntry.case_json_url) {
         select.value = requestedEntry.case_json_url;
@@ -14809,7 +15435,12 @@
       computeSetupWorkholdingMetrics,
       buildFilteredGcodeExport,
       parsePartIdFromSearch,
+      parseViewModeFromSearch,
+      parseUnitsFromSearch,
+      parseFixtureFromSearch,
       buildPartUrl,
+      buildSetupSheetUrl,
+      findLatestToolpathedCaseForExample,
       validateStockAgainstMinMm,
       getEffectiveToolFlutes,
       setToolFlutesForAll,

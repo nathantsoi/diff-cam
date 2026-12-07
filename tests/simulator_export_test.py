@@ -767,6 +767,36 @@ try {
 } finally {
   delete global.document;
 }
+
+// 16. Setup-sheet popout URL helpers & latest toolpathed version lookup
+assert.strictEqual(app.parseViewModeFromSearch("?part=titan-1m&view=setup-sheet"), "setup-sheet");
+assert.strictEqual(app.parseViewModeFromSearch("?part=titan-1m&view=other"), "simulator");
+assert.strictEqual(app.parseUnitsFromSearch("?units=mm"), "mm");
+assert.strictEqual(app.parseUnitsFromSearch("?units=inch"), "inch");
+assert.strictEqual(app.parseUnitsFromSearch("?units=bad"), "");
+assert.strictEqual(app.parseFixtureFromSearch("?fixture=soft_jaws"), "soft_jaws");
+assert.strictEqual(app.parseFixtureFromSearch("?fixture=part"), "part");
+assert.strictEqual(
+  app.buildSetupSheetUrl("/", "custom-bolttool-a78b37__softjaws", { units: "mm", fixture: "soft_jaws" }),
+  "/?part=custom-bolttool-a78b37&view=setup-sheet&units=mm&fixture=soft_jaws"
+);
+assert.strictEqual(app.buildSetupSheetUrl("/", "../etc/passwd", { units: "inch" }), "/");
+const latestMatch = app.findLatestToolpathedCaseForExample(
+  "bolttool",
+  [{ case_id: "bolttool", case_json_url: "/data/cases/bolttool.json" }],
+  [
+    { case_id: "custom-bolttool-old", source_cad_id: "bolttool", updated_at: 100 },
+    { case_id: "custom-bolttool-new", source_cad_id: "bolttool", updated_at: 200 },
+    { case_id: "custom-bolttool-new__softjaws", source_cad_id: "bolttool", is_soft_jaw_fixture: true, updated_at: 300 },
+  ]
+);
+assert.strictEqual(latestMatch && latestMatch.case_id, "custom-bolttool-new");
+const manifestFallback = app.findLatestToolpathedCaseForExample(
+  "titan-1m",
+  [{ case_id: "titan-1m", case_json_url: "/data/cases/titan-1m.json" }],
+  []
+);
+assert.strictEqual(manifestFallback && manifestFallback.case_id, "titan-1m");
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],
@@ -803,6 +833,9 @@ def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
         "btn-crib-modal-used",
         "mach-stock-min-note",
         "mach-stock-error",
+        "standalone-setup-sheet",
+        "example-resume-bar",
+        "example-resume-link",
     ):
         assert f'id="{required_id}"' in html, f"Missing {required_id} in viewer/index.html"
     for removed_id in ("picker-existing-box", "picker-case-select", "btn-picker-open-case"):

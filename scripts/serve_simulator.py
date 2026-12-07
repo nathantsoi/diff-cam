@@ -467,7 +467,7 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
                 continue
 
         cand_files.sort(key=lambda item: (item[0], item[1]))
-        for _, _, p in cand_files:
+        for mtime, _, p in cand_files:
             cid = p.stem
             try:
                 doc = json.loads(p.read_text(encoding="utf-8"))
@@ -476,6 +476,7 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
             if not isinstance(doc, dict) or doc.get("case_id") != cid or doc.get("deletable", True) is False:
                 continue
             entry = self._manifest_entry_from_case_doc(cid, doc)
+            entry["updated_at"] = round(float(mtime), 3)
             self.dynamic_cases[cid] = entry
             src_cad_id = entry["source_cad_id"]
             if src_cad_id in self.cad_registry and cid not in self.cad_registry:
@@ -1204,8 +1205,10 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             return
 
         manifest_entry["deletable"] = True
+        manifest_entry["updated_at"] = round(time.time(), 3)
         with srv.state_lock:
             srv.cad_registry[part_id] = (cad_path, fname_hint)
+            srv.dynamic_cases.pop(part_id, None)
             srv.dynamic_cases[part_id] = manifest_entry
             srv._save_quarantine_index_unlocked()
             srv._sync_manifest_custom_case_unlocked(part_id, manifest_entry)
