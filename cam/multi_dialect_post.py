@@ -44,6 +44,8 @@ from cam.dialects.base import (
     posted_work_vector,
     sanitize_comment,
 )
+from cam.gcode_parser import _typed_plane_axes
+from cam.posts import UnsupportedPostError
 from cam.probing import (
     ProbingConfig,
     ToolSettingInput,
@@ -647,29 +649,84 @@ def format_multitool_program(
                     lines.append(plane_codes[work_plane])
                     output_plane = work_plane
 
+                start_out = posted_work_vector(start_w, cfg, xyz_p)
                 end_out = posted_work_vector(end_w, cfg, xyz_p)
-                words = [axis_words(end_out, xyz_p, force_decimal=True)]
-                words.extend(
-                    arc_offset_words(
-                        start_w,
-                        end_w,
-                        centre_w,
-                        work_plane,
-                        cfg,
-                        xyz_p,
-                        seg.id,
-                        force_decimal=True,
-                    )
-                )
-                if arc.turns:
-                    words.append(f"P{fmt_int(arc.turns + 1, name='P')}")
                 f_mm_min = float(seg.feed_mm_s or op.base_feed_mm_s) * 60.0
                 f_str = fmt_real(float(feed_out(f_mm_min, cfg)), feed_p, force_decimal=True)
-                words.append(f"F{f_str}")
                 last_f_str = f_str
-                last_linear_kind = None
-                g_arc = "G2" if work_dir == C.ArcDirection.CW else "G3"
-                lines.append(f"{g_arc} {' '.join(words)}")
+
+                if math.dist(start_w, end_w) > 0.0 and np.array_equal(start_out, end_out):
+                    # Sub-LSB micro-arc at posted precision: emit short linear move rather than risking a 360-deg runaway
+                    lines.append(f"G1 {axis_words(end_out, xyz_p, force_decimal=True)} F{f_str}")
+                    last_linear_kind = C.SegmentKind.FEED
+                else:
+                    words = [axis_words(end_out, xyz_p, force_decimal=True)]
+                    try:
+                        arc_words = arc_offset_words(
+                            start_w,
+                            end_w,
+                            centre_w,
+                            work_plane,
+                            cfg,
+                            xyz_p,
+                            seg.id,
+                            force_decimal=True,
+                        )
+                    except UnsupportedPostError:
+                        # Fallback for 4-decimal inch quantization: widen I/J search to (-2..2) LSBs,
+                        # then fall back to R word on non-full minor arcs (< 175 deg) to satisfy CNC radius rules.
+                        a_ax, b_ax, _ = _typed_plane_axes(work_plane)
+                        ax_names = {0: "I", 1: "J", 2: "K"}
+                        unit_to_mm = 25.4 if cfg.units == "inch" else 1.0
+                        step_u = 10.0 ** (-xyz_p)
+                        centre_out = len_out(np.asarray(centre_w, dtype=np.float64), cfg)
+                        best_ij: Tuple[float, float, int, List[str]] = (math.inf, math.inf, 99, [])
+                        for dx_q in (-2, -1, 0, 1, 2):
+                            for dy_q in (-2, -1, 0, 1, 2):
+                                c_cand = start_out.copy()
+                                cand_w: List[str] = []
+                                for ax_i, sh_q in zip((a_ax, b_ax), (dx_q, dy_q)):
+                                    off_val = centre_out[ax_i] - start_out[ax_i] + sh_q * step_u
+                                    w_str = fmt_real(float(off_val), xyz_p, force_decimal=True)
+                                    c_cand[ax_i] += float(w_str)
+                                    cand_w.append(f"{ax_names[ax_i]}{w_str}")
+                                rs_mm = float(np.linalg.norm((start_out[[a_ax, b_ax]] - c_cand[[a_ax, b_ax]]) * unit_to_mm))
+                                re_mm = float(np.linalg.norm((end_out[[a_ax, b_ax]] - c_cand[[a_ax, b_ax]]) * unit_to_mm))
+                                if min(rs_mm, re_mm) <= C.ARC_RADIUS_TOL_MM:
+                                    continue
+                                r_err = abs(rs_mm - re_mm)
+                                if (r_err, dx_q * dx_q + dy_q * dy_q) < (best_ij[0], best_ij[2]):
+                                    best_ij = (r_err, 0.0, dx_q * dx_q + dy_q * dy_q, cand_w)
+                        if best_ij[3] and best_ij[0] <= C.ARC_RADIUS_TOL_MM + 1e-12:
+                            arc_words = best_ij[3]
+                        else:
+                            ag_w = C.arc_geometry(
+                                start_w,
+                                end_w,
+                                C.ArcData(centre_mm=centre_w, plane=work_plane, direction=work_dir, turns=arc.turns),
+                                seg.id,
+                            )
+                            chord_out = math.hypot(
+                                float(end_out[a_ax] - start_out[a_ax]),
+                                float(end_out[b_ax] - start_out[b_ax]),
+                            )
+                            if (
+                                arc.turns == 0
+                                and abs(float(ag_w["sweep_rad"])) < math.radians(175.0)
+                                and chord_out > 0.0
+                            ):
+                                r_out = float(ag_w["radius_mm"]) / unit_to_mm
+                                r_safe_out = max(r_out, 0.5 * chord_out + step_u)
+                                arc_words = [f"R{fmt_real(r_safe_out, xyz_p, force_decimal=True)}"]
+                            else:
+                                raise
+                    words.extend(arc_words)
+                    if arc.turns:
+                        words.append(f"P{fmt_int(arc.turns + 1, name='P')}")
+                    words.append(f"F{f_str}")
+                    last_linear_kind = None
+                    g_arc = "G2" if work_dir == C.ArcDirection.CW else "G3"
+                    lines.append(f"{g_arc} {' '.join(words)}")
             elif seg.kind == C.SegmentKind.RAPID:
                 target_w = seg.end_mm if is_home else (
                     inverse.apply(seg.end_mm) if inverse is not None else seg.end_mm

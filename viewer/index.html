@@ -134,6 +134,7 @@
               <option value="live_alloy" selected="selected">Live Cutting (Skin + Alloy)</option>
               <option value="live_glass">Translucent Stock + CAD</option>
               <option value="live_deviation">Stock-to-Model Deviation</option>
+              <option value="live_finish_zebra">Surface Finish (Zebra Wall)</option>
               <option value="static_stl">Final STL (0.25mm)</option>
             </select>
           </label>
@@ -157,6 +158,7 @@
               <option value="engagement">Engagement a_e %D (Tight Fit)</option>
               <option value="feedrate">Feedrate (Tight Fit)</option>
               <option value="mrr">Inst. MRR (Tight Fit)</option>
+              <option value="surface_finish">Surface Finish (G2/G3 Arcs vs Facets)</option>
               <option value="engaged_air">Engaged vs. Air-Cut</option>
               <option value="tool_number">Tool Number (Multi-Tool TAMP)</option>
               <option value="operation">Operation Sequence (Multi-Op TAMP)</option>
@@ -172,7 +174,8 @@
           <label class="toggle-pill"><input type="checkbox" id="chk-vise" checked="checked"> <span>Kurt DX6 Vise</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-target" checked="checked"> <span>Target CAD</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-billet" checked="checked"> <span>Billet Box</span></label>
-          <label class="toggle-pill"><input type="checkbox" id="chk-cuts" checked="checked"> <span>G1 Path</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="chk-cuts" checked="checked"> <span>Cut Path</span></label>
+          <label class="toggle-pill" title="High-resolution swept machined wall with Class-A zebra reflection stripes (smooth G2/G3 arcs vs flat G1 facets)"><input type="checkbox" id="chk-finish-wall"> <span>Finish Wall</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-rapids" checked="checked"> <span>G0 Rapids</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-tool" checked="checked"> <span>3D Tool &amp; Holder</span></label>
           <label class="toggle-pill"><input type="checkbox" id="chk-clip"> <span>Clip Path</span></label>
@@ -243,6 +246,7 @@
             <div><span class="meta-k">Workholding:</span> <span id="dro-workholding" class="meta-v">Kurt DX6 · G54</span></div>
             <div><span class="meta-k">Setup / Line:</span> <span id="dro-setup-line" class="meta-v">G54 Op1 · N1</span></div>
             <div><span class="meta-k">Move:</span> <span id="dro-class" class="meta-v">Cutting</span></div>
+            <div class="dro-finish-row"><span class="meta-k">Surface Finish:</span> <span id="dro-finish" class="meta-v">—</span></div>
             <div><span class="meta-k">Feed:</span> <span id="dro-feed" class="meta-v">0.0 mm/s (0 mm/min)</span></div>
             <div><span class="meta-k">Engagement:</span> <span id="dro-ae" class="meta-v">0.00 mm (0%D)</span></div>
             <div><span class="meta-k">Chip h_ex:</span> <span id="dro-hex" class="meta-v">0.000 mm/tooth</span></div>
@@ -292,6 +296,7 @@
 
     <aside class="inspector-pane" aria-label="Engagement Telemetry and Benchmark Tables">
       <div id="kpi-strip" class="kpi-strip"></div>
+      <div id="surface-finish-card" class="finish-scorecard"></div>
 
       <div id="engagement-card" class="engagement-card">
         <div class="eng-card-header">

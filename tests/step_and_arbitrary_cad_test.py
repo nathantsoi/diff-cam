@@ -805,15 +805,34 @@ def test_holes_drilled_not_bored_exact_contour_and_op2_back_finish() -> None:
         [(2.0, 0.0, 0.5 * 6.5 + 0.12, -5.0)],
         -5.0,
     )
+    from cam.contour_arcs import Arc2D, sample_arc_points
+
     cf_op = next(op for op in res.operations if op.op_kind == "contour_finish")
     r_cut_cf = float(cf_op.tool_assembly.cutter_radius_mm)
     wall_verts = []
     for s in opt_segs:
         if s.get("op_kind") == "contour_finish" and s.get("kind") != "rapid":
             if abs(s["start"][2] - (-5.0)) <= 1e-3 and abs(s["end"][2] - (-5.0)) <= 1e-3:
-                for pt in (s["start"], s["end"]):
-                    if -12.0 <= pt[0] <= 16.0 and -10.0 <= pt[1] <= 10.0:
-                        wall_verts.append([pt[0], pt[1]])
+                if s.get("kind") == "arc" and s.get("arc"):
+                    arc_m = s["arc"]
+                    r_a = math.hypot(s["start"][0] - arc_m["center"][0], s["start"][1] - arc_m["center"][1])
+                    pts_a = sample_arc_points(
+                        Arc2D(
+                            start=(s["start"][0], s["start"][1]),
+                            end=(s["end"][0], s["end"][1]),
+                            center=(arc_m["center"][0], arc_m["center"][1]),
+                            radius=r_a,
+                            cw=(str(arc_m["direction"]).upper() == "CW"),
+                        ),
+                        max_chord_err_mm=0.05,
+                    )
+                    for px_a, py_a in pts_a:
+                        if -12.0 <= px_a <= 16.0 and -10.0 <= py_a <= 10.0:
+                            wall_verts.append([float(px_a), float(py_a)])
+                else:
+                    for pt in (s["start"], s["end"]):
+                        if -12.0 <= pt[0] <= 16.0 and -10.0 <= pt[1] <= 10.0:
+                            wall_verts.append([pt[0], pt[1]])
     assert len(wall_verts) >= 20
     _, d_wall = _closest_pts_on_segs_2d(np.asarray(wall_verts, dtype=np.float64), slice_segs)
     on_wall = np.abs(d_wall - r_cut_cf) <= 0.01

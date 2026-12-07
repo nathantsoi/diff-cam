@@ -474,6 +474,18 @@ body {
   border-color: rgba(192, 132, 252, 0.65);
 }
 
+.state-arc {
+  background: rgba(16, 224, 188, 0.18);
+  color: #4ff7d4;
+  border-color: rgba(16, 224, 188, 0.52);
+}
+
+.state-facet {
+  background: rgba(245, 110, 42, 0.20);
+  color: #ffb26b;
+  border-color: rgba(245, 110, 42, 0.56);
+}
+
 .dro-grid {
   display: grid;
   grid-template-columns: 18px 1fr;
@@ -542,6 +554,100 @@ body {
 
 .mode-deviation {
   background: linear-gradient(90deg, #2fb344 0%, #2fb344 34%, #3b82f6 35%, #22b8cf 72%, #f03e3e 73%, #f03e3e 100%);
+}
+
+.mode-finish {
+  background: linear-gradient(90deg, #10e0bc 0%, #3d99f5 42%, #fabc24 72%, #f53833 100%);
+}
+
+.dro-finish-row .meta-v {
+  color: #8bf7e2;
+}
+
+.finish-scorecard {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(20, 28, 39, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.finish-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.finish-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.finish-card-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #4ff7d4;
+}
+
+.finish-grade-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+}
+
+.finish-grade-good {
+  background: rgba(16, 224, 188, 0.16);
+  color: #5cf5d8;
+  border-color: rgba(16, 224, 188, 0.44);
+}
+
+.finish-grade-warn {
+  background: rgba(250, 188, 36, 0.18);
+  color: #ffd66b;
+  border-color: rgba(250, 188, 36, 0.46);
+}
+
+.finish-grade-bad {
+  background: rgba(245, 56, 51, 0.18);
+  color: #ff9a97;
+  border-color: rgba(245, 56, 51, 0.46);
+}
+
+.finish-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.finish-stat {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+.finish-stat-k {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  color: var(--text-muted);
+}
+
+.finish-stat-v {
+  margin-top: 1px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-main);
 }
 
 .legend-labels {

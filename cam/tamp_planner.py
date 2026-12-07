@@ -67,6 +67,7 @@ from benchmarks.milling_suite import (
 )
 from cam.arbitrary_cad_ops import (
     ROUGH_STOCK_TO_LEAVE_MM,
+    _sweep_segment_dexels,
     build_3d_ball_scallop_motion_plan,
     build_chamfer_contour_motion_plan,
     build_contour_finishing_motion_plan,
@@ -79,6 +80,7 @@ from cam.arbitrary_cad_ops import (
     optimize_arbitrary_cwe_plan,
     trace_iso_contours_2d,
 )
+from cam.contour_arcs import Arc2D, BRepCylinderWall, sample_arc_points
 from cam.feeds_and_speeds import (
     DEFAULT_MACHINE_PROFILE_ID,
     INCH_MM,
@@ -744,6 +746,8 @@ class RecognizedFeatures:
     brep_op2_chamfers: Tuple[BRepChamferFeature, ...] = ()
     brep_op1_freeform: Tuple[BRepFreeformRegion, ...] = ()
     brep_op2_freeform: Tuple[BRepFreeformRegion, ...] = ()
+    brep_op1_cylinders: Tuple[BRepCylinderWall, ...] = ()
+    brep_op2_cylinders: Tuple[BRepCylinderWall, ...] = ()
     requires_op2_flip: bool = False
     op2_z_target_grid_mm: Optional[np.ndarray] = None
     vise_grip_z_mm: float = 2.0
@@ -985,6 +989,184 @@ def _build_op2_g55_data(
     return z_op2_target, tuple(op2_holes_g55), tuple(op2_chamf_g55), tuple(op2_ff_g55)
 
 
+def _extract_non_hole_brep_cylinders_g54(
+    faces: Sequence[Any],
+    op1_holes_g54: Sequence[BRepHoleFeature],
+    op2_holes_raw: Sequence[BRepHoleFeature],
+    extra_op2_shifted: Sequence[BRepHoleFeature],
+    shift: Tuple[float, float, float],
+) -> Tuple[Tuple[BRepCylinderWall, ...], float]:
+    """Extract vertical cylindrical B-Rep wall/fillet faces excluding drilled holes.
+
+    Returns ``(op1_cylinders, min_concave_fillet_radius_mm)`` in G54 coordinates.
+    """
+    dx, dy, dz = shift
+    all_holes_g54: List[BRepHoleFeature] = [
+        *op1_holes_g54,
+        *(h.shifted(dx, dy, dz) for h in op2_holes_raw),
+        *extra_op2_shifted,
+    ]
+    cyls: List[BRepCylinderWall] = []
+    min_corner_r = 3.0
+    for f in faces:
+        if (
+            f.surface_type != "CYLINDRICAL_SURFACE"
+            or f.radius_mm is None
+            or f.axis_origin_mm is None
+            or f.axis_dir is None
+        ):
+            continue
+        if abs(float(f.axis_dir[2])) < 0.92:
+            continue
+        cx = float(f.axis_origin_mm[0]) + dx
+        cy = float(f.axis_origin_mm[1]) + dy
+        z0 = float(f.bbox_min_mm[2]) + dz
+        z1 = float(f.bbox_max_mm[2]) + dz
+        r = float(f.radius_mm)
+        diam = 2.0 * r
+        is_hole = False
+        for h in all_holes_g54:
+            if math.hypot(cx - h.center_xy_mm[0], cy - h.center_xy_mm[1]) <= 0.35:
+                if abs(diam - h.diameter_mm) <= 0.35 or (
+                    h.counterbore_diameter_mm is not None
+                    and abs(diam - h.counterbore_diameter_mm) <= 0.35
+                ):
+                    is_hole = True
+                    break
+        if is_hole:
+            continue
+        cyls.append(
+            BRepCylinderWall(
+                center_xy_mm=(cx, cy),
+                radius_mm=r,
+                z_min_mm=z0,
+                z_max_mm=z1,
+                inward_concave=bool(f.inward_concave),
+            )
+        )
+        if f.inward_concave and 0.75 <= r <= 8.0:
+            min_corner_r = min(min_corner_r, round(r, 3))
+    return tuple(cyls), min_corner_r
+
+
+def _flip_cylinders_to_g55(
+    cyls_g54: Sequence[BRepCylinderWall],
+    stock_min_z_mm: float,
+) -> Tuple[BRepCylinderWall, ...]:
+    """Mirror G54 cylindrical wall descriptors into G55 180-deg X-flip frame."""
+    lz = -float(stock_min_z_mm)
+    return tuple(
+        BRepCylinderWall(
+            center_xy_mm=(c.center_xy_mm[0], -c.center_xy_mm[1]),
+            radius_mm=c.radius_mm,
+            z_min_mm=-lz - c.z_max_mm,
+            z_max_mm=-lz - c.z_min_mm,
+            inward_concave=c.inward_concave,
+        )
+        for c in cyls_g54
+    )
+
+
+def _needs_rest_roughing(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    z_tgt: np.ndarray,
+    holes: Sequence[Any],
+    z_top_start_mm: float,
+    z_bottom_limit_mm: float,
+    r_rough: float,
+    r_finish: float,
+    radial_stock_mm: float = ROUGH_STOCK_TO_LEAVE_MM,
+) -> bool:
+    """Return True iff the roughing cutter leaves thick material reachable by ``r_finish``.
+
+    Drilled/bored holes are filled up to their mouth Z so they are not mistaken
+    for narrow unroughed pockets.
+    """
+    from scipy.ndimage import distance_transform_edt
+
+    if r_finish >= r_rough - 0.5:
+        return False
+    pitch = float(xs[1] - xs[0])
+    z_masked = np.asarray(z_tgt, dtype=np.float64).copy()
+    if holes:
+        gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        for hl in holes:
+            cx_h, cy_h = float(hl.center_xy_mm[0]), float(hl.center_xy_mm[1])
+            max_hd = max(
+                float(hl.diameter_mm),
+                float(getattr(hl, "counterbore_diameter_mm", None) or 0.0),
+                float(getattr(hl, "countersink_diameter_mm", None) or 0.0),
+            )
+            rh = 0.5 * max_hd + max(0.35, 0.85 * pitch)
+            in_h = ((gx - cx_h) ** 2 + (gy - cy_h) ** 2) <= (rh * rh)
+            z_h_top = float(getattr(hl, "z_top_mm", z_top_start_mm))
+            z_masked[in_h] = np.maximum(z_masked[in_h], z_h_top)
+
+    deep_mask = z_masked < (z_top_start_mm - 0.15)
+    if not np.any(deep_mask):
+        return False
+
+    z_floor = max(float(z_bottom_limit_mm), float(np.min(z_masked)))
+    z_hi = z_top_start_mm - 0.25
+    if z_floor + 0.10 >= z_hi:
+        return False
+
+    # Sample both uniform Z slices and distinct quantized floor levels
+    cand_z: List[float] = list(np.linspace(z_floor + 0.25, z_hi, 4))
+    q_vals, q_counts = np.unique(np.round(z_masked[deep_mask], 1), return_counts=True)
+    top_idx = np.argsort(-q_counts)[:4]
+    for qz in q_vals[top_idx]:
+        zf = float(qz) + 0.25
+        if z_floor - 0.05 <= zf <= z_top_start_mm - 0.10:
+            cand_z.append(zf)
+    # Deduplicate slices within 0.25 mm
+    slices_z: List[float] = []
+    for zc in sorted(cand_z):
+        if not slices_z or abs(zc - slices_z[-1]) > 0.25:
+            slices_z.append(zc)
+
+    cell_area = pitch * pitch
+    fin_diam = 2.0 * float(r_finish)
+    cusp_thresh = max(0.55 * fin_diam, 1.40)
+    area_thresh = max(24.0, 1.2 * (fin_diam ** 2))
+
+    for z_sl in slices_z:
+        obstacle = z_masked > (z_sl + 0.08)
+        if np.all(obstacle) or not np.any(obstacle):
+            continue
+        d_obs = distance_transform_edt(~obstacle) * pitch
+        rough_center_ok = d_obs >= (r_rough + radial_stock_mm - 0.15 * pitch)
+        fin_center_ok = d_obs >= (r_finish + radial_stock_mm - 0.15 * pitch)
+        if not np.any(fin_center_ok):
+            continue
+
+        if np.any(rough_center_ok):
+            d_from_rc = distance_transform_edt(~rough_center_ok) * pitch
+            rough_cleared = d_from_rc <= (r_rough + radial_stock_mm + 0.35 + 0.15 * pitch)
+        else:
+            d_from_rc = d_obs + r_rough
+            rough_cleared = np.zeros_like(obstacle, dtype=bool)
+
+        d_from_fc = distance_transform_edt(~fin_center_ok) * pitch
+        fin_reachable = d_from_fc <= (r_finish + 0.15 * pitch)
+
+        #Thick uncut material reachable by finishing mill but untouched by roughing mill
+        rest_cells = (~obstacle) & fin_reachable & (~rough_cleared) & (d_obs > radial_stock_mm + 0.35)
+        if not np.any(rest_cells):
+            continue
+
+        area_mm2 = float(np.sum(rest_cells)) * cell_area
+        if np.any(rough_center_ok):
+            cusp = d_from_rc[rest_cells] - r_rough - radial_stock_mm
+        else:
+            cusp = d_obs[rest_cells] - radial_stock_mm
+        max_cusp = float(np.max(cusp))
+        if max_cusp > cusp_thresh or (area_mm2 >= area_thresh and max_cusp > 0.65):
+            return True
+    return False
+
+
 def load_cad_part(
     cad_source: Union[str, Path, bytes],
     *,
@@ -1162,12 +1344,15 @@ def load_cad_part(
         for h in op1_holes_g54
     )
 
-    # Estimate minimum concave corner radius & pocket channel width from STEP faces + heightfield
-    min_corner_r = 3.0
-    for f in step_res.faces:
-        if f.surface_type == "CYLINDRICAL_SURFACE" and f.inward_concave and f.radius_mm is not None and f.axis_dir is not None:
-            if abs(f.axis_dir[2]) >= 0.92 and 0.75 <= f.radius_mm <= 8.0:
-                min_corner_r = min(min_corner_r, round(f.radius_mm, 3))
+    # Extract non-hole cylindrical wall/fillet descriptors & true concave corner radius
+    op1_cyls_g54, min_corner_r = _extract_non_hole_brep_cylinders_g54(
+        step_res.faces,
+        op1_holes_g54,
+        step_res.op2_holes,
+        extra_op2_shifted,
+        shift,
+    )
+    op2_cyls_g55 = _flip_cylinders_to_g55(op1_cyls_g54, stock_min[2])
     z_top_part = float(np.max(z_target))
     top_face_depth = max(0.0, 0.0 - z_top_part)
     depressed = z_target < (z_top_part - 0.25)
@@ -1214,6 +1399,8 @@ def load_cad_part(
         brep_op2_chamfers=op2_chamf_g55,
         brep_op1_freeform=op1_ff_g54,
         brep_op2_freeform=op2_ff_g55,
+        brep_op1_cylinders=op1_cyls_g54,
+        brep_op2_cylinders=op2_cyls_g55,
         requires_op2_flip=requires_op2_final,
         op2_z_target_grid_mm=z_op2_target,
         vise_grip_z_mm=grip_z,
@@ -1403,11 +1590,17 @@ def recognize_part_from_stl(
     holes: List[HoleBlueprint] = []
     pockets: List[PocketBlueprint] = []
     min_channel_mm = 20.0
-    min_corner_r_mm = 3.0
-    for f in brep_res.faces:
-        if f.surface_type == "CYLINDRICAL_SURFACE" and f.inward_concave and f.radius_mm is not None and f.axis_dir is not None:
-            if abs(f.axis_dir[2]) >= 0.92 and 0.75 <= f.radius_mm <= 8.0:
-                min_corner_r_mm = min(min_corner_r_mm, round(f.radius_mm, 3))
+    if has_raw_cad_surfaces:
+        op1_cyls_stl, min_corner_r_mm = _extract_non_hole_brep_cylinders_g54(
+            brep_res.faces,
+            op1_holes_g54,
+            brep_res.op2_holes,
+            extra_op2_shifted,
+            shift,
+        )
+    else:
+        op1_cyls_stl = ()
+        min_corner_r_mm = 3.0
 
     candidate_masks = [interior_depressed]
     if has_ext_step:
@@ -1673,6 +1866,8 @@ def recognize_part_from_stl(
         brep_op2_chamfers=op2_chamf_g55,
         brep_op1_freeform=op1_ff_g54,
         brep_op2_freeform=op2_ff_g55,
+        brep_op1_cylinders=op1_cyls_stl,
+        brep_op2_cylinders=_flip_cylinders_to_g55(op1_cyls_stl, stock_min[2]),
         requires_op2_flip=requires_op2_final,
         op2_z_target_grid_mm=z_op2_target,
         vise_grip_z_mm=grip_z,
@@ -2514,7 +2709,28 @@ def _plan_arbitrary_cad_operations(
             )
         )
 
-        if t_finish.tool_id != t_rough.tool_id and t_finish.diameter_mm <= t_rough.diameter_mm - 1.0:
+        z_top_s1_eff = 0.0 - float(features.top_face_depth_mm)
+        z_bot_s1_eff = float(features.part_min_mm[2])
+        if features.vise_jaws:
+            z_bot_s1_eff = max(
+                z_bot_s1_eff,
+                max(float(j.max_mm[2]) for j in features.vise_jaws) + PLAN_VISE_CLEARANCE_MM,
+            )
+        holes_s1_mask = features.brep_op1_holes or features.holes
+        if (
+            t_finish.tool_id != t_rough.tool_id
+            and t_finish.diameter_mm <= t_rough.diameter_mm - 1.0
+            and _needs_rest_roughing(
+                features.xs_mm,
+                features.ys_mm,
+                features.z_target_grid_mm,
+                holes_s1_mask,
+                z_top_s1_eff,
+                z_bot_s1_eff,
+                0.5 * t_rough.diameter_mm,
+                0.5 * t_finish.diameter_mm,
+            )
+        ):
             tnum_fn, hld_fn, asm_fn = _assign_tnum(t_finish)
             doc_fn = min(10.0, 0.78 * t_finish.flute_length_mm, 1.25 * t_finish.diameter_mm)
             woc_fn = 0.25 * t_finish.diameter_mm
@@ -2712,7 +2928,32 @@ def _plan_arbitrary_cad_operations(
                         work_offset="G55",
                     )
                 )
-                if t_finish.tool_id != t_rough.tool_id and t_finish.diameter_mm <= t_rough.diameter_mm - 1.0:
+                z_top_s2_eff = z_op2_top
+                z_bot_s2_eff = float(np.min(features.op2_z_target_grid_mm))
+                op2_holes_mask: List[BRepHoleFeature] = list(features.brep_op2_holes)
+                for h1 in op1_holes_in:
+                    if h1.is_through:
+                        op2_holes_mask.append(
+                            dataclasses.replace(
+                                h1,
+                                center_xy_mm=(h1.center_xy_mm[0], -h1.center_xy_mm[1]),
+                                z_top_mm=z_op2_top,
+                            )
+                        )
+                if (
+                    t_finish.tool_id != t_rough.tool_id
+                    and t_finish.diameter_mm <= t_rough.diameter_mm - 1.0
+                    and _needs_rest_roughing(
+                        features.xs_mm,
+                        features.ys_mm,
+                        features.op2_z_target_grid_mm,
+                        op2_holes_mask,
+                        z_top_s2_eff,
+                        z_bot_s2_eff,
+                        0.5 * t_rough.diameter_mm,
+                        0.5 * t_finish.diameter_mm,
+                    )
+                ):
                     tnum_rf2, hld_rf2, asm_rf2 = _assign_tnum(t_finish)
                     doc_rf2 = min(9.0, 0.75 * t_finish.flute_length_mm, 1.15 * t_finish.diameter_mm)
                     woc_rf2 = 0.25 * t_finish.diameter_mm
@@ -3498,17 +3739,44 @@ def _serialize_multitool_variant_for_viewer(
             [100.0 if s.kind == C.SegmentKind.RAPID or s.feed_mm_s is None else float(s.feed_mm_s) for s in plan.segments],
             dtype=np.float64,
         )
-        durs, _, _ = blended_durations_with_pullback(dels, spds, max_accel_mm_s2=150.0)
+        if any(s.kind == C.SegmentKind.ARC and s.arc is not None for s in plan.segments):
+            durs = np.asarray(
+                C.blended_segment_durations(plan.segments, rapid_mm_s=100.0, max_accel_mm_s2=150.0),
+                dtype=np.float64,
+            )
+        else:
+            durs, _, _ = blended_durations_with_pullback(dels, spds, max_accel_mm_s2=150.0)
 
         for k_s, seg in enumerate(plan.segments):
             pa = seg.start_mm
             pb = seg.end_mm
             dur = float(durs[k_s])
-            ln = math.dist(pa, pb)
+            ln = float(seg.path_length_mm)
             spd = float(spds[k_s])
             gline_s = primary_lines[sid_global] if sid_global < len(primary_lines) else 1
             t0_v = round(cum_t, 5)
             t1_v = round(cum_t + dur, 5)
+            arc_payload: Optional[Dict[str, Any]] = None
+            arc_xy_len: Optional[float] = None
+            if seg.kind == C.SegmentKind.ARC and seg.arc is not None:
+                ag = C.arc_geometry(pa, pb, seg.arc, seg.id)
+                arc_xy_len = abs(float(ag["radius_mm"]) * float(ag["sweep_rad"]))
+                arc_payload = {
+                    "center": [
+                        round(seg.arc.centre_mm[0], 4),
+                        round(seg.arc.centre_mm[1], 4),
+                        round(seg.arc.centre_mm[2], 4),
+                    ],
+                    "plane": seg.arc.plane.value,
+                    "direction": seg.arc.direction.value,
+                    "radius_mm": round(float(ag["radius_mm"]), 4),
+                    "sweep_rad": round(float(ag["sweep_rad"]), 6),
+                }
+            seg_kind_str = (
+                "rapid"
+                if seg.kind == C.SegmentKind.RAPID
+                else ("arc" if arc_payload is not None else "feed")
+            )
 
             if seg.kind == C.SegmentKind.RAPID or ln <= 1e-8 or is_probe:
                 if is_probe:
@@ -3517,32 +3785,33 @@ def _serialize_multitool_variant_for_viewer(
                     total_rap_t += dur
                 else:
                     total_air_t += dur
-                segs_json.append(
-                    {
-                        "id": sid_global,
-                        "kind": "rapid" if seg.kind == C.SegmentKind.RAPID else "feed",
-                        "start": [round(pa[0], 4), round(pa[1], 4), round(pa[2], 4)],
-                        "end": [round(pb[0], 4), round(pb[1], 4), round(pb[2], 4)],
-                        "feed_mm_s": round(spd, 4),
-                        "duration_s": round(dur, 5),
-                        "t0": t0_v,
-                        "t1": t1_v,
-                        "t0_s": t0_v,
-                        "t1_s": t1_v,
-                        "length_mm": round(ln, 4),
-                        "engaged": False,
-                        "engaged_fraction": 0.0,
-                        "removed_mm3": 0.0,
-                        "mrr_mm3_s": 0.0,
-                        "ap_mm": 0.0,
-                        "ae_mm": 0.0,
-                        "ae_pct": 0.0,
-                        "phi_eng_deg": 0.0,
-                        "fz_mm": 0.0,
-                        "hex_mm": 0.0,
-                        **_seg_tool_meta(op, r_cut, spd, gline_s),
-                    }
-                )
+                rec_s: Dict[str, Any] = {
+                    "id": sid_global,
+                    "kind": seg_kind_str,
+                    "start": [round(pa[0], 4), round(pa[1], 4), round(pa[2], 4)],
+                    "end": [round(pb[0], 4), round(pb[1], 4), round(pb[2], 4)],
+                    "feed_mm_s": round(spd, 4),
+                    "duration_s": round(dur, 5),
+                    "t0": t0_v,
+                    "t1": t1_v,
+                    "t0_s": t0_v,
+                    "t1_s": t1_v,
+                    "length_mm": round(ln, 4),
+                    "engaged": False,
+                    "engaged_fraction": 0.0,
+                    "removed_mm3": 0.0,
+                    "mrr_mm3_s": 0.0,
+                    "ap_mm": 0.0,
+                    "ae_mm": 0.0,
+                    "ae_pct": 0.0,
+                    "phi_eng_deg": 0.0,
+                    "fz_mm": 0.0,
+                    "hex_mm": 0.0,
+                    **_seg_tool_meta(op, r_cut, spd, gline_s),
+                }
+                if arc_payload is not None:
+                    rec_s["arc"] = arc_payload
+                segs_json.append(rec_s)
                 cum_t += dur
                 sid_global += 1
                 continue
@@ -3557,8 +3826,8 @@ def _serialize_multitool_variant_for_viewer(
                     else (0.28 * r_cut if op.op_kind in ("countersink", "chamfer_contour", "thread_mill") else r_cut)
                 )
             )
-            _sweep_removes_or_updates_dexels(
-                xs, ys, z_active, x0_grid, y0_grid, pitch, r_dexel, z_min_stock, z_max_stock, pa, pb, mutate=True
+            _sweep_segment_dexels(
+                xs, ys, z_active, x0_grid, y0_grid, pitch, r_dexel, z_min_stock, z_max_stock, seg, mutate=True
             )
             dz = np.maximum(0.0, z_before - z_active)
             rem_v = float(np.sum(dz)) * cell_area
@@ -3570,7 +3839,7 @@ def _serialize_multitool_variant_for_viewer(
                 if dz_pos.size == 0:
                     dz_pos = dz[dz > 0.0]
                 ap_est = float(np.percentile(dz_pos, 80)) if dz_pos.size > 0 else 0.0
-                len_xy = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+                len_xy = arc_xy_len if arc_xy_len is not None else math.hypot(pb[0] - pa[0], pb[1] - pa[1])
                 if len_xy > 0.15:
                     ae_est = min(diam, rem_v / max(ap_est * len_xy, 1e-6))
                 else:
@@ -3593,32 +3862,33 @@ def _serialize_multitool_variant_for_viewer(
                 total_air_t += dur
                 ap_est = ae_est = fz_mm = hex_mm = mrr_s = 0.0
 
-            segs_json.append(
-                {
-                    "id": sid_global,
-                    "kind": "feed" if seg.kind != C.SegmentKind.RAPID else "rapid",
-                    "start": [round(pa[0], 4), round(pa[1], 4), round(pa[2], 4)],
-                    "end": [round(pb[0], 4), round(pb[1], 4), round(pb[2], 4)],
-                    "feed_mm_s": round(spd, 4),
-                    "duration_s": round(dur, 5),
-                    "t0": t0_v,
-                    "t1": t1_v,
-                    "t0_s": t0_v,
-                    "t1_s": t1_v,
-                    "length_mm": round(ln, 4),
-                    "engaged": engaged,
-                    "engaged_fraction": 1.0 if engaged else 0.0,
-                    "removed_mm3": round(rem_v, 4),
-                    "mrr_mm3_s": round(mrr_s, 3),
-                    "ap_mm": round(ap_est, 4),
-                    "ae_mm": round(ae_est, 4),
-                    "ae_pct": round(100.0 * ae_est / max(diam, 1e-6), 2),
-                    "phi_eng_deg": round(math.degrees(math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * ae_est / max(diam, 1e-6))))), 1) if engaged else 0.0,
-                    "fz_mm": round(fz_mm, 5),
-                    "hex_mm": round(hex_mm, 5),
-                    **_seg_tool_meta(op, r_cut, spd, gline_s),
-                }
-            )
+            rec_f: Dict[str, Any] = {
+                "id": sid_global,
+                "kind": seg_kind_str,
+                "start": [round(pa[0], 4), round(pa[1], 4), round(pa[2], 4)],
+                "end": [round(pb[0], 4), round(pb[1], 4), round(pb[2], 4)],
+                "feed_mm_s": round(spd, 4),
+                "duration_s": round(dur, 5),
+                "t0": t0_v,
+                "t1": t1_v,
+                "t0_s": t0_v,
+                "t1_s": t1_v,
+                "length_mm": round(ln, 4),
+                "engaged": engaged,
+                "engaged_fraction": 1.0 if engaged else 0.0,
+                "removed_mm3": round(rem_v, 4),
+                "mrr_mm3_s": round(mrr_s, 3),
+                "ap_mm": round(ap_est, 4),
+                "ae_mm": round(ae_est, 4),
+                "ae_pct": round(100.0 * ae_est / max(diam, 1e-6), 2),
+                "phi_eng_deg": round(math.degrees(math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * ae_est / max(diam, 1e-6))))), 1) if engaged else 0.0,
+                "fz_mm": round(fz_mm, 5),
+                "hex_mm": round(hex_mm, 5),
+                **_seg_tool_meta(op, r_cut, spd, gline_s),
+            }
+            if arc_payload is not None:
+                rec_f["arc"] = arc_payload
+            segs_json.append(rec_f)
             cum_t += dur
             sid_global += 1
 
@@ -3815,7 +4085,27 @@ def _audit_multitool_safety(
 
         for seg in plan.segments:
             pa, pb = seg.start_mm, seg.end_mm
-            _check_segment_vise_clearance(pa, pb, active_zones, r_cut, r_hld, h_bot)
+            if seg.kind == C.SegmentKind.ARC and seg.arc is not None:
+                r_aud = math.hypot(pa[0] - seg.arc.centre_mm[0], pa[1] - seg.arc.centre_mm[1])
+                a2_aud = Arc2D(
+                    start=(pa[0], pa[1]),
+                    end=(pb[0], pb[1]),
+                    center=(seg.arc.centre_mm[0], seg.arc.centre_mm[1]),
+                    radius=r_aud,
+                    cw=(seg.arc.direction == C.ArcDirection.CW),
+                    full_circle=(math.hypot(pb[0] - pa[0], pb[1] - pa[1]) <= 1e-6),
+                )
+                xy_pts_aud = sample_arc_points(a2_aud, max_chord_err_mm=0.05)
+                n_sub_a = max(1, len(xy_pts_aud) - 1)
+                sub_pts_aud = [
+                    (px, py, pa[2] + (pb[2] - pa[2]) * (idx_a / n_sub_a))
+                    for idx_a, (px, py) in enumerate(xy_pts_aud)
+                ]
+            else:
+                sub_pts_aud = [pa, pb]
+
+            for p0_a, p1_a in zip(sub_pts_aud[:-1], sub_pts_aud[1:]):
+                _check_segment_vise_clearance(p0_a, p1_a, active_zones, r_cut, r_hld, h_bot)
 
             if seg.kind == C.SegmentKind.RAPID:
                 if not is_sub_bore_op:
@@ -3829,20 +4119,21 @@ def _audit_multitool_safety(
                     if rap_vol > max(0.08, 0.4 * cell_area):
                         rapid_collision = True
             else:
-                z_hld_tip = min(pa[2], pb[2]) + h_bot
-                if z_hld_tip <= z_max_stock:
-                    ix0 = max(0, int(math.floor((min(pa[0], pb[0]) - r_hld - x0_grid) / pitch)))
-                    ix1 = min(nx, int(math.ceil((max(pa[0], pb[0]) + r_hld - x0_grid) / pitch)) + 1)
-                    iy0 = max(0, int(math.floor((min(pa[1], pb[1]) - r_hld - y0_grid) / pitch)))
-                    iy1 = min(ny, int(math.ceil((max(pa[1], pb[1]) + r_hld - y0_grid) / pitch)) + 1)
-                    if ix0 < ix1 and iy0 < iy1 and float(np.max(z_active[ix0:ix1, iy0:iy1])) > z_hld_tip + 0.10:
-                        holder_collision = True
+                for p0_a, p1_a in zip(sub_pts_aud[:-1], sub_pts_aud[1:]):
+                    z_hld_tip = min(p0_a[2], p1_a[2]) + h_bot
+                    if z_hld_tip <= z_max_stock:
+                        ix0 = max(0, int(math.floor((min(p0_a[0], p1_a[0]) - r_hld - x0_grid) / pitch)))
+                        ix1 = min(nx, int(math.ceil((max(p0_a[0], p1_a[0]) + r_hld - x0_grid) / pitch)) + 1)
+                        iy0 = max(0, int(math.floor((min(p0_a[1], p1_a[1]) - r_hld - y0_grid) / pitch)))
+                        iy1 = min(ny, int(math.ceil((max(p0_a[1], p1_a[1]) + r_hld - y0_grid) / pitch)) + 1)
+                        if ix0 < ix1 and iy0 < iy1 and float(np.max(z_active[ix0:ix1, iy0:iy1])) > z_hld_tip + 0.10:
+                            holder_collision = True
                 if not is_sub_bore_op:
                     # For ball end mills, carve only the inner spherical contact patch in flat-dexel audit
                     r_eff = max(0.35, 0.16 * r_cut) if op.tool_record.entity_type == "ball end mill" else r_active_cone
-                    _sweep_removes_or_updates_dexels(
+                    _sweep_segment_dexels(
                         xs, ys, z_active, x0_grid, y0_grid, pitch, r_eff, z_min_stock, z_max_stock,
-                        pa, pb, mutate=True,
+                        seg, mutate=True,
                     )
 
     # Compare final Op1 carved stock against z_target_grid_mm (accounting for drill cones & B-Rep bores)
@@ -4593,7 +4884,26 @@ def _audit_soft_jaw_safety(
 
         for seg in plan.segments:
             pa, pb = seg.start_mm, seg.end_mm
-            z_low = min(pa[2], pb[2])
+            if seg.kind == C.SegmentKind.ARC and seg.arc is not None:
+                r_sj = math.hypot(pa[0] - seg.arc.centre_mm[0], pa[1] - seg.arc.centre_mm[1])
+                a2_sj = Arc2D(
+                    start=(pa[0], pa[1]),
+                    end=(pb[0], pb[1]),
+                    center=(seg.arc.centre_mm[0], seg.arc.centre_mm[1]),
+                    radius=r_sj,
+                    cw=(seg.arc.direction == C.ArcDirection.CW),
+                    full_circle=(math.hypot(pb[0] - pa[0], pb[1] - pa[1]) <= 1e-6),
+                )
+                xy_pts_sj = sample_arc_points(a2_sj, max_chord_err_mm=0.05)
+                n_sub_sj = max(1, len(xy_pts_sj) - 1)
+                sub_pts_sj = [
+                    (px, py, pa[2] + (pb[2] - pa[2]) * (idx_s / n_sub_sj))
+                    for idx_s, (px, py) in enumerate(xy_pts_sj)
+                ]
+            else:
+                sub_pts_sj = [pa, pb]
+
+            z_low = min(pt[2] for pt in sub_pts_sj)
 
             # Check vertical clearance above vise bed carrier (-44.45 mm)
             bed_clr = z_low - (-cavity.jaw_height_mm)
@@ -4602,35 +4912,37 @@ def _audit_soft_jaw_safety(
                 vise_collision = True
 
             # Check preload spacer AABB clearance
-            n_steps = max(2, min(48, int(math.ceil(math.dist(pa, pb) / 2.5)) + 1))
-            for k_s in range(n_steps):
-                al = k_s / float(n_steps - 1)
-                px = pa[0] + al * (pb[0] - pa[0])
-                py = pa[1] + al * (pb[1] - pa[1])
-                pz = pa[2] + al * (pb[2] - pa[2])
-                dx_sp = max(sp_min[0] - px, 0.0, px - sp_max[0])
-                dy_sp = max(sp_min[1] - py, 0.0, py - sp_max[1])
-                d_horiz = math.hypot(dx_sp, dy_sp)
-                clr_sp = math.hypot(max(0.0, d_horiz - r_cut), max(0.0, pz - sp_max[2]))
-                if pz < sp_max[2] and d_horiz < r_cut:
-                    clr_sp = -min(r_cut - d_horiz, sp_max[2] - pz)
-                min_vise_clear = min(min_vise_clear, clr_sp)
-                if clr_sp < min_clear_req:
-                    vise_collision = True
+            for p0_s, p1_s in zip(sub_pts_sj[:-1], sub_pts_sj[1:]):
+                n_steps = max(2, min(48, int(math.ceil(math.dist(p0_s, p1_s) / 2.5)) + 1))
+                for k_s in range(n_steps):
+                    al = k_s / float(n_steps - 1)
+                    px = p0_s[0] + al * (p1_s[0] - p0_s[0])
+                    py = p0_s[1] + al * (p1_s[1] - p0_s[1])
+                    pz = p0_s[2] + al * (p1_s[2] - p0_s[2])
+                    dx_sp = max(sp_min[0] - px, 0.0, px - sp_max[0])
+                    dy_sp = max(sp_min[1] - py, 0.0, py - sp_max[1])
+                    d_horiz = math.hypot(dx_sp, dy_sp)
+                    clr_sp = math.hypot(max(0.0, d_horiz - r_cut), max(0.0, pz - sp_max[2]))
+                    if pz < sp_max[2] and d_horiz < r_cut:
+                        clr_sp = -min(r_cut - d_horiz, sp_max[2] - pz)
+                    min_vise_clear = min(min_vise_clear, clr_sp)
+                    if clr_sp < min_clear_req:
+                        vise_collision = True
 
             if is_metrology:
                 continue
 
             # Check 1/2"-13 SHCS recessed bolt counterbore clearance
             if z_low <= KURT_DX6_BOLT_SAFE_Z_MM + MIN_VISE_TOOL_CLEARANCE_MM:
-                for bxy in bolt_centers_xy:
-                    d_bolt = _segment_dist_to_point_2d((pa[0], pa[1]), (pb[0], pb[1]), bxy)
-                    clr_b = max(0.0, d_bolt - (r_cut + KURT_DX6_BOLT_CBORE_RADIUS_MM))
-                    dz_b = max(0.0, z_low - KURT_DX6_BOLT_SAFE_Z_MM)
-                    clr_3d = math.hypot(clr_b, dz_b)
-                    min_vise_clear = min(min_vise_clear, clr_3d)
-                    if clr_3d < min_clear_req and (d_bolt < r_cut + KURT_DX6_BOLT_CBORE_RADIUS_MM + min_clear_req):
-                        vise_collision = True
+                for p0_s, p1_s in zip(sub_pts_sj[:-1], sub_pts_sj[1:]):
+                    for bxy in bolt_centers_xy:
+                        d_bolt = _segment_dist_to_point_2d((p0_s[0], p0_s[1]), (p1_s[0], p1_s[1]), bxy)
+                        clr_b = max(0.0, d_bolt - (r_cut + KURT_DX6_BOLT_CBORE_RADIUS_MM))
+                        dz_b = max(0.0, z_low - KURT_DX6_BOLT_SAFE_Z_MM)
+                        clr_3d = math.hypot(clr_b, dz_b)
+                        min_vise_clear = min(min_vise_clear, clr_3d)
+                        if clr_3d < min_clear_req and (d_bolt < r_cut + KURT_DX6_BOLT_CBORE_RADIUS_MM + min_clear_req):
+                            vise_collision = True
 
             if seg.kind == C.SegmentKind.RAPID:
                 if op.op_kind == "chamfer_contour":
@@ -4645,17 +4957,18 @@ def _audit_soft_jaw_safety(
                     if rap_vol > max(0.08, 0.4 * cell_area):
                         rapid_collision = True
             else:
-                z_hld_tip = z_low + h_bot
-                if z_hld_tip <= z_max_stock:
-                    ix0 = max(0, int(math.floor((min(pa[0], pb[0]) - r_hld - x0_grid) / pitch)))
-                    ix1 = min(nx, int(math.ceil((max(pa[0], pb[0]) + r_hld - x0_grid) / pitch)) + 1)
-                    iy0 = max(0, int(math.floor((min(pa[1], pb[1]) - r_hld - y0_grid) / pitch)))
-                    iy1 = min(ny, int(math.ceil((max(pa[1], pb[1]) + r_hld - y0_grid) / pitch)) + 1)
-                    if ix0 < ix1 and iy0 < iy1 and float(np.max(z_stock[ix0:ix1, iy0:iy1])) > z_hld_tip + 0.10:
-                        holder_collision = True
+                for p0_s, p1_s in zip(sub_pts_sj[:-1], sub_pts_sj[1:]):
+                    z_hld_tip = min(p0_s[2], p1_s[2]) + h_bot
+                    if z_hld_tip <= z_max_stock:
+                        ix0 = max(0, int(math.floor((min(p0_s[0], p1_s[0]) - r_hld - x0_grid) / pitch)))
+                        ix1 = min(nx, int(math.ceil((max(p0_s[0], p1_s[0]) + r_hld - x0_grid) / pitch)) + 1)
+                        iy0 = max(0, int(math.floor((min(p0_s[1], p1_s[1]) - r_hld - y0_grid) / pitch)))
+                        iy1 = min(ny, int(math.ceil((max(p0_s[1], p1_s[1]) + r_hld - y0_grid) / pitch)) + 1)
+                        if ix0 < ix1 and iy0 < iy1 and float(np.max(z_stock[ix0:ix1, iy0:iy1])) > z_hld_tip + 0.10:
+                            holder_collision = True
                 if op.op_kind != "chamfer_contour":
-                    _sweep_removes_or_updates_dexels(
-                        xs, ys, z_stock, x0_grid, y0_grid, pitch, r_cut, z_min_stock, z_max_stock, pa, pb, mutate=True
+                    _sweep_segment_dexels(
+                        xs, ys, z_stock, x0_grid, y0_grid, pitch, r_cut, z_min_stock, z_max_stock, seg, mutate=True
                     )
 
     gouge_tol = max(0.05, 0.16 * pitch)
@@ -6018,6 +6331,35 @@ def execute_tamp_pipeline(
                 if jaw_ceil_active is not None:
                     z_bot_lim = max(z_bot_lim, jaw_ceil_active)
                 is_rest_op = op.op_kind in ("levelset_rest_finish", "op2_levelset_rest_finish")
+                if is_rest_op:
+                    # Belt-and-suspenders check on actual post-roughing IPW: skip rest-finish if no thick uncut region remains
+                    from scipy.ndimage import distance_transform_edt as _edt_rf
+
+                    has_thick_uncut = False
+                    z_rf_lo = max(float(z_bot_lim), float(np.min(z_tgt_mill)))
+                    for z_sl in np.linspace(z_rf_lo + 0.25, z_top_st - 0.25, 4):
+                        obs_rf = z_tgt_mill > (z_sl + 0.08)
+                        uncut_rf = (z_active > z_sl + 0.35) & (z_tgt_mill < z_sl - 0.15) & (~obs_rf)
+                        if not np.any(uncut_rf):
+                            continue
+                        d_obs_rf = _edt_rf(~obs_rf) * pitch
+                        fin_c_ok = d_obs_rf >= (r_cut + ROUGH_STOCK_TO_LEAVE_MM - 0.15 * pitch)
+                        if not np.any(fin_c_ok):
+                            continue
+                        fin_reach = (_edt_rf(~fin_c_ok) * pitch) <= (r_cut + 0.15 * pitch)
+                        thick_rf = uncut_rf & fin_reach & (d_obs_rf > ROUGH_STOCK_TO_LEAVE_MM + 0.35)
+                        if not np.any(thick_rf):
+                            continue
+                        thick_area = float(np.sum(thick_rf)) * (pitch * pitch)
+                        max_thick = float(np.max(d_obs_rf[thick_rf]))
+                        fin_d_rf = 2.0 * float(r_cut)
+                        if max_thick > max(0.55 * fin_d_rf, 1.40) or (
+                            thick_area >= max(24.0, 1.2 * (fin_d_rf ** 2)) and max_thick > 0.65
+                        ):
+                            has_thick_uncut = True
+                            break
+                    if not has_thick_uncut:
+                        continue
                 z_opt_tgt = z_tgt_mill
                 nom_p = build_levelset_clearing_motion_plan(
                     features.xs_mm,
@@ -6085,6 +6427,11 @@ def execute_tamp_pipeline(
                     holder_radius_mm=float(op.tool_assembly.holder_radius_mm),
                     mesh_triangles_mm=(tris_g55 if op.setup_index >= 2 else tris_g54),
                     masked_holes_xy_r_z=(masked_op2_holes if op.setup_index >= 2 else masked_op1_holes),
+                    brep_cylinders=(
+                        features.brep_op2_cylinders
+                        if op.setup_index >= 2
+                        else features.brep_op1_cylinders
+                    ),
                 )
                 r_opt_dex = r_cut
             elif op.op_kind == "3d_ball_scallop":

@@ -787,6 +787,67 @@
     };
   }
 
+  function evalArcPointAt(seg, alpha) {
+    const arc = seg && seg.arc;
+    const t = Math.max(0.0, Math.min(1.0, Number(alpha || 0)));
+    if (!arc || !arc.center) {
+      return [
+        seg.start[0] + (seg.end[0] - seg.start[0]) * t,
+        seg.start[1] + (seg.end[1] - seg.start[1]) * t,
+        seg.start[2] + (seg.end[2] - seg.start[2]) * t,
+      ];
+    }
+    const plane = String(arc.plane || "XY").toUpperCase();
+    const axA = plane === "G18" || plane === "XZ" ? 2 : plane === "G19" || plane === "YZ" ? 1 : 0;
+    const axB = plane === "G18" || plane === "XZ" ? 0 : plane === "G19" || plane === "YZ" ? 2 : 1;
+    const axN = plane === "G18" || plane === "XZ" ? 1 : plane === "G19" || plane === "YZ" ? 0 : 2;
+    const c = arc.center;
+    const s0 = seg.start;
+    const e0 = seg.end;
+    const da = s0[axA] - c[axA];
+    const db = s0[axB] - c[axB];
+    const th0 = Math.atan2(db, da);
+    let r = Number(arc.radius_mm || 0);
+    if (!(r > 1e-6)) r = Math.hypot(da, db);
+    let sweep = Number(arc.sweep_rad);
+    if (!Number.isFinite(sweep) || Math.abs(sweep) < 1e-9) {
+      const th1 = Math.atan2(e0[axB] - c[axB], e0[axA] - c[axA]);
+      const ccw = ((th1 - th0) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+      const isCcw = String(arc.direction || "CCW").toUpperCase() === "CCW";
+      sweep = isCcw ? (ccw > 1e-9 ? ccw : 2 * Math.PI) : -(((2 * Math.PI - ccw) % (2 * Math.PI)) || 2 * Math.PI);
+    }
+    const th = th0 + sweep * t;
+    const out = [0, 0, 0];
+    out[axA] = c[axA] + r * Math.cos(th);
+    out[axB] = c[axB] + r * Math.sin(th);
+    out[axN] = s0[axN] + (e0[axN] - s0[axN]) * t;
+    return out;
+  }
+
+  function sampleArcPoints3d(seg, alphaMax = 1.0, maxChordErrMm = 0.08) {
+    const aMax = Math.max(0.0, Math.min(1.0, Number(alphaMax)));
+    const arc = seg && seg.arc;
+    if (!arc || !arc.center || aMax <= 1e-7) {
+      return [seg.start, evalArcPointAt(seg, aMax)];
+    }
+    const plane = String(arc.plane || "XY").toUpperCase();
+    const axA = plane === "G18" || plane === "XZ" ? 2 : plane === "G19" || plane === "YZ" ? 1 : 0;
+    const axB = plane === "G18" || plane === "XZ" ? 0 : plane === "G19" || plane === "YZ" ? 2 : 1;
+    const da = seg.start[axA] - arc.center[axA];
+    const db = seg.start[axB] - arc.center[axB];
+    const r = Math.max(0.05, Number(arc.radius_mm || Math.hypot(da, db)));
+    const absSweep = Math.abs(Number(arc.sweep_rad || 0)) * aMax;
+    const dPhiMax = 2.0 * Math.acos(Math.max(-1.0, 1.0 - maxChordErrMm / r));
+    const n = Math.max(2, Math.min(48, Math.ceil(absSweep / Math.max(dPhiMax, 1e-4))));
+    const pts = new Array(n + 1);
+    pts[0] = seg.start;
+    for (let k = 1; k < n; k++) {
+      pts[k] = evalArcPointAt(seg, aMax * (k / n));
+    }
+    pts[n] = aMax >= 0.99999 ? seg.end : evalArcPointAt(seg, aMax);
+    return pts;
+  }
+
   // Exact mirror of benchmarks/contracts.py::blended_segment_durations
   function blendedSegmentDurations(segments, speedsMmS, maxAccelMmS2) {
     const m = segments.length;
@@ -803,7 +864,10 @@
       const dz = s.end[2] - s.start[2];
       const spd = Math.max(0.2, Number(speedsMmS[k]));
       const normEps = Math.sqrt(dx * dx + dy * dy + dz * dz + BLENDED_EPS_LEN_MM * BLENDED_EPS_LEN_MM);
-      const effLen = normEps - BLENDED_EPS_LEN_MM;
+      const effLen =
+        s.kind === "arc" && s.arc && Number.isFinite(Number(s.length_mm)) && Number(s.length_mm) > 0
+          ? Number(s.length_mm)
+          : normEps - BLENDED_EPS_LEN_MM;
       const cruise = effLen / spd;
       const vx = (spd / normEps) * dx;
       const vy = (spd / normEps) * dy;
@@ -1120,6 +1184,7 @@
         op_kind: src.op_kind || "",
         gcode_line: src.gcode_line !== undefined ? Number(src.gcode_line) : null,
       };
+      if (src.arc) newSegs[i].arc = src.arc;
       tCursor += dur;
     }
 
@@ -1606,6 +1671,14 @@
       this.lastCarveKey = "";
     }
 
+    sampleTargetZ(wx, wy) {
+      if (!this.zTarget || this.nx <= 0 || this.ny <= 0) return NaN;
+      const ix = Math.round((wx - this.smin[0]) / Math.max(this.dx, 1e-6) - 0.5);
+      const iy = Math.round((wy - this.smin[1]) / Math.max(this.dy, 1e-6) - 0.5);
+      if (ix < 0 || ix >= this.nx || iy < 0 || iy >= this.ny) return NaN;
+      return this.zTarget[ix * this.ny + iy];
+    }
+
     setSegments(segments) {
       this.segments = Array.isArray(segments) ? segments : [];
       this.keyframes = [];
@@ -1650,13 +1723,26 @@
     _sweepSegment(zTopGrid, zBotGrid, cutSeg, segIdx, seg, alpha) {
       const profile = classifyTipProfile(seg, this.toolsTable);
       if (profile.kind < 0) return; // spindle touch probe
+      const isOp2 = Number(seg.setup_index || 1) === 2;
+      if (seg.kind === "arc" && seg.arc) {
+        const pts = sampleArcPoints3d(seg, alpha, 0.12);
+        for (let k = 0; k < pts.length - 1; k++) {
+          const p0 = pts[k];
+          const p1 = pts[k + 1];
+          if (isOp2) {
+            this._sweepLinearOp2(zBotGrid, cutSeg, segIdx, p0[0], -p0[1], p0[2], p1[0], -p1[1], p1[2], profile);
+          } else {
+            this._sweepLinearOp1(zTopGrid, cutSeg, segIdx, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], profile);
+          }
+        }
+        return;
+      }
       const ax = seg.start[0];
       const ay = seg.start[1];
       const az = seg.start[2];
       const bx = alpha >= 0.99999 ? seg.end[0] : ax + (seg.end[0] - ax) * alpha;
       const by = alpha >= 0.99999 ? seg.end[1] : ay + (seg.end[1] - ay) * alpha;
       const bz = alpha >= 0.99999 ? seg.end[2] : az + (seg.end[2] - az) * alpha;
-      const isOp2 = Number(seg.setup_index || 1) === 2;
       if (isOp2) {
         // In G55 (180-deg X flip), x_g54 = x_g55, y_g54 = -y_g55, z_g54_bot = zFlipSum - z_g55_cut
         this._sweepLinearOp2(zBotGrid, cutSeg, segIdx, ax, -ay, az, bx, -by, bz, profile);
@@ -2478,6 +2564,304 @@
     "#fde047",
   ];
 
+  const FINISH_WALL_OP_KINDS = new Set([
+    "contour_finish",
+    "op2_contour_finish",
+    "exterior_contour",
+    "pocket_finish",
+    "pocket_rest_finish",
+    "levelset_rest_finish",
+  ]);
+
+  function formatRoughness(raUm, units) {
+    const val = Number(raUm);
+    if (!Number.isFinite(val) || val <= 0) return "—";
+    if (normalizeDisplayUnits(units) === "inch") {
+      return Math.round(val * 39.3701) + " µin Ra";
+    }
+    return val.toFixed(2) + " µm Ra";
+  }
+
+  function resolveSegmentFeedUnitDirXY(seg) {
+    if (!seg || !seg.start || !seg.end) return null;
+    const dx = Number(seg.end[0]) - Number(seg.start[0]);
+    const dy = Number(seg.end[1]) - Number(seg.start[1]);
+    const len = Math.hypot(dx, dy);
+    if (len <= 1e-5) return null;
+    return { x: dx / len, y: dy / len, len };
+  }
+
+  function isLinearFeedNeighbor(segA, segB, endPtA, startPtB) {
+    if (!segA || !segB || segB.kind !== "feed" || !segB.engaged) return false;
+    if (Number(segA.setup_index || 1) !== Number(segB.setup_index || 1)) return false;
+    if (resolveSegmentOpKey(segA) !== resolveSegmentOpKey(segB)) return false;
+    const gapXY = Math.hypot(Number(startPtB[0]) - Number(endPtA[0]), Number(startPtB[1]) - Number(endPtA[1]));
+    const gapZ = Math.abs(Number(startPtB[2]) - Number(endPtA[2]));
+    return gapXY < 0.08 && gapZ < 0.15;
+  }
+
+  function analyzePlanSurfaceFinish(plan) {
+    const segs = (plan && Array.isArray(plan.segments)) ? plan.segments : [];
+    let arcCount = 0;
+    let arcLengthMm = 0.0;
+    let cleanLinearCount = 0;
+    let cleanLinearLengthMm = 0.0;
+    let facetLinearCount = 0;
+    let facetLinearLengthMm = 0.0;
+    let finishArcCount = 0;
+    let finishArcLengthMm = 0.0;
+    let finishFacetCount = 0;
+    let finishFacetLengthMm = 0.0;
+    let engagedLenSum = 0.0;
+    let engagedRaWeightedSum = 0.0;
+    let finishLenSum = 0.0;
+    let finishRaWeightedSum = 0.0;
+    let worstEstRaUm = 0.0;
+    let maxChordBumpUm = 0.0;
+    let maxFinishChordBumpUm = 0.0;
+    const byOpKey = new Map();
+
+    function getOpStats(opKey) {
+      let rec = byOpKey.get(opKey);
+      if (!rec) {
+        rec = {
+          arcCount: 0,
+          arcLengthMm: 0.0,
+          cleanLinearCount: 0,
+          facetLinearCount: 0,
+          facetLinearLengthMm: 0.0,
+          engagedLen: 0.0,
+          raWeightedSum: 0.0,
+          meanEstRaUm: 0.0,
+          maxChordBumpUm: 0.0,
+        };
+        byOpKey.set(opKey, rec);
+      }
+      return rec;
+    }
+
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const opKind = String((s && s.op_kind) || "").toLowerCase();
+      const isProbeSeg =
+        opKind === "wips_probe" ||
+        String((s && s.entity_type) || "").toLowerCase() === "probe" ||
+        Number((s && s.tool_number) || 0) >= 90 ||
+        opKind === "ots_tool_set";
+
+      if (!s || s.kind === "rapid") {
+        if (s) {
+          s._finishClass = "rapid";
+          s._turnAngleDeg = 0.0;
+          s._chordBumpUm = 0.0;
+          s._estRaUm = 0.0;
+          s._facetSeverity = 0.0;
+        }
+        continue;
+      }
+      if (isProbeSeg) {
+        s._finishClass = "probe";
+        s._turnAngleDeg = 0.0;
+        s._chordBumpUm = 0.0;
+        s._estRaUm = 0.0;
+        s._facetSeverity = 0.0;
+        continue;
+      }
+
+      const opKey = resolveSegmentOpKey(s);
+      const opRec = getOpStats(opKey);
+      const isFinishOp = FINISH_WALL_OP_KINDS.has(opKind);
+      const isArc = s.kind === "arc" && s.arc && s.arc.center;
+      const segLen = Math.max(
+        1e-4,
+        Number(s.length_mm || 0) ||
+          Math.hypot(
+            Number(s.end[0]) - Number(s.start[0]),
+            Number(s.end[1]) - Number(s.start[1]),
+            Number(s.end[2]) - Number(s.start[2])
+          )
+      );
+
+      let fz = Number(s.fz_mm || 0.0);
+      if (fz <= 0.0) {
+        const rpm = Math.max(1.0, Number(s.rpm || 6000.0));
+        const flutes = Math.max(1, Number(s.flutes || 3));
+        const feedS = Number(s.feed_mm_s || 0.0);
+        fz = (feedS * 60.0) / (rpm * flutes);
+      }
+      const rTool = Math.max(0.5, Number(s.tool_radius_mm || 3.175));
+      const kinematicRaUm =
+        fz > 0.0 ? Math.max(0.05, Math.min(50.0, ((fz * fz) / (32.0 * rTool)) * 1000.0)) : 0.0;
+
+      // Always recognize circular G2/G3 arcs (including finishing spring/skim passes where CWE quantized engaged=false)
+      if (isArc) {
+        s._finishClass = "arc_smooth";
+        s._turnAngleDeg = 0.0;
+        s._chordBumpUm = 0.0;
+        s._facetSeverity = 0.0;
+        s._estRaUm = s.engaged ? kinematicRaUm : 0.0;
+
+        arcCount += 1;
+        arcLengthMm += segLen;
+        if (isFinishOp) {
+          finishArcCount += 1;
+          finishArcLengthMm += segLen;
+        }
+        opRec.arcCount += 1;
+        opRec.arcLengthMm += segLen;
+      } else if (!s.engaged && !isFinishOp) {
+        s._finishClass = "air";
+        s._turnAngleDeg = 0.0;
+        s._chordBumpUm = 0.0;
+        s._estRaUm = 0.0;
+        s._facetSeverity = 0.0;
+        continue;
+      } else {
+        // Skip vertical plunge/retract moves in linear facet classification
+        const dirCur = resolveSegmentFeedUnitDirXY(s);
+        const dzAbs = Math.abs(Number(s.end[2]) - Number(s.start[2]));
+        const isMostlyXY = Boolean(dirCur && dirCur.len > 1e-4 && dzAbs <= dirCur.len * 0.35);
+        let turnDeg = 0.0;
+        if (isMostlyXY) {
+          if (i > 0 && isLinearFeedNeighbor(s, segs[i - 1], segs[i - 1].end, s.start)) {
+            const dPrev = resolveSegmentFeedUnitDirXY(segs[i - 1]);
+            if (dPrev) {
+              const dotP = Math.max(-1.0, Math.min(1.0, dPrev.x * dirCur.x + dPrev.y * dirCur.y));
+              turnDeg = Math.max(turnDeg, (Math.acos(dotP) * 180.0) / Math.PI);
+            }
+          }
+          if (i + 1 < segs.length && isLinearFeedNeighbor(s, segs[i + 1], s.end, segs[i + 1].start)) {
+            const dNext = resolveSegmentFeedUnitDirXY(segs[i + 1]);
+            if (dNext) {
+              const dotN = Math.max(-1.0, Math.min(1.0, dirCur.x * dNext.x + dirCur.y * dNext.y));
+              turnDeg = Math.max(turnDeg, (Math.acos(dotN) * 180.0) / Math.PI);
+            }
+          }
+        }
+        const xyLen = dirCur ? dirCur.len : 0.0;
+        const isFacet =
+          isMostlyXY &&
+          xyLen < 1.8 &&
+          ((turnDeg > 1.2 && turnDeg < 68.0) || (xyLen < 0.85 && turnDeg > 0.7 && turnDeg < 72.0));
+
+        if (!s.engaged && !isFacet) {
+          s._finishClass = "air";
+          s._turnAngleDeg = turnDeg;
+          s._chordBumpUm = 0.0;
+          s._estRaUm = 0.0;
+          s._facetSeverity = 0.0;
+          continue;
+        }
+
+        if (isFacet) {
+          const chordBumpUm = ((xyLen * ((turnDeg * Math.PI) / 180.0)) / 8.0) * 1000.0;
+          const severity = Math.max(
+            0.15,
+            Math.min(1.0, (turnDeg / 18.0) * 0.65 + (chordBumpUm / 12.0) * 0.35)
+          );
+          s._finishClass = "linear_facet";
+          s._turnAngleDeg = turnDeg;
+          s._chordBumpUm = chordBumpUm;
+          s._facetSeverity = severity;
+          s._estRaUm = kinematicRaUm + 0.35 * chordBumpUm;
+
+          facetLinearCount += 1;
+          facetLinearLengthMm += segLen;
+          if (chordBumpUm > maxChordBumpUm) maxChordBumpUm = chordBumpUm;
+          if (isFinishOp) {
+            finishFacetCount += 1;
+            finishFacetLengthMm += segLen;
+            if (chordBumpUm > maxFinishChordBumpUm) maxFinishChordBumpUm = chordBumpUm;
+          }
+          opRec.facetLinearCount += 1;
+          opRec.facetLinearLengthMm += segLen;
+          if (chordBumpUm > opRec.maxChordBumpUm) opRec.maxChordBumpUm = chordBumpUm;
+        } else {
+          s._finishClass = "linear_clean";
+          s._turnAngleDeg = turnDeg;
+          s._chordBumpUm = 0.0;
+          s._facetSeverity = 0.0;
+          s._estRaUm = s.engaged ? kinematicRaUm : 0.0;
+
+          cleanLinearCount += 1;
+          cleanLinearLengthMm += segLen;
+          opRec.cleanLinearCount += 1;
+        }
+      }
+
+      if (s._estRaUm > worstEstRaUm) worstEstRaUm = s._estRaUm;
+      if (s.engaged) {
+        engagedLenSum += segLen;
+        engagedRaWeightedSum += s._estRaUm * segLen;
+        opRec.engagedLen += segLen;
+        opRec.raWeightedSum += s._estRaUm * segLen;
+        if (isFinishOp) {
+          finishLenSum += segLen;
+          finishRaWeightedSum += s._estRaUm * segLen;
+        }
+      }
+    }
+
+    for (const rec of byOpKey.values()) {
+      rec.meanEstRaUm = rec.engagedLen > 1e-6 ? rec.raWeightedSum / rec.engagedLen : 0.0;
+    }
+
+    // Prioritize finishing operations when evaluating part wall finish quality (so roughing trochoids don't mask mirror G2/G3 finish contours)
+    const hasFinishWalls = finishArcCount > 0 || finishFacetCount > 0 || finishLenSum > 1e-4;
+    const evalArcLen = hasFinishWalls ? finishArcLengthMm : arcLengthMm;
+    const evalFacetLen = hasFinishWalls ? finishFacetLengthMm : facetLinearLengthMm;
+    const evalFacetCount = hasFinishWalls ? finishFacetCount : facetLinearCount;
+    const evalChordBumpUm = hasFinishWalls ? maxFinishChordBumpUm : maxChordBumpUm;
+
+    const curvedDenom = evalArcLen + evalFacetLen;
+    const curvedArcCoveragePct =
+      curvedDenom > 1e-4 ? (100.0 * evalArcLen) / curvedDenom : (hasFinishWalls ? finishArcCount : arcCount) > 0 ? 100.0 : null;
+    const meanEstRaUm = engagedLenSum > 1e-6 ? engagedRaWeightedSum / engagedLenSum : 0.0;
+    const finishMeanRaUm = finishLenSum > 1e-6 ? finishRaWeightedSum / finishLenSum : meanEstRaUm;
+
+    let qualityLabel = "Clean Linear (Straight Walls)";
+    let qualityClass = "good";
+    if (curvedArcCoveragePct !== null) {
+      if (curvedArcCoveragePct >= 90.0 && evalFacetCount <= 4) {
+        qualityLabel = "Smooth G2/G3 Arcs";
+        qualityClass = "good";
+      } else if (curvedArcCoveragePct >= 65.0) {
+        qualityLabel = "Mixed Arcs & Facets";
+        qualityClass = "warn";
+      } else {
+        qualityLabel = "Faceted G1 Chords";
+        qualityClass = "bad";
+      }
+    } else if (evalFacetCount > 0) {
+      qualityLabel = "Faceted G1 Chords";
+      qualityClass = evalFacetCount > 6 ? "bad" : "warn";
+    }
+
+    const summary = {
+      arcCount,
+      arcLengthMm,
+      cleanLinearCount,
+      cleanLinearLengthMm,
+      facetLinearCount: evalFacetCount,
+      allFacetLinearCount: facetLinearCount,
+      facetLinearLengthMm: evalFacetLen,
+      finishArcCount,
+      finishFacetCount,
+      curvedArcCoveragePct,
+      meanEstRaUm,
+      finishMeanRaUm,
+      worstEstRaUm,
+      maxChordBumpUm: evalChordBumpUm,
+      qualityLabel,
+      qualityClass,
+      byOpKey,
+    };
+    if (plan) {
+      plan._surfaceFinish = summary;
+    }
+    return summary;
+  }
+
   function cutSegmentColorRgb(seg, mode, rangeObj, opColorIndexMap) {
     const opKind = String((seg && seg.op_kind) || "").toLowerCase();
     const isProbeSeg =
@@ -2485,6 +2869,24 @@
       String((seg && seg.entity_type) || "").toLowerCase() === "probe" ||
       Number((seg && seg.tool_number) || 0) >= 90;
     const isOtsSeg = opKind === "ots_tool_set";
+
+    if (mode === "surface_finish") {
+      if (isProbeSeg) return [0.98, 0.22, 0.48];
+      if (isOtsSeg) return [0.68, 0.36, 0.98];
+      if (seg && (seg._finishClass === "arc_smooth" || (seg.kind === "arc" && seg.arc))) {
+        return seg.engaged ? [0.06, 0.90, 0.75] : [0.08, 0.64, 0.58]; // Smooth G2/G3 arc (bright cyan engaged, softer teal spring pass)
+      }
+      if (!seg || !seg.engaged) return [0.42, 0.48, 0.60];
+      if (seg._finishClass === "linear_facet") {
+        const sev = Math.max(0.0, Math.min(1.0, Number(seg._facetSeverity || 0.45)));
+        return [
+          0.98 * (1.0 - sev) + 0.96 * sev,
+          0.74 * (1.0 - sev) + 0.22 * sev,
+          0.14 * (1.0 - sev) + 0.20 * sev,
+        ]; // Short faceted G1 chord: amber -> red-orange
+      }
+      return [0.24, 0.60, 0.96]; // Clean long linear wall: crisp sky blue
+    }
 
     if (mode === "operation") {
       const opKey = resolveSegmentOpKey(seg);
@@ -4050,20 +4452,37 @@
   // Optional segmentFilterFn(seg, idx) lets users visualize any single or multi-operation subset cleanly.
   function buildThickPathTubeGeometry(segments, wantRapid, radiusMm, colorFn, zFlipSum, segmentFilterFn) {
     const matchedIndices = [];
+    const prisms = [];
     for (let i = 0; i < segments.length; i++) {
-      const isR = segments[i].kind === "rapid";
+      const s = segments[i];
+      const isR = s.kind === "rapid";
       if (isR === wantRapid) {
-        if (segmentFilterFn && !segmentFilterFn(segments[i], i)) {
+        if (segmentFilterFn && !segmentFilterFn(s, i)) {
           continue;
         }
-        const st = segments[i].start;
-        const en = segments[i].end;
-        const len = Math.hypot(en[0] - st[0], en[1] - st[1], en[2] - st[2]);
-        if (len > 1e-5) matchedIndices.push(i);
+        if (!wantRapid && s.kind === "arc" && s.arc && s.arc.center) {
+          const arcPts = sampleArcPoints3d(s, 1.0, 0.08);
+          for (let k = 0; k < arcPts.length - 1; k++) {
+            const p0 = arcPts[k];
+            const p1 = arcPts[k + 1];
+            if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]) > 1e-5) {
+              matchedIndices.push(i);
+              prisms.push({ segIdx: i, p0, p1, s });
+            }
+          }
+        } else {
+          const st = s.start;
+          const en = s.end;
+          const len = Math.hypot(en[0] - st[0], en[1] - st[1], en[2] - st[2]);
+          if (len > 1e-5) {
+            matchedIndices.push(i);
+            prisms.push({ segIdx: i, p0: st, p1: en, s });
+          }
+        }
       }
     }
 
-    const nSegs = matchedIndices.length;
+    const nSegs = prisms.length;
     const vertsPerSeg = 24; // 4 quads * 2 tris * 3 verts
     const positions = new Float32Array(nSegs * vertsPerSeg * 3);
     const normals = new Float32Array(nSegs * vertsPerSeg * 3);
@@ -4072,15 +4491,15 @@
     let o = 0;
 
     for (let m = 0; m < nSegs; m++) {
-      const segIdx = matchedIndices[m];
-      const s = segments[segIdx];
+      const pr = prisms[m];
+      const s = pr.s;
       const isOp2 = hasFlip && Number(s.setup_index || 1) === 2;
-      const ax = s.start[0];
-      const ay = isOp2 ? -s.start[1] : s.start[1];
-      const az = isOp2 ? zFlipSum - s.start[2] : s.start[2];
-      const bx = s.end[0];
-      const by = isOp2 ? -s.end[1] : s.end[1];
-      const bz = isOp2 ? zFlipSum - s.end[2] : s.end[2];
+      const ax = pr.p0[0];
+      const ay = isOp2 ? -pr.p0[1] : pr.p0[1];
+      const az = isOp2 ? zFlipSum - pr.p0[2] : pr.p0[2];
+      const bx = pr.p1[0];
+      const by = isOp2 ? -pr.p1[1] : pr.p1[1];
+      const bz = isOp2 ? zFlipSum - pr.p1[2] : pr.p1[2];
       let tx = bx - ax, ty = by - ay, tz = bz - az;
       const len = Math.hypot(tx, ty, tz) || 1.0;
       tx /= len; ty /= len; tz /= len;
@@ -4143,6 +4562,317 @@
       segIndices: matchedIndices,
       vertsPerSeg,
       totalVerts: nSegs * vertsPerSeg,
+    };
+  }
+
+  // Build 3D octahedron vertex/knot markers at G2/G3 arc endpoints (cyan, sparse) and faceted G1 chord kinks (amber/red, dense).
+  function buildPathKnotMarkersGeometry(segments, pathRadiusMm, zFlipSum, segmentFilterFn) {
+    const knots = [];
+    const hasFlip = Number.isFinite(zFlipSum);
+    let lastX = NaN;
+    let lastY = NaN;
+    let lastZ = NaN;
+    let lastSegIdx = -1;
+
+    function maybePushKnot(segIdx, seg, pt, rMm, rgb) {
+      const isOp2 = hasFlip && Number(seg.setup_index || 1) === 2;
+      const wx = Number(pt[0]);
+      const wy = isOp2 ? -Number(pt[1]) : Number(pt[1]);
+      const wz = isOp2 ? zFlipSum - Number(pt[2]) : Number(pt[2]);
+      if (
+        segIdx === lastSegIdx &&
+        Math.abs(wx - lastX) < 1e-3 &&
+        Math.abs(wy - lastY) < 1e-3 &&
+        Math.abs(wz - lastZ) < 1e-3
+      ) {
+        return;
+      }
+      lastX = wx;
+      lastY = wy;
+      lastZ = wz;
+      lastSegIdx = segIdx;
+      knots.push({ segIdx, x: wx, y: wy, z: wz, r: rMm, rgb });
+    }
+
+    const rBase = Math.max(0.14, Number(pathRadiusMm || 0.28));
+    for (let i = 0; i < (segments ? segments.length : 0); i++) {
+      const s = segments[i];
+      if (!s || s.kind === "rapid") continue;
+      if (segmentFilterFn && !segmentFilterFn(s, i)) continue;
+
+      if (s._finishClass === "arc_smooth" || (s.kind === "arc" && s.arc && s.arc.center)) {
+        const arcCol = [0.32, 0.98, 0.90];
+        maybePushKnot(i, s, s.start, rBase * 1.48, arcCol);
+        maybePushKnot(i, s, s.end, rBase * 1.48, arcCol);
+      } else if (s.engaged && s._finishClass === "linear_facet") {
+        const sev = Math.max(0.0, Math.min(1.0, Number(s._facetSeverity || 0.45)));
+        const facetCol = [
+          1.0,
+          0.66 * (1.0 - sev) + 0.20 * sev,
+          0.12 * (1.0 - sev) + 0.18 * sev,
+        ];
+        maybePushKnot(i, s, s.end, rBase * (1.65 + 0.35 * sev), facetCol);
+      }
+    }
+
+    const vertsPerSeg = 24; // 8 octahedron triangles * 3 verts
+    const nKnots = knots.length;
+    const positions = new Float32Array(nKnots * vertsPerSeg * 3);
+    const normals = new Float32Array(nKnots * vertsPerSeg * 3);
+    const colors = new Float32Array(nKnots * vertsPerSeg * 3);
+    const segIndices = new Array(nKnots);
+    const faceOrder = [
+      [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+      [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
+      [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+      [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+      [[0, 1, 0], [1, 0, 0], [0, 0, -1]],
+      [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+      [[0, -1, 0], [-1, 0, 0], [0, 0, -1]],
+      [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
+    ];
+
+    let o = 0;
+    for (let k = 0; k < nKnots; k++) {
+      const kn = knots[k];
+      segIndices[k] = kn.segIdx;
+      const r = kn.r;
+      const rgb = kn.rgb;
+      for (let f = 0; f < 8; f++) {
+        const tri = faceOrder[f];
+        const a = tri[0], b = tri[1], c = tri[2];
+        const nx = (a[0] + b[0] + c[0]) * 0.57735027;
+        const ny = (a[1] + b[1] + c[1]) * 0.57735027;
+        const nz = (a[2] + b[2] + c[2]) * 0.57735027;
+        for (let v = 0; v < 3; v++) {
+          const dv = tri[v];
+          positions[o] = kn.x + r * dv[0];
+          positions[o + 1] = kn.y + r * dv[1];
+          positions[o + 2] = kn.z + r * dv[2];
+          normals[o] = nx;
+          normals[o + 1] = ny;
+          normals[o + 2] = nz;
+          colors[o] = rgb[0];
+          colors[o + 1] = rgb[1];
+          colors[o + 2] = rgb[2];
+          o += 3;
+        }
+      }
+    }
+
+    return {
+      positions,
+      normals,
+      colors,
+      segIndices,
+      vertsPerSeg,
+      totalVerts: nKnots * vertsPerSeg,
+    };
+  }
+
+  // Extrude cutter-contact machined wall ribbons (6 verts / quad) for finishing passes.
+  // G2/G3 arcs emit smoothly interpolated radial normals (continuous zebra stripes),
+  // whereas G1 chords emit flat per-segment normals (visible flat faceted strips at every kink).
+  function buildMachinedWallFinishGeometry(segments, dexelSim, zFlipSum, segmentFilterFn) {
+    const segs = Array.isArray(segments) ? segments : [];
+    const hasFlip = Number.isFinite(zFlipSum);
+    const quads = [];
+    const segIndices = [];
+
+    let hasDedicatedFinish = false;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (!s || !s.engaged || s.kind === "rapid") continue;
+      if (segmentFilterFn && !segmentFilterFn(s, i)) continue;
+      if (FINISH_WALL_OP_KINDS.has(String(s.op_kind || "").toLowerCase())) {
+        hasDedicatedFinish = true;
+        break;
+      }
+    }
+
+    const probePad = Math.max(0.38, dexelSim && dexelSim.dx ? dexelSim.dx * 0.7 : 0.42);
+    const bz0 = dexelSim && dexelSim.smin ? Number(dexelSim.smin[2]) : -100.0;
+
+    function detectWallSideAndHeight(mx, my, mz, rx, ry, rTool, ap, isOp2) {
+      let sideSign = 1.0; // Default climb milling keeps finished part wall on right (+R)
+      let wallH = Math.min(6.0, Math.max(1.2, ap * 1.15));
+      if (dexelSim && typeof dexelSim.sampleTargetZ === "function") {
+        const dist = rTool + probePad;
+        const wxR = mx + rx * dist;
+        const wyR = isOp2 ? -(my + ry * dist) : my + ry * dist;
+        const wxL = mx - rx * dist;
+        const wyL = isOp2 ? -(my - ry * dist) : my - ry * dist;
+        const zR = dexelSim.sampleTargetZ(wxR, wyR);
+        const zL = dexelSim.sampleTargetZ(wxL, wyL);
+        if (!isOp2) {
+          const rWall = Number.isFinite(zR) && zR > mz + 0.15;
+          const lWall = Number.isFinite(zL) && zL > mz + 0.15;
+          if (lWall && !rWall) {
+            sideSign = -1.0;
+            wallH = Math.min(Math.max(ap * 1.3, 1.4), Math.max(0.9, zL - mz));
+          } else if (rWall) {
+            sideSign = 1.0;
+            wallH = Math.min(Math.max(ap * 1.3, 1.4), Math.max(0.9, zR - mz));
+          }
+        } else {
+          const rPart = Number.isFinite(zR) && zR > bz0 + 0.35;
+          const lPart = Number.isFinite(zL) && zL > bz0 + 0.35;
+          if (lPart && !rPart) sideSign = -1.0;
+        }
+      }
+      return { sideSign, wallH };
+    }
+
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (!s || s.kind === "rapid") continue;
+      if (segmentFilterFn && !segmentFilterFn(s, i)) continue;
+      const opKind = String(s.op_kind || "").toLowerCase();
+      if (opKind === "wips_probe" || opKind === "ots_tool_set") continue;
+      const rTool = Math.max(0.4, Number(s.tool_radius_mm || 3.175));
+      if (hasDedicatedFinish) {
+        if (!FINISH_WALL_OP_KINDS.has(opKind)) continue;
+      } else if (!s.engaged || Number(s.ae_mm || 0) > rTool * 1.75) {
+        continue;
+      }
+
+      const dx = Number(s.end[0]) - Number(s.start[0]);
+      const dy = Number(s.end[1]) - Number(s.start[1]);
+      const dz = Number(s.end[2]) - Number(s.start[2]);
+      const xyLen = Math.hypot(dx, dy);
+      if (xyLen <= 1e-4 && s.kind !== "arc") continue;
+      if (s.kind !== "arc" && Math.abs(dz) > xyLen * 0.35) continue;
+
+      const isOp2 = hasFlip && Number(s.setup_index || 1) === 2;
+      const ap = Math.max(0.6, Number(s.ap_mm || 1.5));
+
+      function pushWallQuad(p0, p1, wallH, n0, n1, rgb) {
+        const ax = p0[0], ay = isOp2 ? -p0[1] : p0[1], az = isOp2 ? zFlipSum - p0[2] : p0[2];
+        const bx = p0[0], by = isOp2 ? -p0[1] : p0[1], bz = isOp2 ? zFlipSum - (p0[2] + wallH) : p0[2] + wallH;
+        const cx = p1[0], cy = isOp2 ? -p1[1] : p1[1], cz = isOp2 ? zFlipSum - (p1[2] + wallH) : p1[2] + wallH;
+        const ex = p1[0], ey = isOp2 ? -p1[1] : p1[1], ez = isOp2 ? zFlipSum - p1[2] : p1[2];
+        const n0w = [n0[0], isOp2 ? -n0[1] : n0[1], isOp2 ? -n0[2] : n0[2]];
+        const n1w = [n1[0], isOp2 ? -n1[1] : n1[1], isOp2 ? -n1[2] : n1[2]];
+        quads.push({
+          a: [ax, ay, az],
+          b: [bx, by, bz],
+          c: [cx, cy, cz],
+          e: [ex, ey, ez],
+          n0: n0w,
+          n1: n1w,
+          rgb,
+        });
+        segIndices.push(i);
+      }
+
+      if (s.kind === "arc" && s.arc && s.arc.center && String(s.arc.plane || "XY").toUpperCase() === "XY") {
+        const cx = Number(s.arc.center[0]);
+        const cy = Number(s.arc.center[1]);
+        const sx0 = Number(s.start[0]) - cx;
+        const sy0 = Number(s.start[1]) - cy;
+        const rPath = Math.max(0.1, Number(s.arc.radius_mm || Math.hypot(sx0, sy0)));
+        const midPt = evalArcPointAt(s, 0.5);
+        const mx = midPt[0], my = midPt[1], mz = midPt[2];
+        let urx = (mx - cx) / Math.max(1e-6, Math.hypot(mx - cx, my - cy));
+        let ury = (my - cy) / Math.max(1e-6, Math.hypot(mx - cx, my - cy));
+        const sweepSign = s.arc.cw ? -1.0 : 1.0;
+        // Tangent along travel = sweepSign * (-ury, urx); right normal = (ty, -tx) = sweepSign * (urx, ury)
+        const rx = sweepSign * urx;
+        const ry = sweepSign * ury;
+        const { sideSign, wallH } = detectWallSideAndHeight(mx, my, mz, rx, ry, rTool, ap, isOp2);
+        const wallDirDotUr = (sideSign * rx) * urx + (sideSign * ry) * ury;
+        const radialSign = wallDirDotUr >= 0 ? 1.0 : -1.0;
+        const rWall = Math.max(0.12, rPath + radialSign * rTool);
+
+        const aStart = Math.atan2(sy0, sx0);
+        let sweepRad = Number(s.arc.sweep_rad || 0.0);
+        if (s.arc.cw && sweepRad > 0) sweepRad = -sweepRad;
+        if (!s.arc.cw && sweepRad < 0) sweepRad = -sweepRad;
+        const absSweep = Math.abs(sweepRad);
+        const dPhiMax = 2.0 * Math.acos(Math.max(-1.0, 1.0 - 0.025 / Math.max(0.25, rWall)));
+        const nSub = Math.max(4, Math.min(96, Math.ceil(absSweep / Math.max(dPhiMax, 1e-4))));
+        const arcWallCol = [0.76, 0.94, 0.99];
+
+        for (let k = 0; k < nSub; k++) {
+          const t0 = k / nSub;
+          const t1 = (k + 1) / nSub;
+          const ang0 = aStart + sweepRad * t0;
+          const ang1 = aStart + sweepRad * t1;
+          const c0 = Math.cos(ang0), s0a = Math.sin(ang0);
+          const c1 = Math.cos(ang1), s1a = Math.sin(ang1);
+          const z0 = Number(s.start[2]) + dz * t0;
+          const z1 = Number(s.start[2]) + dz * t1;
+          const p0 = [cx + rWall * c0, cy + rWall * s0a, z0];
+          const p1 = [cx + rWall * c1, cy + rWall * s1a, z1];
+          // Smooth radial vertex normals face toward cutter: opposite of radialSign * u_r
+          const n0 = [-radialSign * c0, -radialSign * s0a, 0.0];
+          const n1 = [-radialSign * c1, -radialSign * s1a, 0.0];
+          pushWallQuad(p0, p1, wallH, n0, n1, arcWallCol);
+        }
+      } else if (xyLen > 1e-4) {
+        const tx = dx / xyLen;
+        const ty = dy / xyLen;
+        const rx = ty;
+        const ry = -tx;
+        const mx = 0.5 * (Number(s.start[0]) + Number(s.end[0]));
+        const my = 0.5 * (Number(s.start[1]) + Number(s.end[1]));
+        const mz = 0.5 * (Number(s.start[2]) + Number(s.end[2]));
+        const { sideSign, wallH } = detectWallSideAndHeight(mx, my, mz, rx, ry, rTool, ap, isOp2);
+        const ox = sideSign * rx * rTool;
+        const oy = sideSign * ry * rTool;
+        const nFlat = [-sideSign * rx, -sideSign * ry, 0.0];
+        const p0 = [Number(s.start[0]) + ox, Number(s.start[1]) + oy, Number(s.start[2])];
+        const p1 = [Number(s.end[0]) + ox, Number(s.end[1]) + oy, Number(s.end[2])];
+        let wallCol = [0.82, 0.88, 0.94];
+        if (s._finishClass === "linear_facet") {
+          const sev = Math.max(0.0, Math.min(1.0, Number(s._facetSeverity || 0.45)));
+          wallCol = [
+            0.98 * (1.0 - sev) + 0.95 * sev,
+            0.76 * (1.0 - sev) + 0.34 * sev,
+            0.34 * (1.0 - sev) + 0.24 * sev,
+          ];
+        }
+        pushWallQuad(p0, p1, wallH, nFlat, nFlat, wallCol);
+      }
+    }
+
+    const vertsPerSeg = 6;
+    const nQuads = quads.length;
+    const positions = new Float32Array(nQuads * vertsPerSeg * 3);
+    const normals = new Float32Array(nQuads * vertsPerSeg * 3);
+    const colors = new Float32Array(nQuads * vertsPerSeg * 3);
+    let o = 0;
+
+    function writeVert(pt, nrm, rgb) {
+      positions[o] = pt[0];
+      positions[o + 1] = pt[1];
+      positions[o + 2] = pt[2];
+      normals[o] = nrm[0];
+      normals[o + 1] = nrm[1];
+      normals[o + 2] = nrm[2];
+      colors[o] = rgb[0];
+      colors[o + 1] = rgb[1];
+      colors[o + 2] = rgb[2];
+      o += 3;
+    }
+
+    for (let q = 0; q < nQuads; q++) {
+      const wq = quads[q];
+      writeVert(wq.a, wq.n0, wq.rgb);
+      writeVert(wq.b, wq.n0, wq.rgb);
+      writeVert(wq.c, wq.n1, wq.rgb);
+      writeVert(wq.a, wq.n0, wq.rgb);
+      writeVert(wq.c, wq.n1, wq.rgb);
+      writeVert(wq.e, wq.n1, wq.rgb);
+    }
+
+    return {
+      positions,
+      normals,
+      colors,
+      segIndices,
+      vertsPerSeg,
+      totalVerts: nQuads * vertsPerSeg,
     };
   }
 
@@ -5257,6 +5987,18 @@
       rapidSegIndices: [],
       rapidVertsPerSeg: 24,
       rapidTotalVerts: 0,
+      knotPos: gl.createBuffer(),
+      knotNrm: gl.createBuffer(),
+      knotCol: gl.createBuffer(),
+      knotSegIndices: [],
+      knotVertsPerSeg: 24,
+      knotTotalVerts: 0,
+      finishWallPos: gl.createBuffer(),
+      finishWallNrm: gl.createBuffer(),
+      finishWallCol: gl.createBuffer(),
+      finishWallSegIndices: [],
+      finishWallVertsPerSeg: 6,
+      finishWallTotalVerts: 0,
       activePos: gl.createBuffer(),
       activeNrm: gl.createBuffer(),
       activeCol: gl.createBuffer(),
@@ -5335,6 +6077,7 @@
       uniform vec3 uEye;
       uniform float uAlpha;
       uniform float uUnlitMix;
+      uniform float uZebraMix;
       void main() {
         vec3 N = normalize(vNormal);
         vec3 V = normalize(uEye - vWorldPos);
@@ -5350,6 +6093,16 @@
         float amb = 0.32 + 0.08 * (0.5 * N.z + 0.5);
         vec3 lit = vColor * (amb + 0.56 * diff1 + 0.20 * diff2) + vec3(spec);
         vec3 outRgb = mix(lit, vColor, uUnlitMix);
+        if (uZebraMix > 0.001) {
+          vec3 R = reflect(-V, N);
+          float zFreq = R.z * 11.0 + atan(R.y, R.x + 1e-5) * 4.0;
+          float band = smoothstep(-0.22, 0.22, sin(zFreq));
+          float gloss = pow(max(dot(N, H), 0.0), 72.0) * 0.55;
+          vec3 stripeDark = vColor * 0.26;
+          vec3 stripeLight = min(vec3(1.0), vColor * 1.18 + vec3(0.16));
+          vec3 zebraRgb = mix(stripeDark, stripeLight, band) + vec3(gloss);
+          outRgb = mix(outRgb, zebraRgb, uZebraMix);
+        }
         gl_FragColor = vec4(outRgb, uAlpha);
       }
       `,
@@ -5395,6 +6148,7 @@
         uEye: gl.getUniformLocation(meshProg, "uEye"),
         uAlpha: gl.getUniformLocation(meshProg, "uAlpha"),
         uUnlitMix: gl.getUniformLocation(meshProg, "uUnlitMix"),
+        uZebraMix: gl.getUniformLocation(meshProg, "uZebraMix"),
       },
       line: {
         prog: lineProg,
@@ -6087,7 +6841,27 @@
       return;
     }
 
+    const chkFinishWallEl = document.getElementById("chk-finish-wall");
+    if (state.stockMode === "live_finish_zebra" || (chkFinishWallEl && chkFinishWallEl.checked && state.pathColorMode !== "surface_finish")) {
+      titleEl.textContent = "Machined Wall Finish — Zebra Reflection";
+      barEl.className = "legend-gradient mode-finish";
+      minEl.textContent = "Smooth G2/G3";
+      midEl.textContent = "Clean G1";
+      maxEl.textContent = "Faceted G1";
+      subEl.textContent = "Continuous zebra bands = smooth arc · broken steps = G1 facets";
+      return;
+    }
+
     const mode = state.pathColorMode;
+    if (mode === "surface_finish") {
+      titleEl.textContent = "Surface Finish — G2/G3 Arcs vs. Faceted G1";
+      barEl.className = "legend-gradient mode-finish";
+      minEl.textContent = "G2/G3 Arc";
+      midEl.textContent = "Clean G1";
+      maxEl.textContent = "Faceted G1";
+      subEl.textContent = "Cyan knots = arc endpoints · Amber/Red knots = faceted G1 kinks";
+      return;
+    }
     if (mode === "engaged_air") {
       titleEl.textContent = "Toolpath: Engaged Cut vs. Air-Cutting";
       barEl.className = "legend-gradient mode-engaged";
@@ -6331,6 +7105,18 @@
         applyOpSelectionSet(nextSet, false);
       });
 
+      const activePlan = state.currentVariant && state.currentVariant.plan;
+      const sfByOp = activePlan && activePlan._surfaceFinish ? activePlan._surfaceFinish.byOpKey : null;
+      const opSf = sfByOp && sfByOp.has(op.key) ? sfByOp.get(op.key) : null;
+      let finishTip = "";
+      if (opSf) {
+        const parts = [];
+        if (opSf.arcCount > 0) parts.push(opSf.arcCount + " G2/G3 arcs");
+        if (opSf.facetLinearCount > 0) parts.push(opSf.facetLinearCount + " G1 facets");
+        if (opSf.meanEstRaUm > 0) parts.push("Est. " + formatRoughness(opSf.meanEstRaUm, state.displayUnits));
+        if (parts.length > 0) finishTip = " · " + parts.join(" · ");
+      }
+
       const jumpBtn = el(
         "button",
         {
@@ -6347,7 +7133,9 @@
             op.opKind +
             " · " +
             op.durationS.toFixed(1) +
-            "s) — Click to scrub, Shift+Click to solo",
+            "s" +
+            finishTip +
+            ") — Click to scrub, Shift+Click to solo",
         },
         [
           el("span", { className: "op-swatch op-swatch-" + op.colorIdx }),
@@ -6359,7 +7147,8 @@
               " T" +
               op.toolNumber +
               " " +
-              op.shortKind,
+              op.shortKind +
+              (opSf && opSf.arcCount > 0 ? " ⌒" : ""),
           }),
         ]
       );
@@ -6487,6 +7276,7 @@
     for (let p = 0; p < nPanes; p++) {
       const slot = renderer.panes[p];
       if (!slot.variant || !slot.variant.plan) continue;
+      analyzePlanSurfaceFinish(slot.variant.plan);
       const segs = slot.variant.plan.segments || [];
 
       const cutGeom = buildThickPathTubeGeometry(
@@ -6518,8 +7308,26 @@
       slot.rapidSegIndices = rapGeom.segIndices;
       slot.rapidVertsPerSeg = rapGeom.vertsPerSeg;
       slot.rapidTotalVerts = rapGeom.totalVerts;
+
+      const knotGeom = buildPathKnotMarkersGeometry(segs, cutRadius, zFlipSum, segFilter);
+      uploadBuffer(gl, slot.knotPos, knotGeom.positions, false);
+      uploadBuffer(gl, slot.knotNrm, knotGeom.normals, false);
+      uploadBuffer(gl, slot.knotCol, knotGeom.colors, false);
+      slot.knotSegIndices = knotGeom.segIndices;
+      slot.knotVertsPerSeg = knotGeom.vertsPerSeg;
+      slot.knotTotalVerts = knotGeom.totalVerts;
+
+      const wallGeom = buildMachinedWallFinishGeometry(segs, slot.dexelSim, zFlipSum, segFilter);
+      uploadBuffer(gl, slot.finishWallPos, wallGeom.positions, false);
+      uploadBuffer(gl, slot.finishWallNrm, wallGeom.normals, false);
+      uploadBuffer(gl, slot.finishWallCol, wallGeom.colors, false);
+      slot.finishWallSegIndices = wallGeom.segIndices;
+      slot.finishWallVertsPerSeg = wallGeom.vertsPerSeg;
+      slot.finishWallTotalVerts = wallGeom.totalVerts;
     }
 
+    renderSurfaceFinishScorecard();
+    renderOperationBar();
     refreshHudLegend();
   }
 
@@ -7755,24 +8563,70 @@
       }
 
       const isRapid = s.kind === "rapid";
-      const gCode = isRapid ? "G00" : "G01";
-      const parts = [];
-      if (gCode !== lastModal) {
-        parts.push(gCode);
-        lastModal = gCode;
-      }
-      parts.push("X" + fmtC(s.end[0]));
-      parts.push("Y" + fmtC(s.end[1]));
-      parts.push("Z" + fmtC(s.end[2]));
-      if (!isRapid) {
+      if (!isRapid && s.kind === "arc" && s.arc && s.arc.center) {
+        const dirStr = String(s.arc.direction || "CCW").toUpperCase();
+        const gArc = dirStr === "CW" ? "G02" : "G03";
+        const sX = fmtC(s.start[0]);
+        const sY = fmtC(s.start[1]);
+        const eX = fmtC(s.end[0]);
+        const eY = fmtC(s.end[1]);
         const fMinMm = Math.max(5.0, Number(s.feed_mm_min || Number(s.feed_mm_s || 10.0) * 60.0));
         const fStr = isInch ? (fMinMm / INCH_MM).toFixed(2) : fMinMm.toFixed(1);
-        if (fStr !== lastFeedStr) {
-          parts.push("F" + fStr);
-          lastFeedStr = fStr;
+        if (Math.hypot(s.end[0] - s.start[0], s.end[1] - s.start[1]) > 0 && sX === eX && sY === eY) {
+          const partsLin = ["G01", "X" + eX, "Y" + eY, "Z" + fmtC(s.end[2])];
+          lastModal = "G01";
+          if (fStr !== lastFeedStr) {
+            partsLin.push("F" + fStr);
+            lastFeedStr = fStr;
+          }
+          lines.push(partsLin.join(" "));
+        } else {
+          const iStr = fmtC(Number(s.arc.center[0]) - Number(s.start[0]));
+          const jStr = fmtC(Number(s.arc.center[1]) - Number(s.start[1]));
+          const rsOut = Math.hypot(Number(iStr), Number(jStr));
+          const reOut = Math.hypot(Number(eX) - (Number(sX) + Number(iStr)), Number(eY) - (Number(sY) + Number(jStr)));
+          const rTolOut = 0.001 * cScale;
+          const useR =
+            Math.abs(rsOut - reOut) > rTolOut &&
+            Math.abs(Number(s.arc.sweep_rad || 0)) < (175.0 * Math.PI) / 180.0;
+          const partsArc = [gArc, "X" + eX, "Y" + eY, "Z" + fmtC(s.end[2])];
+          if (useR) {
+            const chordOut = Math.hypot(Number(eX) - Number(sX), Number(eY) - Number(sY));
+            const rSafeMm = Math.max(
+              Number(s.arc.radius_mm || rsOut / cScale),
+              (0.5 * chordOut) / cScale + (isInch ? 0.0001 * INCH_MM : 0.001)
+            );
+            partsArc.push("R" + fmtC(rSafeMm));
+          } else {
+            partsArc.push("I" + iStr, "J" + jStr);
+          }
+          if (fStr !== lastFeedStr) {
+            partsArc.push("F" + fStr);
+            lastFeedStr = fStr;
+          }
+          lastModal = "";
+          lines.push(partsArc.join(" "));
         }
+      } else {
+        const gCode = isRapid ? "G00" : "G01";
+        const parts = [];
+        if (gCode !== lastModal) {
+          parts.push(gCode);
+          lastModal = gCode;
+        }
+        parts.push("X" + fmtC(s.end[0]));
+        parts.push("Y" + fmtC(s.end[1]));
+        parts.push("Z" + fmtC(s.end[2]));
+        if (!isRapid) {
+          const fMinMm = Math.max(5.0, Number(s.feed_mm_min || Number(s.feed_mm_s || 10.0) * 60.0));
+          const fStr = isInch ? (fMinMm / INCH_MM).toFixed(2) : fMinMm.toFixed(1);
+          if (fStr !== lastFeedStr) {
+            parts.push("F" + fStr);
+            lastFeedStr = fStr;
+          }
+        }
+        lines.push(parts.join(" "));
       }
-      lines.push(parts.join(" "));
       const lineNum = lines.length; // 1-based!
       segToLine[i] = lineNum;
       if (!lineToSeg.has(lineNum)) {
@@ -8212,11 +9066,14 @@
           activeSeg = s;
           const span = Math.max(s.t1_s - s.t0_s, 1e-9);
           alpha = Math.max(0.0, Math.min(1.0, (clampedT - s.t0_s) / span));
-          pos = [
-            s.start[0] + (s.end[0] - s.start[0]) * alpha,
-            s.start[1] + (s.end[1] - s.start[1]) * alpha,
-            s.start[2] + (s.end[2] - s.start[2]) * alpha,
-          ];
+          pos =
+            s.kind === "arc" && s.arc && s.arc.center
+              ? evalArcPointAt(s, alpha)
+              : [
+                  s.start[0] + (s.end[0] - s.start[0]) * alpha,
+                  s.start[1] + (s.end[1] - s.start[1]) * alpha,
+                  s.start[2] + (s.end[2] - s.start[2]) * alpha,
+                ];
           break;
         }
       }
@@ -8314,9 +9171,17 @@
         } else if (slot.activeSeg.kind === "rapid") {
           badgeText = "RAPID G0";
           badgeCls = "state-badge state-rapid";
+        } else if (slot.activeSeg._finishClass === "arc_smooth" || (slot.activeSeg.kind === "arc" && slot.activeSeg.arc)) {
+          badgeText = slot.activeSeg.arc && slot.activeSeg.arc.cw ? "G2 CW ARC" : "G3 CCW ARC";
+          badgeCls = "state-badge state-arc";
         } else if (slot.activeSeg.engaged) {
-          badgeText = "ENGAGED";
-          badgeCls = "state-badge state-engaged";
+          if (slot.activeSeg._finishClass === "linear_facet") {
+            badgeText = "FACET G1";
+            badgeCls = "state-badge state-facet";
+          } else {
+            badgeText = "ENGAGED";
+            badgeCls = "state-badge state-engaged";
+          }
         } else {
           badgeText = "AIR G1";
           badgeCls = "state-badge state-air";
@@ -8329,6 +9194,13 @@
           : (gainPct >= 0 ? "-" : "+") + Math.abs(gainPct).toFixed(1) + "% vs Naive";
       const curFeed = slot.activeSeg ? Number(slot.activeSeg.feed_mm_s || 0.0) : 0.0;
       const curHex = slot.activeSeg && slot.activeSeg.engaged ? Number(slot.activeSeg.hex_mm || 0.0) : 0.0;
+      const pSf = p._surfaceFinish || null;
+      const sfMetaStr =
+        slot.activeSeg && slot.activeSeg.engaged && slot.activeSeg._estRaUm > 0
+          ? "Ra: " + formatRoughness(slot.activeSeg._estRaUm, state.displayUnits).replace(" Ra", "")
+          : pSf
+            ? "Finish: " + (pSf.curvedArcCoveragePct !== null ? pSf.curvedArcCoveragePct.toFixed(0) + "% Arc" : formatRoughness(pSf.finishMeanRaUm, state.displayUnits).replace(" Ra", ""))
+            : "h_ex: " + formatChipShort(curHex, state.displayUnits);
 
       cols.push(
         el("div", { className: "sbs-pane-col" }, [
@@ -8359,7 +9231,7 @@
                 ["Opt h_ex: " + Number(eng.optimal_hex_pct || 0).toFixed(0) + "%"]
               ),
               el("span", { className: "sbs-kv-muted", text: "Feed: " + formatFeedShort(curFeed, state.displayUnits) }),
-              el("span", { className: "sbs-kv-muted", text: "h_ex: " + formatChipShort(curHex, state.displayUnits) }),
+              el("span", { className: "sbs-kv-muted", text: sfMetaStr + " · h_ex " + formatChipShort(curHex, state.displayUnits) }),
             ]),
           ]),
         ])
@@ -8501,9 +9373,17 @@
     } else if (activeSeg.kind === "rapid") {
       badge.textContent = "RAPID G0";
       badge.className = "state-badge state-rapid";
+    } else if (activeSeg._finishClass === "arc_smooth" || (activeSeg.kind === "arc" && activeSeg.arc)) {
+      badge.textContent = activeSeg.arc && activeSeg.arc.cw ? "G2 CW ARC" : "G3 CCW ARC";
+      badge.className = "state-badge state-arc";
     } else if (activeSeg.engaged) {
-      badge.textContent = "ENGAGED CUT";
-      badge.className = "state-badge state-engaged";
+      if (activeSeg._finishClass === "linear_facet") {
+        badge.textContent = "FACET G1";
+        badge.className = "state-badge state-facet";
+      } else {
+        badge.textContent = "ENGAGED CUT";
+        badge.className = "state-badge state-engaged";
+      }
     } else {
       badge.textContent = "AIR-CUT G1";
       badge.className = "state-badge state-air";
@@ -8533,7 +9413,36 @@
         " · Line " +
         slot.activeGcodeLine;
     }
-    document.getElementById("dro-class").textContent = activeSeg ? String(activeSeg.class || activeSeg.kind) : "Start (Uncut)";
+
+    let moveDesc = "Start (Uncut)";
+    let finishDesc = "—";
+    if (activeSeg) {
+      if (activeSeg._finishClass === "arc_smooth" || (activeSeg.kind === "arc" && activeSeg.arc)) {
+        const gCode = activeSeg.arc && activeSeg.arc.cw ? "G2 CW Arc" : "G3 CCW Arc";
+        const rTxt =
+          activeSeg.arc && Number.isFinite(Number(activeSeg.arc.radius_mm))
+            ? " (R=" + formatLength(Number(activeSeg.arc.radius_mm), u, 2, 4) + ")"
+            : "";
+        moveDesc = gCode + rTxt;
+        finishDesc =
+          activeSeg._estRaUm > 0
+            ? "Est. " + formatRoughness(activeSeg._estRaUm, u) + " · Smooth Arc (0 facet)"
+            : "Spring/Skim G2/G3 Arc (0 facet)";
+      } else if (activeSeg._finishClass === "linear_facet") {
+        const kinkDeg = Number(activeSeg._turnAngleDeg || 0.0).toFixed(1);
+        const bumpUm = Number(activeSeg._chordBumpUm || 0.0).toFixed(1);
+        moveDesc = "Short G1 Chord (kink " + kinkDeg + "°)";
+        finishDesc = "Est. " + formatRoughness(activeSeg._estRaUm, u) + " · Facet +" + bumpUm + " µm";
+      } else if (activeSeg.engaged && activeSeg.kind === "feed") {
+        moveDesc = String(activeSeg.class || "Linear Wall (G1)");
+        finishDesc = "Est. " + formatRoughness(activeSeg._estRaUm, u) + " · Clean G1";
+      } else {
+        moveDesc = String(activeSeg.class || activeSeg.kind);
+      }
+    }
+    document.getElementById("dro-class").textContent = moveDesc;
+    const droFinishEl = document.getElementById("dro-finish");
+    if (droFinishEl) droFinishEl.textContent = finishDesc;
     document.getElementById("dro-feed").textContent = formatFeedRate(feedS, u);
     document.getElementById("dro-ae").textContent =
       "a_e " + formatLength(aeMm, u, 2, 4) + " (" + aePct.toFixed(0) + "%D) · a_p " + formatLength(apMm, u, 1, 3);
@@ -9239,6 +10148,107 @@
         ])
       );
     }
+    renderSurfaceFinishScorecard();
+  }
+
+  function renderSurfaceFinishScorecard() {
+    const mount = document.getElementById("surface-finish-card");
+    if (!mount) return;
+    mount.replaceChildren();
+    if (!state.currentVariant || !state.currentVariant.plan) return;
+    const plan = state.currentVariant.plan;
+    const sf = plan._surfaceFinish || analyzePlanSurfaceFinish(plan);
+    const u = normalizeDisplayUnits(state.displayUnits);
+
+    const chkFinishWall = document.getElementById("chk-finish-wall");
+    const isInspecting = Boolean(
+      state.pathColorMode === "surface_finish" &&
+        ((chkFinishWall && chkFinishWall.checked) || state.stockMode === "live_finish_zebra")
+    );
+
+    const inspectBtn = el("button", {
+      type: "button",
+      className: isInspecting ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      title: "Highlight G2/G3 arcs vs faceted G1 chords and toggle Zebra Finish Wall overlay",
+      text: isInspecting ? "Inspecting Finish ✓" : "Inspect Finish",
+    });
+    inspectBtn.addEventListener("click", () => {
+      const pcSel = document.getElementById("path-color-select");
+      const smSel = document.getElementById("stock-mode-select");
+      const chkWall = document.getElementById("chk-finish-wall");
+      if (!isInspecting) {
+        if (state.pathColorMode !== "surface_finish") {
+          state._prevPathColorBeforeFinish = state.pathColorMode;
+        }
+        state.pathColorMode = "surface_finish";
+        if (pcSel) pcSel.value = "surface_finish";
+        if (chkWall) chkWall.checked = true;
+      } else {
+        const restore = state._prevPathColorBeforeFinish || "chipload";
+        state.pathColorMode = restore;
+        if (pcSel) pcSel.value = restore;
+        if (chkWall) chkWall.checked = false;
+        if (state.stockMode === "live_finish_zebra") {
+          state.stockMode = "live_alloy";
+          if (smSel) smSel.value = "live_alloy";
+        }
+      }
+      rebuildAllPaneToolpaths();
+      updateScrubberAndDro();
+    });
+
+    const arcCovText =
+      sf.curvedArcCoveragePct !== null
+        ? sf.curvedArcCoveragePct.toFixed(0) + "% (" + sf.arcCount + " arcs)"
+        : sf.arcCount > 0
+          ? "100% (" + sf.arcCount + " arcs)"
+          : "0 arcs (straight)";
+
+    const raText = sf.finishMeanRaUm > 0 ? formatRoughness(sf.finishMeanRaUm, u) : "—";
+    const bumpText = sf.maxChordBumpUm > 0.05 ? "+" + sf.maxChordBumpUm.toFixed(1) + " µm" : "0.0 µm";
+
+    mount.appendChild(
+      el("div", { className: "finish-card-head" }, [
+        el("div", { className: "finish-card-title-group" }, [
+          el("span", { className: "finish-card-title", text: "Surface Finish" }),
+          el("span", {
+            className: "finish-grade-pill finish-grade-" + sf.qualityClass,
+            text: sf.qualityLabel,
+          }),
+        ]),
+        inspectBtn,
+      ])
+    );
+
+    mount.appendChild(
+      el("div", { className: "finish-metrics-grid" }, [
+        el("div", { className: "finish-stat" }, [
+          el("div", { className: "finish-stat-k", text: "Est. Wall Ra" }),
+          el("div", { className: "finish-stat-v kpi-cyan", text: raText }),
+        ]),
+        el("div", { className: "finish-stat" }, [
+          el("div", { className: "finish-stat-k", text: "Curved Arc %" }),
+          el("div", {
+            className: "finish-stat-v " + (sf.curvedArcCoveragePct === null || sf.curvedArcCoveragePct >= 90 ? "kpi-good" : "kpi-amber"),
+            text: arcCovText,
+          }),
+        ]),
+        el("div", { className: "finish-stat" }, [
+          el("div", { className: "finish-stat-k", text: "Facet G1 Kinks" }),
+          el("div", {
+            className: "finish-stat-v " + (sf.facetLinearCount === 0 ? "kpi-good" : "kpi-amber"),
+            text: String(sf.facetLinearCount),
+          }),
+        ]),
+        el("div", { className: "finish-stat" }, [
+          el("div", { className: "finish-stat-k", text: "Max Chord Bump" }),
+          el("div", {
+            className: "finish-stat-v " + (sf.maxChordBumpUm <= 0.5 ? "kpi-good" : "kpi-rose"),
+            text: bumpText,
+          }),
+        ]),
+      ])
+    );
   }
 
   function buildTable(headers, rows, highlightPred) {
@@ -11565,7 +12575,7 @@
   }
 
   // --- Main WebGL Render Loop (Single & 3-Pane Scissored Side-by-Side) ---
-  function drawMeshBuffer(posBuf, nrmBuf, colBuf, count, mvp, modelMat, eye, baseColor, useVertCol, alpha, unlitMix) {
+  function drawMeshBuffer(posBuf, nrmBuf, colBuf, count, mvp, modelMat, eye, baseColor, useVertCol, alpha, unlitMix, zebraMix) {
     if (count <= 0) return;
     const gl = renderer.gl;
     const m = renderer.mesh;
@@ -11577,6 +12587,9 @@
     gl.uniform3fv(m.uEye, eye);
     gl.uniform1f(m.uAlpha, alpha);
     gl.uniform1f(m.uUnlitMix, unlitMix || 0.0);
+    if (m.uZebraMix !== null) {
+      gl.uniform1f(m.uZebraMix, zebraMix || 0.0);
+    }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
     gl.enableVertexAttribArray(0);
@@ -11698,8 +12711,34 @@
       drawMeshBuffer(sPos, sNrm, sCol, sCnt, vp, workpieceModel, eye, [0.72, 0.78, 0.85], true, 1.0, 0.0);
     }
 
-    // 3. Thick 3D Extruded Toolpath Ribbons (unlitMix = 0.82 preserves vivid tight-range colors!)
+    // 2b. High-Resolution Swept Machined-Wall Surface Finish Preview (Class-A Zebra Stripes)
     const maxIdx = flags.clipToTime ? slot.activeSegIndex : 1000000000;
+    if (flags.showFinishWall && slot.finishWallTotalVerts > 0) {
+      const nWallVerts = flags.clipToTime
+        ? countVisibleSubset(slot.finishWallSegIndices, maxIdx) * slot.finishWallVertsPerSeg
+        : slot.finishWallTotalVerts;
+      if (nWallVerts > 0) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(-1.5, -3.0);
+        drawMeshBuffer(
+          slot.finishWallPos,
+          slot.finishWallNrm,
+          slot.finishWallCol,
+          nWallVerts,
+          vp,
+          workpieceModel,
+          eye,
+          [0.84, 0.92, 0.98],
+          true,
+          1.0,
+          0.0,
+          0.78
+        );
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+    }
+
+    // 3. Thick 3D Extruded Toolpath Ribbons (unlitMix = 0.82 preserves vivid tight-range colors!)
     if (flags.showRapids && slot.rapidTotalVerts > 0) {
       const nRapVerts = flags.clipToTime
         ? countVisibleSubset(slot.rapidSegIndices, maxIdx) * slot.rapidVertsPerSeg
@@ -11735,6 +12774,26 @@
         1.0,
         0.84
       );
+    }
+    if (flags.showCuts && (state.pathColorMode === "surface_finish" || flags.showFinishWall) && slot.knotTotalVerts > 0) {
+      const nKnotVerts = flags.clipToTime
+        ? countVisibleSubset(slot.knotSegIndices, maxIdx) * slot.knotVertsPerSeg
+        : slot.knotTotalVerts;
+      if (nKnotVerts > 0) {
+        drawMeshBuffer(
+          slot.knotPos,
+          slot.knotNrm,
+          slot.knotCol,
+          nKnotVerts,
+          vp,
+          workpieceModel,
+          eye,
+          [1.0, 0.8, 0.2],
+          true,
+          1.0,
+          0.90
+        );
+      }
     }
     if (slot.activeVerts > 0 && (flags.showCuts || flags.showRapids)) {
       drawMeshBuffer(
@@ -11903,12 +12962,14 @@
     const view = mat4LookAt(eye, state.cam.target, [0.0, 0.0, 1.0]);
 
     const chkViseEl = document.getElementById("chk-vise");
+    const chkFinishWallEl = document.getElementById("chk-finish-wall");
     const flags = {
       showVise: chkViseEl ? chkViseEl.checked : true,
       showStock: document.getElementById("chk-stock").checked,
       showTarget: document.getElementById("chk-target").checked || state.stockMode === "live_glass",
       showBillet: document.getElementById("chk-billet").checked,
       showCuts: document.getElementById("chk-cuts").checked,
+      showFinishWall: Boolean((chkFinishWallEl && chkFinishWallEl.checked) || state.stockMode === "live_finish_zebra"),
       showRapids: document.getElementById("chk-rapids").checked,
       showTool: document.getElementById("chk-tool").checked,
       clipToTime: document.getElementById("chk-clip").checked,
@@ -13973,6 +15034,7 @@
       }
       updateScrubberAndDro();
       refreshHudLegend();
+      renderSurfaceFinishScorecard();
     });
 
     document.getElementById("stock-color-select").addEventListener("change", (e) => {
@@ -13992,6 +15054,14 @@
       state.pathColorMode = String(e.target.value || "chipload");
       rebuildAllPaneToolpaths();
     });
+
+    const chkFinishWallEl = document.getElementById("chk-finish-wall");
+    if (chkFinishWallEl) {
+      chkFinishWallEl.addEventListener("change", () => {
+        refreshHudLegend();
+        renderSurfaceFinishScorecard();
+      });
+    }
 
     document.getElementById("path-width-slider").addEventListener("input", (e) => {
       const raw = Math.max(10, Math.min(50, Number(e.target.value || 28)));
