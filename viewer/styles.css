@@ -2704,10 +2704,20 @@ a.btn-tiny {
   font-family: var(--font-mono);
 }
 
+html.setup-sheet-standalone,
+html:has(body.setup-sheet-standalone) {
+  height: auto;
+  min-height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: #f8fafc;
+}
+
 body.setup-sheet-standalone {
+  display: block;
   background: #f8fafc;
   color: #0f172a;
-  overflow: auto;
+  overflow: visible;
   height: auto;
   min-height: 100vh;
 }
@@ -2715,8 +2725,12 @@ body.setup-sheet-standalone {
 body.setup-sheet-standalone .topbar,
 body.setup-sheet-standalone .physics-bar,
 body.setup-sheet-standalone .workspace,
-body.setup-sheet-standalone .modal-backdrop {
+body.setup-sheet-standalone .modal-backdrop:not(#export-nc-modal) {
   display: none !important;
+}
+
+body.setup-sheet-standalone #export-nc-modal {
+  color: var(--text-main);
 }
 
 .standalone-sheet {
@@ -2947,11 +2961,16 @@ body.setup-sheet-standalone .modal-backdrop {
     margin: 10mm;
   }
 
+  html.setup-sheet-standalone,
+  html:has(body.setup-sheet-standalone),
   body.setup-sheet-standalone {
+    height: auto;
+    overflow: visible;
     background: #ffffff;
   }
 
-  .no-print {
+  .no-print,
+  .modal-backdrop {
     display: none !important;
   }
 

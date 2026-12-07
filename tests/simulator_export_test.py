@@ -834,8 +834,10 @@ const makeMockEl = (tag) => {
 const standaloneRoot = makeMockEl("main");
 standaloneRoot.classList.add("hidden");
 const mockBody = makeMockEl("body");
+const mockDocEl = makeMockEl("html");
 global.document = {
   body: mockBody,
+  documentElement: mockDocEl,
   title: "",
   createElement: (tag) => makeMockEl(tag),
   createElementNS: (_ns, tag) => makeMockEl(tag),
@@ -847,12 +849,20 @@ try {
     ownerPartId: "unit-dual-op",
     units: "inch",
   });
+  assert.strictEqual(mockDocEl.classList.contains("setup-sheet-standalone"), true);
   assert.strictEqual(mockBody.classList.contains("setup-sheet-standalone"), true);
   assert.strictEqual(standaloneRoot.classList.contains("hidden"), false);
   assert(standaloneRoot.children.length >= 3, "Standalone setup sheet should render toolbar, summary & setup cards");
   const hasSvg = (n) =>
     Boolean(n && (n.tagName === "SVG" || (Array.isArray(n.children) && n.children.some(hasSvg))));
   assert.strictEqual(hasSvg(standaloneRoot), true, "Standalone setup sheet must include rendered setup SVG");
+  const hasNodeId = (n, id) =>
+    Boolean(n && ((n.attrs && n.attrs.id === id) || (Array.isArray(n.children) && n.children.some((c) => hasNodeId(c, id)))));
+  assert.strictEqual(
+    hasNodeId(standaloneRoot, "btn-standalone-download-nc"),
+    true,
+    "Standalone setup sheet must include Download .nc button at top"
+  );
 } finally {
   delete global.document;
 }
@@ -900,6 +910,8 @@ def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
     for removed_id in ("picker-existing-box", "picker-case-select", "btn-picker-open-case"):
         assert f'id="{removed_id}"' not in html, f"Unexpected {removed_id} in viewer/index.html"
     css = (viewer_dir / "styles.css").read_text(encoding="utf-8").lower()
+    assert "html.setup-sheet-standalone" in css
+    assert ":not(#export-nc-modal)" in css
     assert "expression(" not in css
     assert "javascript:" not in css
 

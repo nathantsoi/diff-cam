@@ -10534,7 +10534,15 @@
           Number(o.toolNumber) === activePrbTnum ||
           Number(o.toolNumber) >= 90)
     );
-    const headerActions = [copySheetBtn];
+    const dlNcSheetBtn = el("button", {
+      type: "button",
+      className: "btn btn-tiny btn-accent",
+      text: "Download .nc\u2026",
+      title: "Export G-code (.nc) for G54, G55, Both, or individual toolpaths",
+    });
+    dlNcSheetBtn.addEventListener("click", () => openExportNcModal("all"));
+
+    const headerActions = [copySheetBtn, dlNcSheetBtn];
     if (popoutSheetBtn) {
       headerActions.push(popoutSheetBtn);
     }
@@ -14350,91 +14358,7 @@
 
     const dlNcBtn = document.getElementById("dl-nc");
     if (dlNcBtn) dlNcBtn.addEventListener("click", () => openExportNcModal("all"));
-    const btnCloseExportNc = document.getElementById("btn-close-export-nc");
-    if (btnCloseExportNc) btnCloseExportNc.addEventListener("click", closeExportNcModal);
-    const btnCancelExportNc = document.getElementById("btn-cancel-export-nc");
-    if (btnCancelExportNc) btnCancelExportNc.addEventListener("click", closeExportNcModal);
-    const btnConfirmExportNc = document.getElementById("btn-confirm-export-nc");
-    if (btnConfirmExportNc) btnConfirmExportNc.addEventListener("click", executeExportNcDownload);
-    const exportNcModal = document.getElementById("export-nc-modal");
-    if (exportNcModal) {
-      exportNcModal.addEventListener("click", (e) => {
-        if (e.target === exportNcModal) closeExportNcModal();
-      });
-    }
-    const exportScopeBtns = [
-      ["btn-export-scope-all", "all"],
-      ["btn-export-scope-g54", "g54"],
-      ["btn-export-scope-g55", "g55"],
-      ["btn-export-scope-custom", "custom"],
-      ["btn-export-scope-ots", "ots_measure"],
-    ];
-    for (const [btnId, sc] of exportScopeBtns) {
-      const b = document.getElementById(btnId);
-      if (b) b.addEventListener("click", () => setExportNcScope(sc));
-    }
-    const btnExportOtsAll = document.getElementById("btn-export-ots-all");
-    if (btnExportOtsAll) {
-      btnExportOtsAll.addEventListener("click", () => {
-        const sheet = resolveCaseSetupSheet(state.currentCase, state.currentVariant);
-        const allCut = (sheet && Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : []).filter(
-          (t) => !isProbeToolRecord(t)
-        );
-        state.exportNcSelectedOtsTools = new Set(allCut.map((t) => Number(t.tool_number)));
-        renderExportNcOtsChecklist();
-        refreshExportNcSummary();
-      });
-    }
-    const btnExportOtsNone = document.getElementById("btn-export-ots-none");
-    if (btnExportOtsNone) {
-      btnExportOtsNone.addEventListener("click", () => {
-        state.exportNcSelectedOtsTools = new Set();
-        renderExportNcOtsChecklist();
-        refreshExportNcSummary();
-      });
-    }
-    const exportDialectSel = document.getElementById("export-nc-dialect");
-    if (exportDialectSel) exportDialectSel.addEventListener("change", refreshExportNcSummary);
-    const exportUnitsSel = document.getElementById("export-nc-units");
-    if (exportUnitsSel) exportUnitsSel.addEventListener("change", refreshExportNcSummary);
-    const exportProbeChk = document.getElementById("chk-export-include-probe");
-    if (exportProbeChk) exportProbeChk.addEventListener("change", refreshExportNcSummary);
-    const btnExportOpsAll = document.getElementById("btn-export-ops-all");
-    if (btnExportOpsAll) {
-      btnExportOpsAll.addEventListener("click", () => {
-        state.exportNcSelectedOps = new Set((state.operations || []).map((o) => o.key));
-        renderExportNcOpsChecklist();
-        refreshExportNcSummary();
-      });
-    }
-    const btnExportOpsNone = document.getElementById("btn-export-ops-none");
-    if (btnExportOpsNone) {
-      btnExportOpsNone.addEventListener("click", () => {
-        state.exportNcSelectedOps = new Set();
-        renderExportNcOpsChecklist();
-        refreshExportNcSummary();
-      });
-    }
-    const btnExportOpsG54 = document.getElementById("btn-export-ops-g54");
-    if (btnExportOpsG54) {
-      btnExportOpsG54.addEventListener("click", () => {
-        state.exportNcSelectedOps = new Set(
-          (state.operations || []).filter((o) => Number(o.setupIndex || 1) === 1).map((o) => o.key)
-        );
-        renderExportNcOpsChecklist();
-        refreshExportNcSummary();
-      });
-    }
-    const btnExportOpsG55 = document.getElementById("btn-export-ops-g55");
-    if (btnExportOpsG55) {
-      btnExportOpsG55.addEventListener("click", () => {
-        state.exportNcSelectedOps = new Set(
-          (state.operations || []).filter((o) => Number(o.setupIndex || 1) === 2).map((o) => o.key)
-        );
-        renderExportNcOpsChecklist();
-        refreshExportNcSummary();
-      });
-    }
+    bindExportNcModalEvents();
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
@@ -14627,6 +14551,105 @@
       renderExportNcOtsChecklist();
     }
     refreshExportNcSummary();
+  }
+
+  let exportNcModalEventsBound = false;
+  function bindExportNcModalEvents() {
+    if (exportNcModalEventsBound || typeof document === "undefined") return;
+    exportNcModalEventsBound = true;
+    const btnCloseExportNc = document.getElementById("btn-close-export-nc");
+    if (btnCloseExportNc) btnCloseExportNc.addEventListener("click", closeExportNcModal);
+    const btnCancelExportNc = document.getElementById("btn-cancel-export-nc");
+    if (btnCancelExportNc) btnCancelExportNc.addEventListener("click", closeExportNcModal);
+    const btnConfirmExportNc = document.getElementById("btn-confirm-export-nc");
+    if (btnConfirmExportNc) btnConfirmExportNc.addEventListener("click", executeExportNcDownload);
+    const exportNcModal = document.getElementById("export-nc-modal");
+    if (exportNcModal) {
+      exportNcModal.addEventListener("click", (e) => {
+        if (e.target === exportNcModal) closeExportNcModal();
+      });
+    }
+    const exportScopeBtns = [
+      ["btn-export-scope-all", "all"],
+      ["btn-export-scope-g54", "g54"],
+      ["btn-export-scope-g55", "g55"],
+      ["btn-export-scope-custom", "custom"],
+      ["btn-export-scope-ots", "ots_measure"],
+    ];
+    for (const [btnId, sc] of exportScopeBtns) {
+      const b = document.getElementById(btnId);
+      if (b) b.addEventListener("click", () => setExportNcScope(sc));
+    }
+    const btnExportOtsAll = document.getElementById("btn-export-ots-all");
+    if (btnExportOtsAll) {
+      btnExportOtsAll.addEventListener("click", () => {
+        const sheet = resolveCaseSetupSheet(state.currentCase, state.currentVariant);
+        const allCut = (sheet && Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : []).filter(
+          (t) => !isProbeToolRecord(t)
+        );
+        state.exportNcSelectedOtsTools = new Set(allCut.map((t) => Number(t.tool_number)));
+        renderExportNcOtsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOtsNone = document.getElementById("btn-export-ots-none");
+    if (btnExportOtsNone) {
+      btnExportOtsNone.addEventListener("click", () => {
+        state.exportNcSelectedOtsTools = new Set();
+        renderExportNcOtsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const exportDialectSel = document.getElementById("export-nc-dialect");
+    if (exportDialectSel) exportDialectSel.addEventListener("change", refreshExportNcSummary);
+    const exportUnitsSel = document.getElementById("export-nc-units");
+    if (exportUnitsSel) exportUnitsSel.addEventListener("change", refreshExportNcSummary);
+    const exportProbeChk = document.getElementById("chk-export-include-probe");
+    if (exportProbeChk) exportProbeChk.addEventListener("change", refreshExportNcSummary);
+    const btnExportOpsAll = document.getElementById("btn-export-ops-all");
+    if (btnExportOpsAll) {
+      btnExportOpsAll.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set((state.operations || []).map((o) => o.key));
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOpsNone = document.getElementById("btn-export-ops-none");
+    if (btnExportOpsNone) {
+      btnExportOpsNone.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set();
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOpsG54 = document.getElementById("btn-export-ops-g54");
+    if (btnExportOpsG54) {
+      btnExportOpsG54.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set(
+          (state.operations || []).filter((o) => Number(o.setupIndex || 1) === 1).map((o) => o.key)
+        );
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOpsG55 = document.getElementById("btn-export-ops-g55");
+    if (btnExportOpsG55) {
+      btnExportOpsG55.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set(
+          (state.operations || []).filter((o) => Number(o.setupIndex || 1) === 2).map((o) => o.key)
+        );
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const expModal = document.getElementById("export-nc-modal");
+        if (expModal && !expModal.classList.contains("hidden")) {
+          closeExportNcModal();
+        }
+      }
+    });
   }
 
   function openExportNcModal(initialScope) {
@@ -14852,6 +14875,9 @@
   function renderStandaloneSetupSheetPage(caseData, opts) {
     const root = document.getElementById("standalone-setup-sheet");
     if (!root) return;
+    if (document.documentElement && document.documentElement.classList) {
+      document.documentElement.classList.add("setup-sheet-standalone");
+    }
     document.body.classList.add("setup-sheet-standalone");
     root.classList.remove("hidden");
 
@@ -14887,6 +14913,21 @@
     const setups = Array.isArray(sheet.setups) ? sheet.setups : [];
     const toolsSched = Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : [];
     const derivedOps = deriveCaseOperations(caseData, variant);
+    state.currentCase = caseData;
+    state.currentVariant = variant;
+    state.operations = derivedOps;
+    state.gcodeProgramCache = null;
+    if (caseData.stock_material_id || sheet.stock_material_id) {
+      state.stockMaterialId = String(caseData.stock_material_id || sheet.stock_material_id);
+    }
+    const caseMach =
+      caseData.machine_config ||
+      (caseData.setup_sheet && caseData.setup_sheet.machine) ||
+      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      null;
+    if (caseMach && typeof caseMach === "object") {
+      hydrateMachineStateFromConfig(caseMach);
+    }
     const rawPartId = String(
       options.ownerPartId || caseData.source_owner_case_id || sheet.part_id || caseData.case_id || ""
     );
@@ -14980,6 +15021,15 @@
       if (typeof window !== "undefined" && window.print) window.print();
     });
 
+    const dlNcStandaloneBtn = el("button", {
+      id: "btn-standalone-download-nc",
+      type: "button",
+      className: "btn btn-tiny btn-accent",
+      text: "Download .nc\u2026",
+      title: "Export G-code (.nc) for G54, G55, Both, individual toolpaths, or WIPS OTS",
+    });
+    dlNcStandaloneBtn.addEventListener("click", () => openExportNcModal("all"));
+
     const toolbar = el("div", { className: "standalone-sheet-toolbar no-print" }, [
       el("div", { className: "standalone-sheet-toolbar-group" }, [
         el("a", {
@@ -14990,7 +15040,12 @@
         btnUnitIn,
         btnUnitMm,
       ]),
-      el("div", { className: "standalone-sheet-toolbar-group" }, [copyLinkBtn, copyMdBtn, printBtn]),
+      el("div", { className: "standalone-sheet-toolbar-group" }, [
+        copyLinkBtn,
+        copyMdBtn,
+        dlNcStandaloneBtn,
+        printBtn,
+      ]),
     ]);
 
     const kvBox = (label, value) =>
@@ -15298,6 +15353,7 @@
       }
 
       if (viewMode === "setup-sheet") {
+        bindExportNcModalEvents();
         await probeInteractiveServer();
         const urlUnits = parseUnitsFromSearch(searchStr);
         const urlFixture = parseFixtureFromSearch(searchStr);
