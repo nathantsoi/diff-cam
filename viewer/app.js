@@ -6699,11 +6699,11 @@
     };
   }
 
-  function reapplyPhysicsPolicyToCase(preserveTimeFrac) {
-    if (!state.currentCase) return;
-    const cutter = buildCutterSpecFromCase(state.currentCase);
-    const nomDoc = Number(state.currentCase.nominal_doc_mm || 3.0);
-    const nomWoc = Number(state.currentCase.nominal_woc_mm || 1.75);
+  function evaluateCaseVariantsUnderActivePolicy(caseData) {
+    if (!caseData || !Array.isArray(caseData.variants) || caseData.variants.length === 0) return null;
+    const cutter = buildCutterSpecFromCase(caseData);
+    const nomDoc = Number(caseData.nominal_doc_mm || 3.0);
+    const nomWoc = Number(caseData.nominal_woc_mm || 1.75);
     const activeMachine = getActiveMachineEnvelope();
 
     const baseRes = computeFeedsAndSpeeds(
@@ -6719,7 +6719,6 @@
       state.catalog
     );
     state.baselinePhysics = baseRes;
-    renderPhysicsReadoutStrip();
 
     const policySettings = {
       speedPolicy: state.speedPolicy,
@@ -6729,20 +6728,29 @@
       machineConfig: activeMachine,
     };
 
-    for (const v of state.currentCase.variants) {
-      evaluateVariantUnderPolicy(v, state.currentCase, policySettings, baseRes, state.catalog);
+    for (const v of caseData.variants) {
+      if (v && v.plan && Array.isArray(v.plan.segments)) {
+        evaluateVariantUnderPolicy(v, caseData, policySettings, baseRes, state.catalog);
+      }
     }
 
-    const naiveVar = state.currentCase.variants.find((v) => v.id === "nominal_cam");
-    const naiveTime = naiveVar ? Number(naiveVar.metrics.cycle_time_s) : 0.0;
-    for (const v of state.currentCase.variants) {
+    const naiveVar = caseData.variants.find((v) => v && v.id === "nominal_cam");
+    const naiveTime = naiveVar && naiveVar.metrics ? Number(naiveVar.metrics.cycle_time_s || 0.0) : 0.0;
+    for (const v of caseData.variants) {
+      if (!v || !v.metrics) continue;
       v.metrics.nominal_cycle_time_s = naiveTime;
       v.metrics.cycle_time_reduction_pct =
         naiveTime > 1e-6
-          ? Number(((100.0 * (naiveTime - v.metrics.cycle_time_s)) / naiveTime).toFixed(2))
+          ? Number(((100.0 * (naiveTime - Number(v.metrics.cycle_time_s || 0.0))) / naiveTime).toFixed(2))
           : 0.0;
     }
+    return baseRes;
+  }
 
+  function reapplyPhysicsPolicyToCase(preserveTimeFrac) {
+    if (!state.currentCase) return;
+    evaluateCaseVariantsUnderActivePolicy(state.currentCase);
+    renderPhysicsReadoutStrip();
     state.gcodeProgramCache = null;
     syncVariantButtonsLabels();
     refreshActivePaneAssignments(preserveTimeFrac);
@@ -7854,7 +7862,12 @@
         setupLabel = selectedKeys.size + " Selected Toolpaths";
       }
     }
-    const filename = dlBase + scopeSlug + "_" + unitTag + dialExt;
+    const vp = formatVariantPolicySummary(
+      variant,
+      opts.speedPolicy || state.speedPolicy,
+      opts.aggressiveness !== undefined ? opts.aggressiveness : state.aggressiveness
+    );
+    const filename = dlBase + "_" + vp.variantSlug + "_" + vp.policySlug + scopeSlug + "_" + unitTag + dialExt;
 
     const filteredVariant = Object.assign({}, variant, {
       plan: Object.assign({}, variant.plan, { segments: filteredSegs }),
@@ -8896,6 +8909,74 @@
     }
   }
 
+  function formatVariantPolicySummary(variant, speedPolicy, aggressiveness) {
+    const vidRaw = String((variant && (variant.id || variant.variant_id)) || "").trim();
+    const vidLower = vidRaw.toLowerCase();
+    let variantSlug = "cam";
+    let variantTitle = String((variant && variant.label) || vidRaw || "CAM");
+    if (vidLower === "nominal_cam") {
+      variantSlug = "naive";
+      variantTitle = "Naive (Nominal CAM)";
+    } else if (vidLower === "shac_chipload" || vidLower === "shac_policy") {
+      variantSlug = "shac";
+      variantTitle = "SHAC Policy";
+    } else if (vidLower === "chipload_ste" || vidLower === "ste_adam") {
+      variantSlug = "diffcam";
+      variantTitle = "DiffCAM (Optimal Chipload)";
+    } else if (vidLower) {
+      variantSlug = vidLower.replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "cam";
+    }
+    const policyId = String(speedPolicy || "").trim().toLowerCase() === "optimal_chipload"
+      ? "optimal_chipload"
+      : "matched";
+    const pct = Math.round(Math.max(0.4, Math.min(1.8, Number(aggressiveness || 1.0))) * 100);
+    const policySlug = (policyId === "matched" ? "same-speed" : "opt-chipload") + (pct !== 100 ? "-" + pct + "pct" : "");
+    const policyTitle = (policyId === "matched" ? "Same Speed" : "Optimal Chipload") + " (" + pct + "%)";
+    return {
+      variantId: vidRaw || "chipload_ste",
+      variantSlug,
+      variantTitle,
+      policyId,
+      policySlug,
+      policyTitle,
+      badgeText: variantTitle + " \u00b7 " + policyTitle,
+    };
+  }
+
+  function parseVariantFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get("variant") || "").trim();
+      return raw && /^[A-Za-z0-9_-]{1,48}$/.test(raw) ? raw : "";
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function parsePolicyFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get("policy") || "").trim().toLowerCase();
+      if (raw === "matched" || raw === "optimal_chipload") return raw;
+      return "";
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function parseAggrFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = params.get("aggr");
+      if (raw === null || String(raw).trim() === "") return null;
+      const val = Number(raw);
+      if (!Number.isFinite(val)) return null;
+      return Math.max(0.4, Math.min(1.8, val));
+    } catch (_err) {
+      return null;
+    }
+  }
+
   function buildPartUrl(pathname, searchStr, partId) {
     const basePath = String(pathname || "/") || "/";
     try {
@@ -8931,6 +9012,18 @@
       }
       if (o.fixture === "soft_jaws") {
         params.set("fixture", "soft_jaws");
+      }
+      if (o.variant && /^[A-Za-z0-9_-]{1,48}$/.test(String(o.variant))) {
+        params.set("variant", String(o.variant));
+      }
+      if (o.policy === "matched" || o.policy === "optimal_chipload") {
+        params.set("policy", o.policy);
+      }
+      if (o.aggr !== undefined && o.aggr !== null && Number.isFinite(Number(o.aggr))) {
+        const clamped = Math.max(0.4, Math.min(1.8, Number(o.aggr)));
+        if (Math.abs(clamped - 1.0) >= 0.005) {
+          params.set("aggr", clamped.toFixed(2));
+        }
       }
       return basePath + "?" + params.toString();
     } catch (_err) {
@@ -10512,11 +10605,15 @@
         sheet.part_id ||
         ""
     );
+    const vpSheet = formatVariantPolicySummary(state.currentVariant, state.speedPolicy, state.aggressiveness);
     const popoutSheetBtn = popoutPartId
       ? el("a", {
           href: buildSetupSheetUrl("/", popoutPartId, {
             units: uSheet,
             fixture: isSoftJawView ? "soft_jaws" : "part",
+            variant: state.currentVariant && state.currentVariant.id ? state.currentVariant.id : "",
+            policy: vpSheet.policyId,
+            aggr: state.aggressiveness,
           }),
           target: "_blank",
           rel: "noopener noreferrer",
@@ -10568,6 +10665,9 @@
             el("div", {
               className: "setup-card-sub",
               text:
+                "Strategy: " +
+                vpSheet.badgeText +
+                " · " +
                 String(pkg.package_label || "Haas WIPS-R (Renishaw OMP40-2 + OTS)") +
                 " · Billet " +
                 (isInSheet
@@ -14687,10 +14787,13 @@
 
     const sub = document.getElementById("export-nc-subtitle");
     if (sub) {
+      const vpModal = formatVariantPolicySummary(state.currentVariant, state.speedPolicy, state.aggressiveness);
       sub.textContent =
         "Part: " +
         String(state.currentCase.part_title || state.currentCase.case_id || "Part") +
-        " · Export G54/G55 toolpaths (uses stored G43 H# offsets) or one-time WIPS OTS tool measurement.";
+        " \u00b7 Strategy: " +
+        vpModal.badgeText +
+        " \u00b7 Uses stored G43 H# offsets or one-time WIPS OTS tool measurement.";
     }
     const dialSel = document.getElementById("export-nc-dialect");
     if (dialSel) dialSel.value = DIALECT_LABELS[state.gcodeDialect] ? state.gcodeDialect : "haas_ngc";
@@ -14884,6 +14987,12 @@
     const options = opts || {};
     const curUnits = normalizeDisplayUnits(options.units || state.displayUnits || "inch");
     state.displayUnits = curUnits;
+    if (options.policy === "matched" || options.policy === "optimal_chipload") {
+      state.speedPolicy = options.policy;
+    }
+    if (options.aggr !== undefined && options.aggr !== null && Number.isFinite(Number(options.aggr))) {
+      state.aggressiveness = Math.max(0.4, Math.min(1.8, Number(options.aggr)));
+    }
     const isIn = curUnits === "inch";
 
     if (!caseData) {
@@ -14905,8 +15014,31 @@
       return;
     }
 
+    if (caseData.stock_material_id) {
+      state.stockMaterialId = String(caseData.stock_material_id);
+    }
+    const caseMachEarly =
+      caseData.machine_config ||
+      (caseData.setup_sheet && caseData.setup_sheet.machine) ||
+      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      null;
+    if (caseMachEarly && typeof caseMachEarly === "object") {
+      hydrateMachineStateFromConfig(caseMachEarly);
+    }
+    try {
+      evaluateCaseVariantsUnderActivePolicy(caseData);
+    } catch (_err) {
+      // Partial mock cases in unit tests may omit segment arrays or tool geometry
+    }
+
     const variants = Array.isArray(caseData.variants) ? caseData.variants : [];
-    const variant = variants.find((v) => v && v.variant_id === "chipload_ste") || variants[0] || {};
+    const reqVid = String(options.variantId || "").trim();
+    const variant =
+      (reqVid && variants.find((v) => v && (v.id === reqVid || v.variant_id === reqVid))) ||
+      variants.find((v) => v && (v.id === "chipload_ste" || v.variant_id === "chipload_ste")) ||
+      variants.find((v) => v && (v.id === "ste_adam" || v.variant_id === "ste_adam")) ||
+      variants[0] ||
+      {};
     const sheet = resolveCaseSetupSheet(caseData, variant);
     const pkg = sheet.probe_package || {};
     const stockInfo = resolveCaseStockInfo(caseData, variant);
@@ -14917,17 +15049,10 @@
     state.currentVariant = variant;
     state.operations = derivedOps;
     state.gcodeProgramCache = null;
-    if (caseData.stock_material_id || sheet.stock_material_id) {
-      state.stockMaterialId = String(caseData.stock_material_id || sheet.stock_material_id);
+    if (sheet.stock_material_id) {
+      state.stockMaterialId = String(sheet.stock_material_id);
     }
-    const caseMach =
-      caseData.machine_config ||
-      (caseData.setup_sheet && caseData.setup_sheet.machine) ||
-      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
-      null;
-    if (caseMach && typeof caseMach === "object") {
-      hydrateMachineStateFromConfig(caseMach);
-    }
+    const vp = formatVariantPolicySummary(variant, state.speedPolicy, state.aggressiveness);
     const rawPartId = String(
       options.ownerPartId || caseData.source_owner_case_id || sheet.part_id || caseData.case_id || ""
     );
@@ -14953,7 +15078,32 @@
     };
 
     const partTitle = String(sheet.part_title || sheet.part_id || rawPartId || "Machined Part");
-    document.title = partTitle + " \u2014 Setup Sheet | DiffCAM";
+    document.title = partTitle + " \u2014 Setup Sheet (" + vp.variantTitle + ") | DiffCAM";
+
+    const rerenderWithUrl = (nextOpts) => {
+      const nUnits = normalizeDisplayUnits((nextOpts && nextOpts.units) || curUnits);
+      const nVid = (nextOpts && nextOpts.variantId !== undefined) ? nextOpts.variantId : vp.variantId;
+      const nPol = (nextOpts && nextOpts.policy !== undefined) ? nextOpts.policy : vp.policyId;
+      const nAggr = (nextOpts && nextOpts.aggr !== undefined) ? nextOpts.aggr : state.aggressiveness;
+      if (typeof window !== "undefined" && window.history && window.history.replaceState && rawPartId) {
+        const nextUrl = buildSetupSheetUrl(window.location.pathname || "/", rawPartId, {
+          units: nUnits,
+          fixture: isSoftJawFixture ? "soft_jaws" : "part",
+          variant: nVid,
+          policy: nPol,
+          aggr: nAggr,
+        });
+        window.history.replaceState(null, "", nextUrl);
+      }
+      renderStandaloneSetupSheetPage(caseData, {
+        ownerPartId: rawPartId,
+        units: nUnits,
+        fixture: isSoftJawFixture ? "soft_jaws" : "part",
+        variantId: nVid,
+        policy: nPol,
+        aggr: nAggr,
+      });
+    };
 
     const btnUnitIn = el("button", {
       type: "button",
@@ -14965,22 +15115,44 @@
       className: !isIn ? "btn btn-tiny btn-active" : "btn btn-tiny",
       text: "mm (G21)",
     });
-    const switchUnits = (nextU) => {
-      if (typeof window !== "undefined" && window.history && window.history.replaceState && rawPartId) {
-        const nextUrl = buildSetupSheetUrl(window.location.pathname || "/", rawPartId, {
-          units: nextU,
-          fixture: isSoftJawFixture ? "soft_jaws" : "part",
-        });
-        window.history.replaceState(null, "", nextUrl);
-      }
-      renderStandaloneSetupSheetPage(caseData, {
-        ownerPartId: rawPartId,
-        units: nextU,
-        fixture: isSoftJawFixture ? "soft_jaws" : "part",
-      });
-    };
-    btnUnitIn.addEventListener("click", () => switchUnits("inch"));
-    btnUnitMm.addEventListener("click", () => switchUnits("mm"));
+    btnUnitIn.addEventListener("click", () => rerenderWithUrl({ units: "inch" }));
+    btnUnitMm.addEventListener("click", () => rerenderWithUrl({ units: "mm" }));
+
+    let variantSel = null;
+    if (variants.length > 1) {
+      variantSel = el(
+        "select",
+        {
+          id: "standalone-variant-select",
+          className: "standalone-select",
+          "aria-label": "Toolpath Strategy",
+          title: "Switch toolpath strategy for setup sheet and .nc export",
+        },
+        variants.map((v) => {
+          const vid = String((v && (v.id || v.variant_id)) || "");
+          const vInfo = formatVariantPolicySummary(v, vp.policyId, state.aggressiveness);
+          return el("option", { value: vid, text: vInfo.variantTitle });
+        })
+      );
+      variantSel.value = vp.variantId;
+      variantSel.addEventListener("change", () => rerenderWithUrl({ variantId: variantSel.value }));
+    }
+
+    const policySel = el(
+      "select",
+      {
+        id: "standalone-policy-select",
+        className: "standalone-select",
+        "aria-label": "Speed Policy",
+        title: "Switch feed/speed policy for setup sheet and .nc export",
+      },
+      [
+        el("option", { value: "matched", text: "Same Speed" }),
+        el("option", { value: "optimal_chipload", text: "Optimal Chipload" }),
+      ]
+    );
+    policySel.value = vp.policyId;
+    policySel.addEventListener("change", () => rerenderWithUrl({ policy: policySel.value }));
 
     const copyLinkBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Copy Share Link" });
     copyLinkBtn.addEventListener("click", async () => {
@@ -15030,16 +15202,20 @@
     });
     dlNcStandaloneBtn.addEventListener("click", () => openExportNcModal("all"));
 
+    const leftToolbarGroup = [
+      el("a", {
+        href: buildPartUrl("/", "", rawPartId),
+        className: "btn btn-tiny",
+        text: "\u2190 Open 3D Simulator",
+      }),
+      btnUnitIn,
+      btnUnitMm,
+    ];
+    if (variantSel) leftToolbarGroup.push(variantSel);
+    leftToolbarGroup.push(policySel);
+
     const toolbar = el("div", { className: "standalone-sheet-toolbar no-print" }, [
-      el("div", { className: "standalone-sheet-toolbar-group" }, [
-        el("a", {
-          href: buildPartUrl("/", "", rawPartId),
-          className: "btn btn-tiny",
-          text: "\u2190 Open 3D Simulator",
-        }),
-        btnUnitIn,
-        btnUnitMm,
-      ]),
+      el("div", { className: "standalone-sheet-toolbar-group" }, leftToolbarGroup),
       el("div", { className: "standalone-sheet-toolbar-group" }, [
         copyLinkBtn,
         copyMdBtn,
@@ -15062,6 +15238,8 @@
             className: "standalone-sub",
             text:
               String(sheet.program_number || "O0001") +
+              " \u00b7 Strategy: " +
+              vp.badgeText +
               " \u00b7 " +
               String(pkg.package_label || "Haas WIPS-R (Renishaw OMP40-2 + OTS)") +
               (sheet.stock_material_label ? " \u00b7 " + String(sheet.stock_material_label) : ""),
@@ -15077,6 +15255,7 @@
         }),
       ]),
       el("div", { className: "standalone-kv-grid" }, [
+        kvBox("Strategy & Speed Policy", vp.badgeText),
         kvBox("Program / Case ID", String(sheet.program_number || "O0001") + " (" + String(sheet.part_id || rawPartId) + ")"),
         kvBox("Display / G-Code Units", isIn ? "INCH (G20)" : "MM (G21)"),
         kvBox(isSoftJawFixture ? "Soft Jaw Blank" : "Starting Stock Billet", fmtDims(stockInfo.stockDimsMm)),
@@ -15357,6 +15536,9 @@
         await probeInteractiveServer();
         const urlUnits = parseUnitsFromSearch(searchStr);
         const urlFixture = parseFixtureFromSearch(searchStr);
+        const urlVariant = parseVariantFromSearch(searchStr);
+        const urlPolicy = parsePolicyFromSearch(searchStr);
+        const urlAggr = parseAggrFromSearch(searchStr);
         const entry = requestedPartId ? findCaseOptionByPartId(requestedPartId) : null;
         if (!entry || !entry.case_json_url) {
           renderStandaloneSetupSheetPage(null, {
@@ -15384,6 +15566,9 @@
           ownerPartId: requestedPartId,
           units: urlUnits || partData.output_units || partData.preferred_units || "inch",
           fixture: urlFixture,
+          variantId: urlVariant,
+          policy: urlPolicy,
+          aggr: urlAggr,
         });
         return;
       }
@@ -15490,10 +15675,14 @@
       computeReplanProgressState,
       computeSetupWorkholdingMetrics,
       buildFilteredGcodeExport,
+      formatVariantPolicySummary,
       parsePartIdFromSearch,
       parseViewModeFromSearch,
       parseUnitsFromSearch,
       parseFixtureFromSearch,
+      parseVariantFromSearch,
+      parsePolicyFromSearch,
+      parseAggrFromSearch,
       buildPartUrl,
       buildSetupSheetUrl,
       buildSetupSheetDiagramSvg,

@@ -645,7 +645,16 @@ assert.strictEqual(expBoth.ok, true);
 assert(expBoth.text.includes("G54") && expBoth.text.includes("G55") && expBoth.text.includes("M00"));
 const expG54 = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "g54", probeToolNumber: 10 });
 assert.strictEqual(expG54.ok, true);
-assert(expG54.filename.endsWith("_g54_in.nc"));
+assert(expG54.filename.endsWith("_diffcam_same-speed_g54_in.nc"), expG54.filename);
+const expNaiveOpt = app.buildFilteredGcodeExport(
+  dualCase,
+  Object.assign({}, variant, { id: "nominal_cam", label: "Nominal CAM" }),
+  "haas_ngc",
+  "mm",
+  { scope: "all", speedPolicy: "optimal_chipload", aggressiveness: 1.2, probeToolNumber: 10 }
+);
+assert.strictEqual(expNaiveOpt.ok, true);
+assert(expNaiveOpt.filename.endsWith("_naive_opt-chipload-120pct_mm.nc"), expNaiveOpt.filename);
 assert(expG54.text.includes("G54") && !expG54.text.includes("G55") && !expG54.text.includes("M00"));
 const expG55 = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "g55", probeToolNumber: 10 });
 assert.strictEqual(expG55.ok, true);
@@ -780,6 +789,22 @@ assert.strictEqual(
   app.buildSetupSheetUrl("/", "custom-bolttool-a78b37__softjaws", { units: "mm", fixture: "soft_jaws" }),
   "/?part=custom-bolttool-a78b37&view=setup-sheet&units=mm&fixture=soft_jaws"
 );
+assert.strictEqual(
+  app.buildSetupSheetUrl("/", "titan-1m", { units: "inch", variant: "chipload_ste", policy: "optimal_chipload", aggr: 1.25 }),
+  "/?part=titan-1m&view=setup-sheet&units=inch&variant=chipload_ste&policy=optimal_chipload&aggr=1.25"
+);
+assert.strictEqual(app.parseVariantFromSearch("?part=titan-1m&variant=nominal_cam"), "nominal_cam");
+assert.strictEqual(app.parseVariantFromSearch("?part=titan-1m&variant=../bad"), "");
+assert.strictEqual(app.parsePolicyFromSearch("?policy=optimal_chipload"), "optimal_chipload");
+assert.strictEqual(app.parsePolicyFromSearch("?policy=matched"), "matched");
+assert.strictEqual(app.parsePolicyFromSearch("?policy=invalid"), "");
+assert.strictEqual(app.parseAggrFromSearch("?aggr=1.25"), 1.25);
+assert.strictEqual(app.parseAggrFromSearch("?aggr=9.9"), 1.8);
+assert.strictEqual(app.parseAggrFromSearch(""), null);
+const vpDiffSame = app.formatVariantPolicySummary({ id: "chipload_ste" }, "matched", 1.0);
+assert.strictEqual(vpDiffSame.variantSlug, "diffcam");
+assert.strictEqual(vpDiffSame.policySlug, "same-speed");
+assert.strictEqual(vpDiffSame.badgeText, "DiffCAM (Optimal Chipload) \u00b7 Same Speed (100%)");
 assert.strictEqual(app.buildSetupSheetUrl("/", "../etc/passwd", { units: "inch" }), "/");
 const latestMatch = app.findLatestToolpathedCaseForExample(
   "bolttool",
@@ -844,8 +869,9 @@ global.document = {
   createTextNode: (t) => ({ text: String(t), children: [] }),
   getElementById: (id) => (id === "standalone-setup-sheet" ? standaloneRoot : null),
 };
+const naiveVariant = Object.assign({}, variant, { id: "nominal_cam", label: "Nominal CAM" });
 try {
-  app.renderStandaloneSetupSheetPage(Object.assign({}, dualCase, { variants: [variant] }), {
+  app.renderStandaloneSetupSheetPage(Object.assign({}, dualCase, { variants: [naiveVariant, variant] }), {
     ownerPartId: "unit-dual-op",
     units: "inch",
   });
@@ -863,6 +889,27 @@ try {
     true,
     "Standalone setup sheet must include Download .nc button at top"
   );
+  const collectText = (n) => {
+    if (!n) return "";
+    let out = String(n.textContent || n.text || "");
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) out += " " + collectText(c);
+    }
+    return out;
+  };
+  const defText = collectText(standaloneRoot);
+  assert(defText.includes("DiffCAM (Optimal Chipload) \u00b7 Same Speed (100%)"), defText.slice(0, 300));
+  assert(hasNodeId(standaloneRoot, "standalone-variant-select"));
+  assert(hasNodeId(standaloneRoot, "standalone-policy-select"));
+
+  app.renderStandaloneSetupSheetPage(Object.assign({}, dualCase, { variants: [naiveVariant, variant] }), {
+    ownerPartId: "unit-dual-op",
+    units: "mm",
+    variantId: "nominal_cam",
+    policy: "optimal_chipload",
+  });
+  const naiveText = collectText(standaloneRoot);
+  assert(naiveText.includes("Naive (Nominal CAM) \u00b7 Optimal Chipload (100%)"), naiveText.slice(0, 300));
 } finally {
   delete global.document;
 }
