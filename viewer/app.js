@@ -9704,100 +9704,6 @@
     );
   }
 
-  function renderInspectorTab() {
-    const container = document.getElementById("tab-content");
-    container.replaceChildren();
-    if (!state.currentCase || !state.manifest) return;
-
-    if (state.activeTab === "gcode") {
-      renderGcodeTab(container);
-      return;
-    }
-
-    if (state.activeTab === "tools") {
-      renderToolCribTab(container);
-      return;
-    }
-
-    if (state.activeTab === "chipload") {
-      const u = normalizeDisplayUnits(state.displayUnits);
-      const isInch = u === "inch";
-      const policyLabel =
-        state.speedPolicy === "matched"
-          ? "Fair Same-Speed (" +
-            (state.baselinePhysics ? formatFeedShort(state.baselinePhysics.feed_mm_s, u) : "—") +
-            ")"
-          : "Optimal Chipload (" + Math.round(state.aggressiveness * 100) + "% Aggr)";
-      container.appendChild(
-        el("div", {
-          className: "section-heading",
-          text: state.currentCase.case_id + " — Live Comparison: " + policyLabel,
-        })
-      );
-
-      const sbsSpec = findSideBySideVariants(state.currentCase);
-      const naiveT = Number(sbsSpec[0].variant.metrics.cycle_time_s || 1.0);
-      const liveRows = sbsSpec.map((item, idx) => {
-        const v = item.variant;
-        const es = v.plan.engagement_summary || {};
-        const dur = Number(v.metrics.cycle_time_s || 0.0);
-        const gain = idx === 0 ? 0.0 : ((naiveT - dur) / Math.max(naiveT, 1e-6)) * 100.0;
-        const meanHexMm = Number(es.mean_hex_mm || 0);
-        return {
-          raw: v,
-          cells: [
-            item.title.replace(/^\d+\.\s*/, ""),
-            dur.toFixed(2) + "s" + (idx === 0 ? "" : " (" + (gain >= 0 ? "-" : "+") + Math.abs(gain).toFixed(1) + "%)"),
-            Number(es.engaged_time_s || 0).toFixed(1) + " / " + Number(es.air_cut_time_s || 0).toFixed(1) + "s",
-            (isInch ? meanHexMm / INCH_MM : meanHexMm).toFixed(4),
-            el("span", {
-              className: Number(es.optimal_hex_pct || 0) >= 65.0 ? "badge-pass" : "badge-warn",
-              text: Number(es.optimal_hex_pct || 0).toFixed(0) + "%",
-            }),
-            formatLength(v.plan.max_xy_shift_mm || 0, u, 2, 4),
-          ],
-        };
-      });
-      container.appendChild(
-        buildTable(
-          ["Approach", "Cycle (Δ)", "Eng / Air", isInch ? "h_ex (IPT)" : "h_ex (mm)", "Opt%", "ΔXY"],
-          liveRows,
-          (r) => state.currentVariant && r.raw.id === state.currentVariant.id
-        )
-      );
-
-      const agg = state.manifest.chipload_summary || [];
-      if (agg.length > 0) {
-        container.appendChild(
-          el("div", {
-            className: "section-heading",
-            text: "8-Test-Part Benchmark — Matched Speed vs. Optimal Chipload (6061-T6)",
-          })
-        );
-        const aggRows = agg.map((r) => {
-          const mTime = r.mean_matched_cycle_time_s !== undefined ? Number(r.mean_matched_cycle_time_s).toFixed(1) + "s" : "—";
-          return {
-            raw: r,
-            cells: [
-              r.method,
-              mTime,
-              Number(r.mean_cycle_time_s).toFixed(1) + "s (-" + Number(r.mean_gain_pct).toFixed(1) + "%)",
-              Number(r.mean_air_cut_time_s).toFixed(1) + "s",
-              Number(r.mean_optimal_hex_pct).toFixed(1) + "%",
-            ],
-          };
-        });
-        container.appendChild(
-          buildTable(
-            ["Method", "Same-Spd", "Opt-Chip", "Air G1", "Opt h_ex"],
-            aggRows,
-            (r) => state.currentVariant && r.raw.method.indexOf("DiffCAM-Chipload") >= 0 && state.currentVariant.id === "chipload_ste"
-          )
-        );
-      }
-      return;
-    }
-
   // --- 2-Panel Shop Setup Sheet SVG Diagram (Top XY Table + Front XZ Elevation) ---
   function buildSetupSheetDiagramSvg(sheet, setupObj) {
     const u = normalizeDisplayUnits(state.displayUnits);
@@ -10184,6 +10090,100 @@
 
     return svgEl("svg", { viewBox: "0 0 540 202", class: "setup-svg", role: "img", "aria-label": "Part and OMP40-2 probe setup diagram" }, nodes);
   }
+
+  function renderInspectorTab() {
+    const container = document.getElementById("tab-content");
+    container.replaceChildren();
+    if (!state.currentCase || !state.manifest) return;
+
+    if (state.activeTab === "gcode") {
+      renderGcodeTab(container);
+      return;
+    }
+
+    if (state.activeTab === "tools") {
+      renderToolCribTab(container);
+      return;
+    }
+
+    if (state.activeTab === "chipload") {
+      const u = normalizeDisplayUnits(state.displayUnits);
+      const isInch = u === "inch";
+      const policyLabel =
+        state.speedPolicy === "matched"
+          ? "Fair Same-Speed (" +
+            (state.baselinePhysics ? formatFeedShort(state.baselinePhysics.feed_mm_s, u) : "—") +
+            ")"
+          : "Optimal Chipload (" + Math.round(state.aggressiveness * 100) + "% Aggr)";
+      container.appendChild(
+        el("div", {
+          className: "section-heading",
+          text: state.currentCase.case_id + " — Live Comparison: " + policyLabel,
+        })
+      );
+
+      const sbsSpec = findSideBySideVariants(state.currentCase);
+      const naiveT = Number(sbsSpec[0].variant.metrics.cycle_time_s || 1.0);
+      const liveRows = sbsSpec.map((item, idx) => {
+        const v = item.variant;
+        const es = v.plan.engagement_summary || {};
+        const dur = Number(v.metrics.cycle_time_s || 0.0);
+        const gain = idx === 0 ? 0.0 : ((naiveT - dur) / Math.max(naiveT, 1e-6)) * 100.0;
+        const meanHexMm = Number(es.mean_hex_mm || 0);
+        return {
+          raw: v,
+          cells: [
+            item.title.replace(/^\d+\.\s*/, ""),
+            dur.toFixed(2) + "s" + (idx === 0 ? "" : " (" + (gain >= 0 ? "-" : "+") + Math.abs(gain).toFixed(1) + "%)"),
+            Number(es.engaged_time_s || 0).toFixed(1) + " / " + Number(es.air_cut_time_s || 0).toFixed(1) + "s",
+            (isInch ? meanHexMm / INCH_MM : meanHexMm).toFixed(4),
+            el("span", {
+              className: Number(es.optimal_hex_pct || 0) >= 65.0 ? "badge-pass" : "badge-warn",
+              text: Number(es.optimal_hex_pct || 0).toFixed(0) + "%",
+            }),
+            formatLength(v.plan.max_xy_shift_mm || 0, u, 2, 4),
+          ],
+        };
+      });
+      container.appendChild(
+        buildTable(
+          ["Approach", "Cycle (Δ)", "Eng / Air", isInch ? "h_ex (IPT)" : "h_ex (mm)", "Opt%", "ΔXY"],
+          liveRows,
+          (r) => state.currentVariant && r.raw.id === state.currentVariant.id
+        )
+      );
+
+      const agg = state.manifest.chipload_summary || [];
+      if (agg.length > 0) {
+        container.appendChild(
+          el("div", {
+            className: "section-heading",
+            text: "8-Test-Part Benchmark — Matched Speed vs. Optimal Chipload (6061-T6)",
+          })
+        );
+        const aggRows = agg.map((r) => {
+          const mTime = r.mean_matched_cycle_time_s !== undefined ? Number(r.mean_matched_cycle_time_s).toFixed(1) + "s" : "—";
+          return {
+            raw: r,
+            cells: [
+              r.method,
+              mTime,
+              Number(r.mean_cycle_time_s).toFixed(1) + "s (-" + Number(r.mean_gain_pct).toFixed(1) + "%)",
+              Number(r.mean_air_cut_time_s).toFixed(1) + "s",
+              Number(r.mean_optimal_hex_pct).toFixed(1) + "%",
+            ],
+          };
+        });
+        container.appendChild(
+          buildTable(
+            ["Method", "Same-Spd", "Opt-Chip", "Air G1", "Opt h_ex"],
+            aggRows,
+            (r) => state.currentVariant && r.raw.method.indexOf("DiffCAM-Chipload") >= 0 && state.currentVariant.id === "chipload_ste"
+          )
+        );
+      }
+      return;
+    }
 
   function renderSetupSheetAndToolsSection(container) {
     const sheet = resolveCaseSetupSheet(state.currentCase, state.currentVariant);
@@ -15440,6 +15440,8 @@
       parseFixtureFromSearch,
       buildPartUrl,
       buildSetupSheetUrl,
+      buildSetupSheetDiagramSvg,
+      renderStandaloneSetupSheetPage,
       findLatestToolpathedCaseForExample,
       validateStockAgainstMinMm,
       getEffectiveToolFlutes,

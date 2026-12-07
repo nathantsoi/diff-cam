@@ -797,6 +797,65 @@ const manifestFallback = app.findLatestToolpathedCaseForExample(
   []
 );
 assert.strictEqual(manifestFallback && manifestFallback.case_id, "titan-1m");
+
+// 17. End-to-end renderStandaloneSetupSheetPage smoke test (must invoke buildSetupSheetDiagramSvg at top scope)
+const makeMockEl = (tag) => {
+  const classes = new Set();
+  const children = [];
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "").toUpperCase(),
+    attrs,
+    children,
+    className: "",
+    textContent: "",
+    disabled: false,
+    classList: {
+      add: (...cs) => cs.forEach((c) => classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {
+        if (force === undefined ? !classes.has(c) : Boolean(force)) classes.add(c);
+        else classes.delete(c);
+      },
+    },
+    setAttribute: (k, v) => { attrs[k] = v; },
+    addEventListener: () => {},
+    appendChild: (c) => { if (c) children.push(c); return c; },
+    replaceChildren: (...cs) => {
+      children.length = 0;
+      for (const c of cs) {
+        if (c) children.push(c);
+      }
+    },
+  };
+  return node;
+};
+const standaloneRoot = makeMockEl("main");
+standaloneRoot.classList.add("hidden");
+const mockBody = makeMockEl("body");
+global.document = {
+  body: mockBody,
+  title: "",
+  createElement: (tag) => makeMockEl(tag),
+  createElementNS: (_ns, tag) => makeMockEl(tag),
+  createTextNode: (t) => ({ text: String(t), children: [] }),
+  getElementById: (id) => (id === "standalone-setup-sheet" ? standaloneRoot : null),
+};
+try {
+  app.renderStandaloneSetupSheetPage(Object.assign({}, dualCase, { variants: [variant] }), {
+    ownerPartId: "unit-dual-op",
+    units: "inch",
+  });
+  assert.strictEqual(mockBody.classList.contains("setup-sheet-standalone"), true);
+  assert.strictEqual(standaloneRoot.classList.contains("hidden"), false);
+  assert(standaloneRoot.children.length >= 3, "Standalone setup sheet should render toolbar, summary & setup cards");
+  const hasSvg = (n) =>
+    Boolean(n && (n.tagName === "SVG" || (Array.isArray(n.children) && n.children.some(hasSvg))));
+  assert.strictEqual(hasSvg(standaloneRoot), true, "Standalone setup sheet must include rendered setup SVG");
+} finally {
+  delete global.document;
+}
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],
