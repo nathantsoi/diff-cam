@@ -126,6 +126,9 @@ from cam.tool_library import (
     CatalogToolRecord,
     HolderSpec,
     StandardToolLibrary,
+    normalize_holder_taper,
+    normalize_tool_flute_overrides,
+    normalize_tool_geometry_overrides,
     tool_record_to_viewer_dict,
 )
 
@@ -1971,6 +1974,7 @@ def _plan_arbitrary_cad_operations(
     enable_chamfer: bool,
     enable_threading: bool,
     drill_tolerance_mm: Optional[float] = None,
+    holder_taper: str = "CAT40",
     warnings_out: List[str],
 ) -> List[PlannedOperationSpec]:
     """Multi-tool, crib-constrained, Op1/Op2 task planner for arbitrary STEP/STL CAD."""
@@ -2001,13 +2005,14 @@ def _plan_arbitrary_cad_operations(
             next_tnum += 1
         else:
             tnum = tool_num_map[rec.tool_id]
-        hld = library.select_holder_for_tool(rec, taper="BT30")
+        hld = library.select_holder_for_tool(rec, taper=holder_taper)
         asm = rec.to_tool_assembly(tnum, holder=hld)
-        req_stick = (
-            max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
-            if rec.entity_type == "probe"
-            else max(float(asm.holder_bottom_mm), min_shop_stickout)
-        )
+        if rec.entity_type == "probe":
+            req_stick = max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
+        elif rec.tool_id in library.custom_stickout_tool_ids:
+            req_stick = float(asm.holder_bottom_mm)
+        else:
+            req_stick = max(float(asm.holder_bottom_mm), min_shop_stickout)
         asm = dataclasses.replace(
             asm,
             holder_bottom_mm=req_stick,
@@ -2786,6 +2791,9 @@ def plan_tamp_operations(
     atc_swap_time_s: float = 6.0,
     unit_system: Optional[str] = None,
     allowed_tool_ids: Optional[Sequence[str]] = None,
+    default_flutes: Optional[int] = None,
+    tool_flute_overrides: Optional[Mapping[str, Any]] = None,
+    tool_geometry_overrides: Optional[Mapping[str, Any]] = None,
     tool_material_override: Optional[str] = None,
     setup_mode: str = "auto",
     enable_probing: bool = True,
@@ -2798,8 +2806,20 @@ def plan_tamp_operations(
     warnings_out: Optional[List[str]] = None,
 ) -> List[PlannedOperationSpec]:
     """Task-level search selecting tools, operation sequence, and physics speeds/feeds."""
-    if unit_system is not None or allowed_tool_ids is not None:
-        library = library.subset(unit_system=unit_system, allowed_tool_ids=allowed_tool_ids)
+    if (
+        unit_system is not None
+        or allowed_tool_ids is not None
+        or default_flutes is not None
+        or tool_flute_overrides is not None
+        or tool_geometry_overrides is not None
+    ):
+        library = library.subset(
+            unit_system=unit_system,
+            allowed_tool_ids=allowed_tool_ids,
+            default_flutes=default_flutes,
+            tool_flute_overrides=tool_flute_overrides,
+            tool_geometry_overrides=tool_geometry_overrides,
+        )
 
     eff_probing = (
         probing_config
@@ -2814,6 +2834,7 @@ def plan_tamp_operations(
         )
     )
 
+    eff_taper = normalize_holder_taper(machine_profile.spindle_taper if machine_profile is not None else "CT40")
     use_arbitrary = (
         features.is_step_cad
         or features.has_cad_brep_features
@@ -2839,6 +2860,7 @@ def plan_tamp_operations(
             enable_chamfer=enable_chamfer,
             enable_threading=enable_threading,
             drill_tolerance_mm=drill_tolerance_mm,
+            holder_taper=eff_taper,
             warnings_out=w_list,
         )
 
@@ -2859,13 +2881,14 @@ def plan_tamp_operations(
                     cand_t += 1
                 tool_num_map[rec.tool_id] = cand_t
             tnum = tool_num_map[rec.tool_id]
-        hld = library.select_holder_for_tool(rec, taper="BT30")
+        hld = library.select_holder_for_tool(rec, taper=eff_taper)
         asm = rec.to_tool_assembly(tnum, holder=hld)
-        req_stick = (
-            max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
-            if rec.entity_type == "probe"
-            else max(float(asm.holder_bottom_mm), min_shop_stickout)
-        )
+        if rec.entity_type == "probe":
+            req_stick = max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
+        elif rec.tool_id in library.custom_stickout_tool_ids:
+            req_stick = float(asm.holder_bottom_mm)
+        else:
+            req_stick = max(float(asm.holder_bottom_mm), min_shop_stickout)
         asm = dataclasses.replace(asm, holder_bottom_mm=req_stick)
         return tnum, hld, asm
 
@@ -3543,7 +3566,10 @@ def _serialize_multitool_variant_for_viewer(
             if engaged:
                 total_eng_t += dur
                 total_rem_v += rem_v
-                ap_est = float(np.percentile(dz[dz > 1e-5], 80))
+                dz_pos = dz[dz > 1e-5]
+                if dz_pos.size == 0:
+                    dz_pos = dz[dz > 0.0]
+                ap_est = float(np.percentile(dz_pos, 80)) if dz_pos.size > 0 else 0.0
                 len_xy = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
                 if len_xy > 0.15:
                     ae_est = min(diam, rem_v / max(ap_est * len_xy, 1e-6))
@@ -3936,6 +3962,126 @@ def _post_seq_all_dialects(
             "setup_flip_lines": {str(k): int(v) for k, v in prog.setup_flip_lines.items()},
         }
         for dial, prog in posted_map.items()
+    }
+
+
+def preview_cad_part_setup(
+    cad_source: Union[str, Path, bytes],
+    *,
+    filename_hint: str = "",
+    unit_system: Optional[str] = None,
+    stock_material_id: str = "al_6061_t6",
+    tool_material_id: Optional[str] = None,
+    setup_mode: str = "auto",
+    stock_top_margin_mm: float = 1.5,
+    enable_probing: bool = True,
+    probing_profile: str = "haas_wips_r",
+    enable_ots_tool_setter: bool = True,
+    enable_chamfer: bool = True,
+    enable_threading: bool = True,
+    machine_profile: Optional[MachineProfile] = None,
+    default_flutes: Optional[int] = None,
+    tool_flute_overrides: Optional[Mapping[str, Any]] = None,
+    tool_geometry_overrides: Optional[Mapping[str, Any]] = None,
+    library: StandardToolLibrary = DEFAULT_TOOL_LIBRARY,
+) -> Dict[str, Any]:
+    """Fast CAD preview: compute auto/min stock dimensions and TAMP-selected tools before full optimization."""
+    norm_default_flutes, norm_flute_overrides = normalize_tool_flute_overrides(
+        tool_flute_overrides,
+        default_flutes=default_flutes,
+    )
+    norm_geom_overrides = normalize_tool_geometry_overrides(tool_geometry_overrides)
+    unit_filter = unit_system if unit_system in ("inches", "millimeters") else None
+    eff_profile = (
+        machine_profile
+        if machine_profile is not None
+        else resolve_machine_profile(DEFAULT_MACHINE_PROFILE_ID)
+    )
+    eff_mach = eff_profile.to_envelope()
+    features = load_cad_part(
+        cad_source,
+        filename_hint=filename_hint,
+        stock_top_margin_mm=stock_top_margin_mm,
+        force_op2=(setup_mode == "dual_op1_op2"),
+    )
+    part_dims = (
+        round(float(features.part_max_mm[0] - features.part_min_mm[0]), 4),
+        round(float(features.part_max_mm[1] - features.part_min_mm[1]), 4),
+        round(float(features.part_max_mm[2] - features.part_min_mm[2]), 4),
+    )
+    stock_dims = (
+        round(float(features.stock_max_mm[0] - features.stock_min_mm[0]), 4),
+        round(float(features.stock_max_mm[1] - features.stock_min_mm[1]), 4),
+        round(float(features.stock_max_mm[2] - features.stock_min_mm[2]), 4),
+    )
+    auto_dims = (
+        tuple(round(float(d), 4) for d in features.auto_stock_dims_mm)
+        if any(d > 0.0 for d in features.auto_stock_dims_mm)
+        else stock_dims
+    )
+    min_dims = (
+        tuple(round(float(d), 4) for d in features.min_stock_dims_mm)
+        if any(d > 0.0 for d in features.min_stock_dims_mm)
+        else part_dims
+    )
+
+    warnings_list: List[str] = []
+    ops = plan_tamp_operations(
+        features,
+        library=library,
+        stock_material_id=stock_material_id,
+        machine=eff_mach,
+        machine_profile=eff_profile,
+        atc_swap_time_s=float(eff_profile.tool_change_time_s),
+        unit_system=unit_filter,
+        allowed_tool_ids=None,
+        default_flutes=norm_default_flutes,
+        tool_flute_overrides=norm_flute_overrides or None,
+        tool_geometry_overrides=norm_geom_overrides or None,
+        tool_material_override=tool_material_id,
+        setup_mode=setup_mode,
+        enable_probing=enable_probing,
+        probing_profile=probing_profile,
+        enable_ots_tool_setter=enable_ots_tool_setter,
+        enable_chamfer=enable_chamfer,
+        enable_threading=enable_threading,
+        warnings_out=warnings_list,
+    )
+
+    used_tool_ids: List[str] = []
+    used_tools_by_id: Dict[str, Dict[str, Any]] = {}
+    for op in ops:
+        trec = op.tool_record
+        if trec.entity_type == "probe" or op.op_kind == "wips_probe":
+            continue
+        tid = str(trec.tool_id)
+        if tid not in used_tools_by_id:
+            used_tool_ids.append(tid)
+            used_tools_by_id[tid] = {
+                "tool_id": tid,
+                "nominal_label": str(trec.nominal_label),
+                "entity_type": str(trec.entity_type),
+                "diameter_mm": round(float(trec.diameter_mm), 4),
+                "flutes": int(trec.flutes),
+                "flute_length_mm": round(float(trec.flute_length_mm), 3),
+                "stickout_mm": round(float(trec.stickout_mm), 3),
+                "unit_system": str(trec.unit_system),
+                "op_kinds": [str(op.op_kind)],
+            }
+        elif str(op.op_kind) not in used_tools_by_id[tid]["op_kinds"]:
+            used_tools_by_id[tid]["op_kinds"].append(str(op.op_kind))
+
+    return {
+        "ok": True,
+        "part_dims_mm": list(part_dims),
+        "auto_stock_dims_mm": list(auto_dims),
+        "min_stock_dims_mm": list(min_dims),
+        "stock_top_margin_mm": round(float(stock_top_margin_mm), 3),
+        "has_op2_flip": bool(features.requires_op2_flip or any(op.setup_index >= 2 for op in ops)),
+        "used_tool_ids": used_tool_ids,
+        "used_tools": [used_tools_by_id[tid] for tid in used_tool_ids],
+        "op_count": len(ops),
+        "warnings": warnings_list,
     }
 
 
@@ -4543,6 +4689,9 @@ def plan_and_execute_soft_jaw_fixture(
     library: StandardToolLibrary = DEFAULT_TOOL_LIBRARY,
     unit_system: Optional[str] = None,
     allowed_tool_ids: Optional[Sequence[str]] = None,
+    default_flutes: Optional[int] = None,
+    tool_flute_overrides: Optional[Mapping[str, Any]] = None,
+    tool_geometry_overrides: Optional[Mapping[str, Any]] = None,
     tool_material_id: Optional[str] = None,
     atc_swap_time_s: Optional[float] = None,
     opt_iters_per_op: int = 25,
@@ -4556,8 +4705,20 @@ def plan_and_execute_soft_jaw_fixture(
     """Synthesize and execute companion G56 6061-T6 soft-jaw machining for a flipped Op2 part."""
     t0 = time.perf_counter()
     active_lib = (
-        library.subset(unit_system=unit_system, allowed_tool_ids=allowed_tool_ids)
-        if (unit_system is not None or allowed_tool_ids is not None)
+        library.subset(
+            unit_system=unit_system,
+            allowed_tool_ids=allowed_tool_ids,
+            default_flutes=default_flutes,
+            tool_flute_overrides=tool_flute_overrides,
+            tool_geometry_overrides=tool_geometry_overrides,
+        )
+        if (
+            unit_system is not None
+            or allowed_tool_ids is not None
+            or default_flutes is not None
+            or tool_flute_overrides is not None
+            or tool_geometry_overrides is not None
+        )
         else library
     )
     primary_dialect = normalize_multi_dialect(controller_dialect)
@@ -4696,13 +4857,16 @@ def plan_and_execute_soft_jaw_fixture(
             next_tnum += 1
         else:
             tnum = tool_num_map[rec.tool_id]
-        hld = active_lib.select_holder_for_tool(rec, taper="BT30")
-        asm = rec.to_tool_assembly(tnum, holder=hld)
-        req_stick = (
-            max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
-            if rec.entity_type == "probe"
-            else max(float(asm.holder_bottom_mm), min_stick)
+        hld = active_lib.select_holder_for_tool(
+            rec, taper=normalize_holder_taper(eff_profile.spindle_taper)
         )
+        asm = rec.to_tool_assembly(tnum, holder=hld)
+        if rec.entity_type == "probe":
+            req_stick = max(float(asm.holder_bottom_mm), float(eff_probing.spindle_probe.stylus_length_mm))
+        elif rec.tool_id in active_lib.custom_stickout_tool_ids:
+            req_stick = float(asm.holder_bottom_mm)
+        else:
+            req_stick = max(float(asm.holder_bottom_mm), min_stick)
         return tnum, hld, dataclasses.replace(asm, holder_bottom_mm=req_stick)
 
     ops: List[PlannedOperationSpec] = []
@@ -5319,6 +5483,9 @@ def execute_tamp_pipeline(
     filename_hint: str = "",
     unit_system: Optional[str] = None,
     allowed_tool_ids: Optional[Sequence[str]] = None,
+    default_flutes: Optional[int] = None,
+    tool_flute_overrides: Optional[Mapping[str, Any]] = None,
+    tool_geometry_overrides: Optional[Mapping[str, Any]] = None,
     tool_material_id: Optional[str] = None,
     setup_mode: str = "auto",
     controller_dialect: str = "haas_ngc",
@@ -5338,6 +5505,11 @@ def execute_tamp_pipeline(
     """End-to-end STEP/STL CAD -> 6-axis B-Rep recognition -> Crib TAMP -> Persistent-IPW DiffCAM -> 6-dialect G-code."""
     t0 = time.perf_counter()
     warnings_list: List[str] = []
+    norm_default_flutes, norm_flute_overrides = normalize_tool_flute_overrides(
+        tool_flute_overrides,
+        default_flutes=default_flutes,
+    )
+    norm_geom_overrides = normalize_tool_geometry_overrides(tool_geometry_overrides)
     unit_filter = unit_system if unit_system in ("inches", "millimeters") else None
     primary_dialect = normalize_multi_dialect(controller_dialect)
     if machine_profile is not None:
@@ -5387,6 +5559,9 @@ def execute_tamp_pipeline(
         atc_swap_time_s=eff_atc_swap_s,
         unit_system=unit_filter,
         allowed_tool_ids=allowed_tool_ids,
+        default_flutes=norm_default_flutes,
+        tool_flute_overrides=norm_flute_overrides or None,
+        tool_geometry_overrides=norm_geom_overrides or None,
         tool_material_override=tool_material_id,
         setup_mode=setup_mode,
         enable_probing=eff_probing.enabled,
@@ -5465,8 +5640,20 @@ def execute_tamp_pipeline(
 
     # Build masked drillable hole cylinders so 2.5D milling & contour finishing never bore holes that twist drills cut
     active_sub_lib = (
-        library.subset(unit_system=unit_filter, allowed_tool_ids=allowed_tool_ids)
-        if (unit_filter is not None or allowed_tool_ids is not None)
+        library.subset(
+            unit_system=unit_filter,
+            allowed_tool_ids=allowed_tool_ids,
+            default_flutes=norm_default_flutes,
+            tool_flute_overrides=norm_flute_overrides or None,
+            tool_geometry_overrides=norm_geom_overrides or None,
+        )
+        if (
+            unit_filter is not None
+            or allowed_tool_ids is not None
+            or norm_default_flutes is not None
+            or norm_flute_overrides
+            or norm_geom_overrides
+        )
         else library
     )
     avail_drills = [t for t in active_sub_lib.tools if t.entity_type == "drill"]
@@ -6240,6 +6427,9 @@ def execute_tamp_pipeline(
             library=library,
             unit_system=unit_filter,
             allowed_tool_ids=allowed_tool_ids,
+            default_flutes=norm_default_flutes,
+            tool_flute_overrides=norm_flute_overrides or None,
+            tool_geometry_overrides=norm_geom_overrides or None,
             tool_material_id=tool_material_id,
             atc_swap_time_s=eff_atc_swap_s,
             opt_iters_per_op=opt_iters_per_op,
@@ -6327,6 +6517,9 @@ def execute_tamp_pipeline(
             "unit_system": unit_system or "both",
             "crib_mode": "selected_crib" if allowed_tool_ids is not None else "full_unit_library",
             "allowed_tool_ids": list(allowed_tool_ids) if allowed_tool_ids is not None else None,
+            "default_flutes": norm_default_flutes,
+            "tool_flute_overrides": dict(norm_flute_overrides),
+            "tool_geometry_overrides": {tid: dict(spec) for tid, spec in norm_geom_overrides.items()},
             "setup_mode": setup_mode,
             "probing_profile": eff_probing.profile_id,
             "enable_probing": bool(eff_probing.enabled),

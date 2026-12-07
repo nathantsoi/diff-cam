@@ -996,6 +996,59 @@ def make_probing_config(
     )
 
 
+_STANDARD_INCH_PARALLELS: Tuple[Tuple[str, float], ...] = (
+    ('1/2"', 0.500 * INCH_MM),
+    ('5/8"', 0.625 * INCH_MM),
+    ('3/4"', 0.750 * INCH_MM),
+    ('7/8"', 0.875 * INCH_MM),
+    ('1"', 1.000 * INCH_MM),
+    ('1-1/8"', 1.125 * INCH_MM),
+    ('1-1/4"', 1.250 * INCH_MM),
+    ('1-3/8"', 1.375 * INCH_MM),
+    ('1-1/2"', 1.500 * INCH_MM),
+    ('1-5/8"', 1.625 * INCH_MM),
+)
+_STANDARD_MM_PARALLELS: Tuple[float, ...] = (
+    14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0, 36.0, 38.0, 40.0, 42.0,
+)
+
+
+def recommend_standard_parallel(
+    target_parallel_mm: float,
+    jaw_height_mm: float,
+    stock_height_mm: float,
+) -> Dict[str, Any]:
+    """Select the tallest standard inch and metric parallels that preserve safe vise grip bite."""
+    jaw_h = max(10.0, float(jaw_height_mm))
+    stock_h = max(1.0, float(stock_height_mm))
+    target_h = max(6.0, float(target_parallel_mm))
+    min_grip_mm = 1.27  # >= 0.050 in minimum vise bite
+
+    def _pick(candidates: Sequence[Tuple[str, float]]) -> Tuple[str, float]:
+        safe = [c for c in candidates if c[1] <= target_h + 0.05 and (jaw_h - c[1]) >= min_grip_mm - 1e-6]
+        if safe:
+            return safe[-1]
+        under_jaw = [c for c in candidates if (jaw_h - c[1]) >= min_grip_mm - 1e-6]
+        if under_jaw:
+            return min(under_jaw, key=lambda c: abs(c[1] - target_h))
+        return candidates[0]
+
+    in_label, in_mm = _pick(_STANDARD_INCH_PARALLELS)
+    mm_label, mm_val = _pick([(f"{int(v)} mm", float(v)) for v in _STANDARD_MM_PARALLELS])
+    grip_in_mm = max(0.0, jaw_h - in_mm)
+    grip_mm_val = max(0.0, jaw_h - mm_val)
+    return {
+        "recommended_parallel_in_label": in_label,
+        "recommended_parallel_in_mm": round(in_mm, 3),
+        "recommended_parallel_grip_in_mm": round(grip_in_mm, 3),
+        "recommended_parallel_stickout_in_mm": round(max(0.0, stock_h - grip_in_mm), 3),
+        "recommended_parallel_mm_label": mm_label,
+        "recommended_parallel_mm": round(mm_val, 3),
+        "recommended_parallel_grip_mm": round(grip_mm_val, 3),
+        "recommended_parallel_stickout_mm": round(max(0.0, stock_h - grip_mm_val), 3),
+    }
+
+
 def build_setup_sheet(
     *,
     part_id: str,
@@ -1081,6 +1134,13 @@ def build_setup_sheet(
         ),
     ]
 
+    jaw_height_s1 = float(s1_wh.get("jaw_height_mm", workholding.get("jaw_height_mm", 44.45)))
+    grip_z_s1 = float(s1_wh.get("grip_z_mm", 2.0))
+    parallel_h_s1 = float(s1_wh.get("parallel_height_mm", max(6.0, jaw_height_s1 - grip_z_s1)))
+    stock_above_vise_s1 = max(0.0, float(stock_max_mm[2]) - jaw_top_s1)
+    part_above_vise_s1 = max(0.0, float(part_max_mm[2]) - jaw_top_s1)
+    par_rec_s1 = recommend_standard_parallel(parallel_h_s1, jaw_height_s1, lz)
+
     setups_out: List[Dict[str, Any]] = [
         {
             "setup_index": 1,
@@ -1089,13 +1149,17 @@ def build_setup_sheet(
             "title": "Setup 1 (G54) — Raw Billet Clamping & OMP40-2 Pre-Start Position",
             "vise_configuration": str(
                 s1_wh.get("label")
-                or f"Kurt DX6 Hardened Jaws + {float(s1_wh.get('parallel_height_mm', 42.45)):.2f} mm Parallels"
+                or f"Kurt DX6 Hardened Jaws + {parallel_h_s1:.2f} mm Parallels"
             ),
             "clamping_axis": clamp_axis,
             "jaw_opening_mm": round(float(s1_wh.get("jaw_opening_mm", ly if clamp_axis == "Y" else lx)), 2),
-            "grip_z_mm": round(float(s1_wh.get("grip_z_mm", 2.0)), 2),
-            "parallel_height_mm": round(float(s1_wh.get("parallel_height_mm", 42.45)), 2),
+            "jaw_height_mm": round(jaw_height_s1, 3),
+            "grip_z_mm": round(grip_z_s1, 2),
+            "parallel_height_mm": round(parallel_h_s1, 2),
             "jaw_top_z_mm": round(jaw_top_s1, 3),
+            "stock_above_vise_mm": round(stock_above_vise_s1, 3),
+            "part_above_vise_mm": round(part_above_vise_s1, 3),
+            **par_rec_s1,
             "fixed_jaw_reference": fixed_jaw_desc,
             "wcs_datum_description": "Top-Center of Raw Stock Billet (X = 0.000, Y = 0.000, Z = 0.000 at unmachined top face)",
             "probe_start_xyz_mm": [cx, cy, round(float(sp.pre_position_z_mm), 2)],
@@ -1148,9 +1212,12 @@ def build_setup_sheet(
                 ),
                 "clamping_axis": clamp_axis,
                 "jaw_opening_mm": round(float(s2_wh.get("jaw_opening_mm", py if clamp_axis == "Y" else px)), 2),
+                "jaw_height_mm": round(float(s2_wh.get("jaw_height_mm", workholding.get("jaw_height_mm", 44.45))), 3),
                 "grip_z_mm": round(float(s2_wh.get("grip_z_mm", 4.0)), 2),
                 "seat_z_mm": round(float(s2_wh.get("seat_z_mm", -6.0)), 2),
                 "jaw_top_z_mm": round(jaw_top_s2, 3),
+                "stock_above_vise_mm": round(max(0.0, float(stock_max_mm[2]) - jaw_top_s2), 3),
+                "part_above_vise_mm": round(max(0.0, float(part_max_mm[2]) - jaw_top_s2), 3),
                 "fixed_jaw_reference": "Contoured G55 6061-T6 Soft Jaws — flip part 180° around X-axis (Y -> -Y, Z -> -Z) so carrier hat faces +Z.",
                 "wcs_datum_description": "Top-Center of Flipped Carrier Hat / Part in G55 Soft Jaws (X = 0.000, Y = 0.000, Z = 0.000 at flipped top)",
                 "probe_start_xyz_mm": [cx, cy, round(float(sp.pre_position_z_mm), 2)],
@@ -1265,10 +1332,14 @@ def _build_tools_schedule(
         d_mm = float(tdict.get("diameter_mm", 2.0 * float(tdict.get("cutter_radius_mm", 3.0))))
         stick_mm = float(tdict.get("stickout_mm", tdict.get("holder_bottom_mm", 30.0)))
         flute_len_mm = float(tdict.get("flute_length_mm", 0.5 * stick_mm))
-        flutes = int(tdict.get("flutes", 1 if str(tdict.get("entity_type")) == "probe" else 3))
+        flutes = int(tdict.get("flutes", 1 if str(tdict.get("entity_type")) == "probe" else 2))
         etype = str(tdict.get("entity_type") or ("probe" if tn == sp.tool_number else "flat end mill"))
         lbl = str(tdict.get("nominal_label") or tdict.get("label") or f"Tool T{tn}")
-        hld_lbl = str(tdict.get("holder_description") or tdict.get("holder_id") or "BT30 / CAT40 Collet")
+        holder_taper = str(tdict.get("holder_taper") or "CAT40")
+        hld_lbl = str(tdict.get("holder_description") or tdict.get("holder_id") or f"{holder_taper} Collet")
+        shank_d_mm = float(tdict.get("shank_diameter_mm", d_mm))
+        oal_mm = max(float(tdict.get("overall_length_mm", stick_mm + 28.0)), stick_mm)
+        exposed_shank_mm = max(0.0, stick_mm - flute_len_mm)
 
         ts_in = ToolSettingInput(
             tool_number=tn,
@@ -1294,8 +1365,18 @@ def _build_tools_schedule(
                 "diameter_in": round(d_mm / INCH_MM, 4),
                 "flutes": flutes,
                 "flute_length_mm": round(flute_len_mm, 2),
+                "flute_length_in": round(flute_len_mm / INCH_MM, 3),
+                "exposed_shank_mm": round(exposed_shank_mm, 2),
+                "exposed_shank_in": round(exposed_shank_mm / INCH_MM, 3),
                 "stickout_mm": round(stick_mm, 2),
                 "stickout_in": round(stick_mm / INCH_MM, 3),
+                "shank_diameter_mm": round(shank_d_mm, 3),
+                "shank_diameter_in": round(shank_d_mm / INCH_MM, 4),
+                "overall_length_mm": round(oal_mm, 2),
+                "overall_length_in": round(oal_mm / INCH_MM, 3),
+                "corner_radius_mm": round(float(tdict.get("corner_radius_mm", 0.0)), 3),
+                "tip_angle_deg": round(float(tdict.get("tip_angle_deg", 0.0)), 1),
+                "holder_taper": holder_taper,
                 "holder_label": hld_lbl,
                 "ots_mode": ots_mode_id,
                 "ots_mode_label": ots_mode_lbl,

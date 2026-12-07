@@ -74,8 +74,13 @@ from cam.tamp_planner import (
     export_tamp_result_to_viewer_bundle,
     inspect_unmatched_cad_drills,
     load_stl_mesh,
+    preview_cad_part_setup,
 )
-from cam.tool_library import DEFAULT_TOOL_LIBRARY
+from cam.tool_library import (
+    DEFAULT_TOOL_LIBRARY,
+    normalize_tool_flute_overrides,
+    normalize_tool_geometry_overrides,
+)
 from verification.simulator_export import safe_resolve_under
 
 LOGGER = logging.getLogger("diffcam.simulator_http")
@@ -854,6 +859,25 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             return None
         return req_data
 
+    def _parse_flute_config(
+        self, srv: SimulatorHTTPServer, req_data: Dict[str, Any]
+    ) -> Optional[Tuple[Optional[int], Dict[str, int], Dict[str, Dict[str, float]]]]:
+        """Parse and validate optional ``default_flutes``, ``tool_flute_overrides``, and ``tool_geometry_overrides`` fields."""
+        try:
+            norm_default, norm_overrides = normalize_tool_flute_overrides(
+                req_data.get("tool_flute_overrides"),
+                default_flutes=req_data.get("default_flutes"),
+                valid_tool_ids=srv.valid_tool_ids,
+            )
+            norm_geom = normalize_tool_geometry_overrides(
+                req_data.get("tool_geometry_overrides"),
+                valid_tool_ids=srv.valid_tool_ids,
+            )
+            return norm_default, norm_overrides, norm_geom
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return None
+
     def _handle_machine_part_post(self) -> None:
         srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
         req_data = self._read_authenticated_json_post(
@@ -902,6 +926,11 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "None of the selected tool IDs belong to the catalog."})
                 return
             allowed_tool_ids = validated_ids
+
+        flute_cfg = self._parse_flute_config(srv, req_data)
+        if flute_cfg is None:
+            return
+        req_default_flutes, req_flute_overrides, req_geom_overrides = flute_cfg
 
         setup_mode = str(req_data.get("setup_mode") or "auto").strip().lower()
         if setup_mode not in ALLOWED_SETUP_MODES:
@@ -1137,6 +1166,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 filename_hint=fname_hint,
                 unit_system=None if unit_sys == "both" else unit_sys,
                 allowed_tool_ids=allowed_tool_ids,
+                default_flutes=req_default_flutes,
+                tool_flute_overrides=req_flute_overrides or None,
+                tool_geometry_overrides=req_geom_overrides or None,
                 tool_material_id=tool_mat,
                 setup_mode=setup_mode,
                 controller_dialect=dialect,
@@ -1187,6 +1219,133 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 "warnings": res.warnings,
             },
         )
+
+    def _handle_preview_part_post(self) -> None:
+        srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
+        req_data = self._read_authenticated_json_post(
+            srv,
+            max_body_bytes=MAX_JSON_BODY_BYTES,
+            rate_limiter=srv.compute_rate_limiter,
+            rate_limit_msg="Preview rate limit exceeded. Please wait briefly before retrying.",
+            too_large_msg="Uploaded CAD payload exceeds maximum allowed size (15 MB).",
+        )
+        if req_data is None:
+            return
+
+        source_mode = str(req_data.get("source_mode") or "").strip().lower()
+        if source_mode not in ("upload", "example", "replan_case"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported source_mode."})
+            return
+
+        unit_sys = str(req_data.get("unit_system") or "inches").strip().lower()
+        if unit_sys not in ("inches", "millimeters", "both"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported unit_system."})
+            return
+
+        setup_mode = str(req_data.get("setup_mode") or "auto").strip().lower()
+        if setup_mode not in ("auto", "single_op1", "dual_op1_op2"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported setup_mode."})
+            return
+
+        stock_mat = str(req_data.get("stock_material_id") or "al_6061_t6").strip()
+        if stock_mat not in STOCK_MATERIALS:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported stock_material_id."})
+            return
+
+        tool_mat = str(req_data.get("tool_material_id") or "carbide_coated").strip()
+        if tool_mat not in TOOL_MATERIALS:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported tool_material_id."})
+            return
+
+        probing_profile = str(req_data.get("probing_profile") or "haas_wips_r").strip().lower()
+        if probing_profile not in PROBING_DRIVERS:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported probing_profile."})
+            return
+
+        raw_machine_profile_id = req_data.get("machine_profile_id")
+        if raw_machine_profile_id is not None and raw_machine_profile_id != "":
+            if not isinstance(raw_machine_profile_id, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported machine_profile_id."})
+                return
+            machine_profile_id_clean = raw_machine_profile_id.strip().lower()
+            if machine_profile_id_clean not in MACHINE_PRESETS and machine_profile_id_clean != "custom":
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported machine_profile_id."})
+                return
+        else:
+            machine_profile_id_clean = DEFAULT_MACHINE_PROFILE_ID
+
+        raw_machine_config = req_data.get("machine_config")
+        if raw_machine_config is not None and not isinstance(raw_machine_config, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "machine_config must be a JSON object."})
+            return
+        try:
+            resolved_machine = resolve_machine_profile(machine_profile_id_clean, raw_machine_config)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        raw_top_margin = req_data.get("stock_top_margin_mm")
+        stock_top_margin_mm = 1.5
+        if raw_top_margin is not None and raw_top_margin != "":
+            if isinstance(raw_top_margin, bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_top_margin_mm must be a finite number."})
+                return
+            try:
+                stock_top_margin_mm = float(raw_top_margin)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "stock_top_margin_mm must be a finite number."})
+                return
+            if not math.isfinite(stock_top_margin_mm) or stock_top_margin_mm < 0.0 or stock_top_margin_mm > MAX_STOCK_TOP_MARGIN_MM:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"stock_top_margin_mm must be between 0 and {MAX_STOCK_TOP_MARGIN_MM:g} mm."})
+                return
+
+        if source_mode == "upload":
+            cad_path, fname_hint, src_cad_id, err_st, err_msg = self._save_uploaded_cad_to_quarantine(srv, req_data)
+        else:
+            cad_path, fname_hint, src_cad_id, err_st, err_msg = self._resolve_replan_or_example_cad(srv, source_mode, req_data)
+        if err_st is not None or cad_path is None:
+            self._send_json(err_st or HTTPStatus.BAD_REQUEST, {"error": err_msg or "Invalid CAD source."})
+            return
+
+        if source_mode == "upload":
+            with srv.state_lock:
+                srv.cad_registry[src_cad_id] = (cad_path, fname_hint)
+
+        flute_cfg = self._parse_flute_config(srv, req_data)
+        if flute_cfg is None:
+            return
+        req_default_flutes, req_flute_overrides, req_geom_overrides = flute_cfg
+
+        try:
+            preview = preview_cad_part_setup(
+                cad_path,
+                filename_hint=fname_hint,
+                unit_system=None if unit_sys == "both" else unit_sys,
+                stock_material_id=stock_mat,
+                tool_material_id=tool_mat,
+                setup_mode=setup_mode,
+                stock_top_margin_mm=stock_top_margin_mm,
+                enable_probing=bool(req_data.get("enable_probing", True)),
+                probing_profile=probing_profile,
+                enable_ots_tool_setter=bool(req_data.get("enable_ots", True)),
+                enable_chamfer=bool(req_data.get("enable_chamfer", True)),
+                enable_threading=bool(req_data.get("enable_threading", True)),
+                machine_profile=resolved_machine,
+                default_flutes=req_default_flutes,
+                tool_flute_overrides=req_flute_overrides or None,
+                tool_geometry_overrides=req_geom_overrides or None,
+            )
+        except Exception as exc:
+            LOGGER.error("CAD preview failed for %s: %s", fname_hint, type(exc).__name__)
+            self._send_json(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                {"error": "Unable to inspect CAD geometry for auto stock and tool preview."},
+            )
+            return
+
+        preview["source_cad_id"] = src_cad_id
+        preview["filename"] = fname_hint
+        self._send_json(HTTPStatus.OK, preview)
 
     @staticmethod
     def _unlink_matching_files(dir_path: Path, name_re: re.Pattern[str]) -> None:
@@ -1357,7 +1516,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
 
     def _allowed_methods_for_current_path(self) -> str:
         segments, err = self._clean_path_segments(self.path)
-        if err is None and segments in (["api", "machine-part"], ["api", "delete-part"]):
+        if err is None and segments in (["api", "machine-part"], ["api", "preview-part"], ["api", "delete-part"]):
             return "POST"
         return "GET, HEAD"
 
@@ -1374,6 +1533,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             return
         if segments == ["api", "machine-part"]:
             self._handle_machine_part_post()
+            return
+        if segments == ["api", "preview-part"]:
+            self._handle_preview_part_post()
             return
         if segments == ["api", "delete-part"]:
             self._handle_delete_part_post()

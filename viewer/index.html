@@ -7,7 +7,7 @@
   <title>DiffCAM Manufacture Simulator — Fair Speed, Feeds &amp; Speeds Chipload &amp; Side-by-Side</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body>
+<body class="part-picker-landing">
   <header class="topbar">
     <div class="brand">
       <span class="brand-badge">MIT</span>
@@ -26,6 +26,7 @@
       <div class="field-group" role="group" aria-label="CAD upload and machining planner">
         <span class="field-label">Arbitrary CAD CAM</span>
         <div class="segmented-group">
+          <button type="button" id="btn-new-part" class="btn" title="Return to part picker / upload a new CAD part">&larr; New Part</button>
           <button type="button" id="btn-open-upload" class="btn btn-primary">+ Upload / Machine CAD</button>
           <button type="button" id="btn-replan-current" class="btn btn-accent hidden" title="Re-plan current part with selected Tool Crib and Machining Options">Re-Plan w/ Crib</button>
           <button type="button" id="btn-delete-current" class="btn btn-danger hidden" title="Delete this uploaded part and its generated toolpaths">Delete Part</button>
@@ -58,7 +59,7 @@
         <div class="download-group">
           <a id="dl-rustcnc" class="btn btn-accent" href="#" download="part.rustcnc">RustCNC (.rustcnc)</a>
           <a id="dl-camotics" class="btn btn-secondary" href="#" download="part.camotics">CAMotics (.camotics)</a>
-          <a id="dl-nc" class="btn btn-secondary" href="#" download="part.nc">G-Code (.nc)</a>
+          <button type="button" id="dl-nc" class="btn btn-secondary" title="Export G-code (.nc) for G54, G55, Both, or individual toolpaths">Export G-Code (.nc)&hellip;</button>
           <a id="dl-softjaws-nc" class="btn btn-secondary hidden" href="#" download="softjaws_g56.nc" title="Download companion G56 6061-T6 soft-jaw fixture G-code (.nc)">Soft Jaws G56 (.nc)</a>
         </div>
       </div>
@@ -354,7 +355,7 @@
         <div id="uploaded-parts-box" class="uploaded-parts-box hidden" role="region" aria-label="Previously uploaded parts">
           <div class="uploaded-parts-header">
             <span class="field-label">Previously Uploaded Parts (<span id="uploaded-parts-count">0</span>)</span>
-            <span class="uploaded-parts-sub">Load into viewport or permanently delete from server</span>
+            <span class="uploaded-parts-sub">Load into setup form to review/edit, or permanently delete from server</span>
           </div>
           <div id="uploaded-parts-list" class="uploaded-parts-list"></div>
         </div>
@@ -495,15 +496,13 @@
         <div class="modal-stock-box">
           <div class="modal-stock-header">
             <span class="field-label">Workpiece Stock Size (<span id="mach-stock-unit-label">mm</span>)</span>
-            <div class="unit-toggle" role="group" aria-label="Stock sizing mode">
-              <button id="mach-stock-mode-auto" type="button" class="btn-compact active">Auto</button>
-              <button id="mach-stock-mode-custom" type="button" class="btn-compact">Custom</button>
-            </div>
-            <button id="btn-seed-modal-stock" type="button" class="btn-compact btn-subtle" title="Prefill custom fields with currently loaded part stock">Use Current</button>
+            <span id="mach-stock-mode-badge" class="stock-mode-badge">Auto</span>
+            <button id="btn-mach-stock-reset" type="button" class="btn-compact btn-subtle hidden" title="Reset stock dimensions back to computed auto billet">Reset to Auto</button>
           </div>
           <div id="mach-stock-auto-note" class="modal-stock-sub">
-            Automatically sizes a tight machinable billet around the CAD bounding box (+1.5 mm top facing allowance).
+            Select or upload a CAD part to compute tight auto billet dimensions (editable below to override with a larger custom stock).
           </div>
+          <div id="mach-stock-min-note" class="modal-stock-min hidden"></div>
           <div id="mach-stock-custom-fields" class="modal-stock-grid hidden">
             <label class="field-group" for="mach-stock-x">
               <span class="field-label">Stock X (<span class="mach-stock-u">mm</span>)</span>
@@ -518,10 +517,11 @@
               <input id="mach-stock-z" class="select-input" type="number" step="any" min="0.01" placeholder="e.g. 25.4" />
             </label>
             <label class="field-group" for="mach-stock-top-z">
-              <span class="field-label">Top Face Margin (<span class="mach-stock-u">mm</span>)</span>
+              <span class="field-label" title="Distance from raw stock top (Z = 0) down to the finished part top in -Z (faced off in Op1)">Part Offset -Z (<span class="mach-stock-u">mm</span>)</span>
               <input id="mach-stock-top-z" class="select-input" type="number" step="any" min="0" value="1.5" />
             </label>
           </div>
+          <div id="mach-stock-error" class="status-banner status-banner-error hidden" role="alert" aria-live="assertive"></div>
         </div>
 
         <div class="modal-checks-row">
@@ -601,6 +601,146 @@
       <div class="modal-footer">
         <button type="button" id="btn-cancel-delete-part" class="btn">Cancel</button>
         <button type="button" id="btn-execute-delete-part" class="btn btn-danger-solid">Delete Part</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="export-nc-modal" class="modal-backdrop modal-backdrop-elevated hidden" role="dialog" aria-modal="true" aria-labelledby="export-nc-title">
+    <div class="modal-card export-nc-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="export-nc-title" class="modal-title">Export CNC G-Code (.nc)</h2>
+          <p id="export-nc-subtitle" class="modal-subtitle">Export the full program, a single setup (G54 or G55), or individual toolpaths.</p>
+        </div>
+        <button type="button" id="btn-close-export-nc" class="btn btn-tiny" aria-label="Close G-code export dialog">&#10005;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <span class="field-label">Export Scope</span>
+          <div id="export-nc-scope-group" class="segmented-group" role="group" aria-label="G-code export scope">
+            <button type="button" id="btn-export-scope-all" class="btn btn-active">Both (G54 + G55)</button>
+            <button type="button" id="btn-export-scope-g54" class="btn">Setup 1 (G54)</button>
+            <button type="button" id="btn-export-scope-g55" class="btn">Setup 2 (G55)</button>
+            <button type="button" id="btn-export-scope-custom" class="btn">Individual Toolpaths</button>
+            <button type="button" id="btn-export-scope-ots" class="btn">WIPS Tool Measure (OTS)</button>
+          </div>
+        </div>
+
+        <div class="export-nc-controls-row">
+          <label class="field-group" for="export-nc-dialect">
+            <span class="field-label">Controller Dialect</span>
+            <select id="export-nc-dialect" class="select-input">
+              <option value="haas_ngc">Haas NGC (.nc)</option>
+              <option value="fanuc">FANUC 0i / 30i / 31i (.nc)</option>
+              <option value="robodrill">FANUC Robodrill (.nc)</option>
+              <option value="makino">Makino Pro 5 / 6 (.nc)</option>
+              <option value="mazak">Mazak Smooth EIA/ISO (.eia)</option>
+              <option value="rs274">RS-274 / LinuxCNC / Mach3 (.nc)</option>
+            </select>
+          </label>
+          <label class="field-group" for="export-nc-units">
+            <span class="field-label">Output Units</span>
+            <select id="export-nc-units" class="select-input">
+              <option value="inch">Inch (G20)</option>
+              <option value="mm">Millimeters (G21)</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="export-nc-ops-panel" class="export-nc-ops-panel hidden">
+          <div class="export-nc-ops-header">
+            <span class="field-label">Select Toolpaths to Include</span>
+            <div class="export-nc-ops-quick">
+              <button type="button" id="btn-export-ops-all" class="btn btn-tiny">All</button>
+              <button type="button" id="btn-export-ops-none" class="btn btn-tiny">Clear</button>
+              <button type="button" id="btn-export-ops-g54" class="btn btn-tiny">G54 Only</button>
+              <button type="button" id="btn-export-ops-g55" class="btn btn-tiny">G55 Only</button>
+            </div>
+          </div>
+          <div id="export-nc-ops-list" class="export-nc-ops-list" role="group" aria-label="Individual toolpath selection"></div>
+          <label class="toggle-pill export-nc-probe-toggle">
+            <input type="checkbox" id="chk-export-include-probe" />
+            <span>Auto-prepend WCS Probe if no probe op is selected</span>
+          </label>
+        </div>
+
+        <div id="export-nc-ots-panel" class="export-nc-ots-panel hidden">
+          <div class="export-nc-ops-header">
+            <span class="field-label">Select Cutting Tools to Measure (One-Time OTS)</span>
+            <div class="export-nc-ops-quick">
+              <button type="button" id="btn-export-ots-all" class="btn btn-tiny">All Tools</button>
+              <button type="button" id="btn-export-ots-none" class="btn btn-tiny">Clear</button>
+            </div>
+          </div>
+          <div id="export-nc-ots-list" class="export-nc-ops-list" role="group" aria-label="Cutting tools to measure on WIPS OTS"></div>
+          <p class="export-nc-ots-note">
+            Measures tool length (H#) and rotating cutter diameter (D#) once using the Haas WIPS / Renishaw OTS tool setter. Your G54/G55 part machining .nc program calls G43 H# so those stored tool offsets are used automatically without re-measuring tools.
+          </p>
+        </div>
+
+        <div id="export-nc-summary" class="export-nc-summary"></div>
+        <div id="export-nc-error" class="status-banner status-banner-error hidden" role="alert" aria-live="assertive"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-export-nc" class="btn">Cancel</button>
+        <button type="button" id="btn-confirm-export-nc" class="btn btn-primary">Download .nc</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="crib-picker-modal" class="modal-backdrop modal-backdrop-elevated hidden" role="dialog" aria-modal="true" aria-labelledby="crib-modal-title">
+    <div class="modal-card crib-picker-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="crib-modal-title" class="modal-title">Configure Tool Crib</h2>
+          <p id="crib-modal-subtitle" class="modal-subtitle">Starting with tools used by the active CAD part; check or add tools from the library.</p>
+        </div>
+        <button type="button" id="btn-close-crib-modal" class="btn btn-tiny" aria-label="Close tool crib dialog">&#10005;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="crib-picker-presets">
+          <button type="button" id="btn-crib-modal-used" class="btn btn-tiny btn-accent">Used by Part</button>
+          <button type="button" id="btn-crib-modal-starter" class="btn btn-tiny">Starter 10T</button>
+          <button type="button" id="btn-crib-modal-all" class="btn btn-tiny">All in Unit</button>
+          <button type="button" id="btn-crib-modal-none" class="btn btn-tiny">Clear</button>
+        </div>
+
+        <div class="crib-picker-flutes-bar">
+          <span class="field-label">Flutes:</span>
+          <select id="crib-modal-flutes" class="tool-flute-select" aria-label="Flute count for bulk assignment">
+            <option value="1">1 FL</option>
+            <option value="2" selected="selected">2 FL</option>
+            <option value="3">3 FL</option>
+            <option value="4">4 FL</option>
+            <option value="5">5 FL</option>
+            <option value="6">6 FL</option>
+            <option value="8">8 FL</option>
+          </select>
+          <button type="button" id="btn-crib-modal-flutes-used" class="btn btn-tiny">Set Used on Part</button>
+          <button type="button" id="btn-crib-modal-flutes-checked" class="btn btn-tiny">Set Checked</button>
+          <button type="button" id="btn-crib-modal-flutes-all" class="btn btn-tiny">Set All Tools</button>
+        </div>
+
+        <div class="crib-picker-filters">
+          <input type="search" id="crib-modal-search" class="text-input" placeholder="Search tools (e.g. 1/4, flat, drill, #7, chamfer)..." aria-label="Search tool crib" />
+          <select id="crib-modal-cat" class="select-input" aria-label="Filter tool category">
+            <option value="all">All Categories</option>
+            <option value="endmill">End Mills</option>
+            <option value="holemaking">Drills &amp; Spot</option>
+            <option value="specialty">Face / Chamfer / Ball</option>
+            <option value="thread">Thread Mills</option>
+          </select>
+        </div>
+
+        <div id="crib-modal-list" class="crib-picker-list" role="group" aria-label="Selectable tools in crib"></div>
+      </div>
+
+      <div class="modal-footer">
+        <span id="crib-modal-count" class="crib-picker-count">0 tools selected</span>
+        <button type="button" id="btn-done-crib-modal" class="btn btn-primary">Done</button>
       </div>
     </div>
   </div>

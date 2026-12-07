@@ -431,9 +431,38 @@ assert.strictEqual(sheet.setups[1].work_offset, "G55");
 assert(sheet.setups[0].side_touch_z_mm - sheet.setups[0].jaw_top_z_mm >= 1.27);
 assert(sheet.setups[1].side_touch_z_mm - sheet.setups[1].jaw_top_z_mm >= 1.27);
 assert.strictEqual(sheet.tools_schedule[0].tool_number, 99);
-const md = app.formatSetupSheetMarkdown(sheet);
+const sheetWithCutting = app.resolveCaseSetupSheet(
+  Object.assign({}, dualCase, {
+    machine_config: { spindle_taper: "CT40", probe_tool_number: 10 },
+    tools_table: {
+      "1": {
+        tool_number: 1,
+        tool_id: "test_em_1_4",
+        entity_type: "flat end mill",
+        diameter_mm: 6.35,
+        flutes: 3,
+        flute_length_mm: 19.05,
+        stickout_mm: 32.0,
+        shank_diameter_mm: 6.35,
+        overall_length_mm: 63.5,
+        nominal_label: "1/4 in 3FL Carbide End Mill",
+      },
+    },
+  }),
+  variant
+);
+const cuttingSched = sheetWithCutting.tools_schedule.find((t) => Number(t.tool_number) === 1);
+assert(cuttingSched, "Cutting tool entry must exist in tools_schedule");
+assert.strictEqual(cuttingSched.flutes, 3);
+assert.strictEqual(cuttingSched.flute_length_mm, 19.05);
+assert.strictEqual(cuttingSched.exposed_shank_mm, 12.95);
+assert.strictEqual(cuttingSched.shank_diameter_mm, 6.35);
+assert.strictEqual(cuttingSched.overall_length_mm, 63.5);
+assert(String(cuttingSched.holder_label || "").includes("CAT40"), "Default CT40 holder fallback must report CAT40");
+const md = app.formatSetupSheetMarkdown(sheetWithCutting);
 assert(md.includes("OMP40-2") && md.includes("G54") && md.includes("G55") && md.includes("OTS"));
-const mdIn = app.formatSetupSheetMarkdown(sheet, "inch");
+assert(md.includes("3FL") && md.includes("LOC ") && md.includes("Exposed Shaft ") && md.includes("OAL ") && md.includes("CAT40"));
+const mdIn = app.formatSetupSheetMarkdown(sheetWithCutting, "inch");
 assert(mdIn.includes("G20 INCH") && mdIn.includes(" in") && !mdIn.includes("100.0 × 50.0"));
 
 // 4. GUI mm <-> inch formatting helpers & client-side G20 vs G21 multi-dialect G-code synthesis
@@ -598,6 +627,146 @@ assert.strictEqual(app.computeReplanProgressState(15000, false).stageIndex, 2);
 const finalProg = app.computeReplanProgressState(18000, true);
 assert.strictEqual(finalProg.stageIndex, 3);
 assert.strictEqual(finalProg.elapsedText, "18.0s");
+
+// 9. Workholding clamping face height, stock stickout above vise, and standard parallel recommendation
+const whm = app.computeSetupWorkholdingMetrics(
+  { stock_dims_mm: [44.0, 33.0, 12.5] },
+  { setup_index: 1, jaw_height_mm: 44.45, grip_z_mm: 2.0, parallel_height_mm: 42.45, jaw_top_z_mm: -10.5 }
+);
+assert.strictEqual(whm.jawHeightMm, 44.45);
+assert.strictEqual(whm.stockAboveViseMm, 10.5);
+assert.strictEqual(whm.recInLabel, '1-5/8"');
+assert.strictEqual(whm.recMmLabel, "42 mm");
+assert(md.includes("Clamping Face (Jaw Height)") && md.includes("Stock Top Above Vise Top") && md.includes("Recommended Parallels"));
+
+// 10. Filtered G-code export by G54, G55, Both, or individual toolpath
+const expBoth = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "all", probeToolNumber: 10 });
+assert.strictEqual(expBoth.ok, true);
+assert(expBoth.text.includes("G54") && expBoth.text.includes("G55") && expBoth.text.includes("M00"));
+const expG54 = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "g54", probeToolNumber: 10 });
+assert.strictEqual(expG54.ok, true);
+assert(expG54.filename.endsWith("_g54_in.nc"));
+assert(expG54.text.includes("G54") && !expG54.text.includes("G55") && !expG54.text.includes("M00"));
+const expG55 = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "g55", probeToolNumber: 10 });
+assert.strictEqual(expG55.ok, true);
+assert(expG55.filename.endsWith("_g55_in.nc"));
+assert(expG55.text.includes("G55") && !expG55.text.includes("G54") && !expG55.text.includes("M00"));
+const expSingleOp = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", {
+  scope: "custom",
+  selectedOpKeys: ["s1_op3_rough"],
+  includeAutoProbe: false,
+  probeToolNumber: 10,
+});
+assert.strictEqual(expSingleOp.ok, true);
+assert(expSingleOp.filename.includes("s1_op3_rough"));
+assert(expSingleOp.text.includes("T2 M06") && !expSingleOp.text.includes("T1 M06") && !expSingleOp.text.includes("T10 M06"));
+assert.strictEqual(
+  app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "custom", selectedOpKeys: [] }).ok,
+  false
+);
+assert.strictEqual(app.formatTime(0), "0.0s");
+assert.strictEqual(app.formatTime(-3), "0.0s");
+assert.strictEqual(app.formatTime(NaN), "0.0s");
+assert.strictEqual(app.formatTime(12.34), "12.3s");
+assert.strictEqual(app.formatTime(59.96), "1m 00s");
+assert.strictEqual(app.formatTime(60), "1m 00s");
+assert.strictEqual(app.formatTime(125.4), "2m 05s");
+assert.strictEqual(app.formatTime(3661), "1h 01m 01s");
+assert(typeof app.formatTime(expBoth.totalDurationS) === "string" && app.formatTime(expBoth.totalDurationS).length > 0);
+
+// 11. Part-first URL parsing & building (?part=<case_id>)
+assert.strictEqual(app.parsePartIdFromSearch("?part=custom-tool-fc3d04"), "custom-tool-fc3d04");
+assert.strictEqual(app.parsePartIdFromSearch("?part=custom-tool-fc3d04__softjaws"), "custom-tool-fc3d04");
+assert.strictEqual(app.parsePartIdFromSearch("?part=<script>alert(1)</script>"), "");
+assert.strictEqual(app.parsePartIdFromSearch(""), "");
+assert.strictEqual(app.buildPartUrl("/", "", "custom-tool-fc3d04"), "/?part=custom-tool-fc3d04");
+assert.strictEqual(app.buildPartUrl("/", "?part=custom-tool-fc3d04", ""), "/");
+assert.strictEqual(app.buildPartUrl("/", "?foo=1&part=titan-m1", ""), "/?foo=1");
+
+// 12. Minimum stock validation against CAD bounds
+const minReq = [101.6, 50.8, 22.0];
+assert.strictEqual(app.validateStockAgainstMinMm([104.0, 54.0, 23.5], minReq, "inch").ok, true);
+const badX = app.validateStockAgainstMinMm([99.0, 54.0, 23.5], minReq, "inch");
+assert.strictEqual(badX.ok, false);
+assert.strictEqual(badX.axis, "X");
+assert(badX.error.includes("too small"));
+const badY = app.validateStockAgainstMinMm([104.0, 48.0, 23.5], minReq, "mm");
+assert.strictEqual(badY.ok, false);
+assert.strictEqual(badY.axis, "Y");
+const badZ = app.validateStockAgainstMinMm([104.0, 54.0, 19.0], minReq, "mm");
+assert.strictEqual(badZ.ok, false);
+assert.strictEqual(badZ.axis, "Z");
+
+// 13. Configurable tool flute counts & LOC/stickout overrides
+assert.strictEqual(app.getEffectiveToolFlutes({ tool_id: "mill_in_flat_1_2", entity_type: "flat end mill", flutes: 2 }), 2);
+assert.strictEqual(app.getEffectiveToolFlutes({ tool_id: "probe_omp40_2", entity_type: "probe", flutes: 1 }), 1);
+app.setToolFlutesForAll(4);
+assert.strictEqual(app.getEffectiveToolFlutes({ tool_id: "mill_in_flat_1_2", entity_type: "flat end mill" }), 4);
+assert.deepStrictEqual(app.buildFlutePayloadFields(), { default_flutes: 4, tool_flute_overrides: {}, tool_geometry_overrides: {} });
+app.setToolFlutesForSubset(["mill_in_flat_1_8", "mill_in_flat_1_4"], 2);
+assert.strictEqual(app.getEffectiveToolFlutes({ tool_id: "mill_in_flat_1_8", entity_type: "flat end mill" }), 2);
+assert.strictEqual(app.getEffectiveToolFlutes({ tool_id: "mill_in_flat_1_2", entity_type: "flat end mill" }), 4);
+app.setToolFlutesForSingle("mill_in_flat_1_8", 3);
+app.setToolGeometryOverride("mill_in_flat_1_2", { flute_length_mm: 15.875, stickout_mm: 22.0 });
+const gHalf = app.getEffectiveToolGeometry({ tool_id: "mill_in_flat_1_2", entity_type: "flat end mill", flute_length_mm: 28.575, stickout_mm: 33.655 });
+assert.strictEqual(gHalf.flute_length_mm, 15.875);
+assert.strictEqual(gHalf.stickout_mm, 22.0);
+assert.strictEqual(gHalf.exposed_shank_mm, 6.125);
+assert.deepStrictEqual(app.buildFlutePayloadFields(), {
+  default_flutes: 4,
+  tool_flute_overrides: { mill_in_flat_1_8: 3, mill_in_flat_1_4: 2 },
+  tool_geometry_overrides: { mill_in_flat_1_2: { flute_length_mm: 15.875, stickout_mm: 22 } },
+});
+app.clearToolGeometryOverride("mill_in_flat_1_2");
+app.setToolFlutesForAll(2);
+assert.deepStrictEqual(app.buildFlutePayloadFields(), { default_flutes: 2, tool_flute_overrides: {}, tool_geometry_overrides: {} });
+
+// 14. One-time WIPS OTS Tool Measure (.nc) export + default G43 H# usage in G54/G55 machining G-code
+const otsExpCase = Object.assign({}, dualCase, {
+  machine_config: { spindle_taper: "CT40", probe_tool_number: 10 },
+  tools_table: {
+    "1": { tool_number: 1, tool_id: "mill_in_flat_1_2", entity_type: "flat end mill", diameter_mm: 12.7, flutes: 2, flute_length_mm: 19.05, stickout_mm: 25.4, nominal_label: '1/2" Flat End Mill' },
+    "2": { tool_number: 2, tool_id: "mill_in_flat_1_8", entity_type: "flat end mill", diameter_mm: 3.175, flutes: 2, flute_length_mm: 9.525, stickout_mm: 14.0, nominal_label: '1/8" Flat End Mill' },
+  },
+});
+const otsIn = app.buildOtsToolMeasureGcodeExport(otsExpCase, "haas_ngc", "inch", {});
+assert.strictEqual(otsIn.ok, true);
+assert(otsIn.filename.includes("_wips_ots_measure_in.nc"));
+assert.strictEqual(otsIn.toolCount, 2, "Probe must be excluded from OTS tool measure export");
+assert(otsIn.text.includes("G20") && otsIn.text.includes("T1 M06") && otsIn.text.includes("T2 M06"));
+assert(otsIn.text.includes("G65 P9995 A0. B3. C2. T1. E1.000 D0.5000"));
+assert(otsIn.text.includes("G65 P9995 A0. B3. C2. T2. E0.551 D0.1250"));
+const otsFanuc = app.buildOtsToolMeasureGcodeExport(otsExpCase, "fanuc", "mm", { selectedToolNumbers: [1] });
+assert.strictEqual(otsFanuc.ok, true);
+assert.strictEqual(otsFanuc.toolCount, 1);
+assert(otsFanuc.text.includes("G65 P9832") && otsFanuc.text.includes("G65 P9857 B3. T1."));
+// Default G54/G55 machining export calls G43 H# and does NOT re-run P9995 A0. OTS measurement
+assert(expBoth.text.includes("G43 H1") && expBoth.text.includes("G43 H2") && !expBoth.text.includes("G65 P9995 A0."));
+
+// 15. el() boolean disabled handling must set .disabled property and NEVER setAttribute("disabled", "false")
+global.document = {
+  createElement: (tag) => {
+    const attrs = {};
+    return {
+      tagName: tag.toUpperCase(),
+      attrs,
+      disabled: false,
+      setAttribute: (k, v) => { attrs[k] = v; },
+      appendChild: () => {},
+    };
+  },
+  createTextNode: (t) => ({ text: t }),
+};
+try {
+  const btnEnabled = app.el("button", { type: "button", disabled: false, text: "Click Me" });
+  assert.strictEqual(btnEnabled.disabled, false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(btnEnabled.attrs, "disabled"), false);
+  assert.strictEqual(btnEnabled.attrs.type, "button");
+  const btnDisabled = app.el("button", { type: "button", disabled: true });
+  assert.strictEqual(btnDisabled.disabled, true);
+} finally {
+  delete global.document;
+}
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],
@@ -621,8 +790,23 @@ def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
         "replan-progress-elapsed",
         "replan-stage-list",
         "mach-modal-progress",
+        "export-nc-modal",
+        "btn-export-scope-all",
+        "btn-export-scope-g54",
+        "btn-export-scope-g55",
+        "btn-export-scope-custom",
+        "export-nc-ops-list",
+        "btn-confirm-export-nc",
+        "btn-new-part",
+        "crib-picker-modal",
+        "crib-modal-list",
+        "btn-crib-modal-used",
+        "mach-stock-min-note",
+        "mach-stock-error",
     ):
         assert f'id="{required_id}"' in html, f"Missing {required_id} in viewer/index.html"
+    for removed_id in ("picker-existing-box", "picker-case-select", "btn-picker-open-case"):
+        assert f'id="{removed_id}"' not in html, f"Unexpected {removed_id} in viewer/index.html"
     css = (viewer_dir / "styles.css").read_text(encoding="utf-8").lower()
     assert "expression(" not in css
     assert "javascript:" not in css

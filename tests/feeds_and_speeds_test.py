@@ -20,7 +20,7 @@ from cam.feeds_and_speeds import (
     radial_chip_thinning_multiplier,
     resolve_machine_profile,
 )
-from cam.probing import make_probing_config
+from cam.probing import make_probing_config, recommend_standard_parallel
 
 
 def test_worked_baseline_example_parity() -> None:
@@ -277,6 +277,12 @@ def test_machine_profile_presets_validation_and_5000rpm_parity() -> None:
     for bad_prb in (0, 100, True, 1.5):
         with pytest.raises(ValueError):
             make_probing_config(probe_tool_number=bad_prb)  # type: ignore[arg-type]
+
+    par_rec = recommend_standard_parallel(42.45, 44.45, 12.5)
+    assert par_rec["recommended_parallel_in_label"] == '1-5/8"'
+    assert par_rec["recommended_parallel_mm_label"] == "42 mm"
+    assert par_rec["recommended_parallel_grip_in_mm"] == pytest.approx(44.45 - 1.625 * INCH_MM, abs=1e-2)
+    assert par_rec["recommended_parallel_stickout_in_mm"] == pytest.approx(12.5 - (44.45 - 1.625 * INCH_MM), abs=1e-2)
 
     catalog = export_feeds_speeds_catalog_json()
     assert catalog["default_machine_profile_id"] == "haas_mini_mill_5000"

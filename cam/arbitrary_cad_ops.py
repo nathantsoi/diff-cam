@@ -2585,11 +2585,15 @@ def optimize_arbitrary_cwe_plan(
         rv = float(np.sum(dz)) * cell_area
         rem_vols[k] = rv
         if rv > 1e-4:
-            ap_est = float(np.percentile(dz[dz > 1e-5], 80))
-            len_xy = math.hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1])
-            ae_est = min(diam, rv / max(ap_est * (len_xy + 0.60 * diam), 1e-6)) if len_xy > 0.12 else diam
-            ap_arr[k] = ap_est
-            ae_arr[k] = ae_est
+            dz_pos = dz[dz > 1e-5]
+            if dz_pos.size == 0:
+                dz_pos = dz[dz > 0.0]
+            if dz_pos.size > 0:
+                ap_est = float(np.percentile(dz_pos, 80))
+                len_xy = math.hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1])
+                ae_est = min(diam, rv / max(ap_est * (len_xy + 0.60 * diam), 1e-6)) if len_xy > 0.12 else diam
+                ap_arr[k] = ap_est
+                ae_arr[k] = ae_est
 
     if had_rapid_upgrade:
         base_sub_plan = _make_motion_plan_from_segs(
@@ -2720,9 +2724,13 @@ def optimize_arbitrary_cwe_plan(
         rv = float(np.sum(dz)) * cell_area
         sc_rem[k] = rv
         if rv > 1e-4:
-            ap_e = float(np.percentile(dz[dz > 1e-5], 80))
-            lxy = math.hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1])
-            sc_ae[k] = min(diam, rv / max(ap_e * (lxy + 0.60 * diam), 1e-6)) if lxy > 0.12 else diam
+            dz_pos = dz[dz > 1e-5]
+            if dz_pos.size == 0:
+                dz_pos = dz[dz > 0.0]
+            if dz_pos.size > 0:
+                ap_e = float(np.percentile(dz_pos, 80))
+                lxy = math.hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1])
+                sc_ae[k] = min(diam, rv / max(ap_e * (lxy + 0.60 * diam), 1e-6)) if lxy > 0.12 else diam
 
     # 4. Differentiable CWE Feed/Chipload Optimization via Adam over log-feed eta_k
     tooth_freq = max(1.0, (spindle_rpm / 60.0) * max(1, flutes))

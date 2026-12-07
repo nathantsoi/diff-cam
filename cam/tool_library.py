@@ -27,8 +27,8 @@ cleanly to millimetres for :class:`benchmarks.contracts.ToolAssembly`.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from dataclasses import asdict, dataclass, replace as dataclass_replace
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from benchmarks import contracts as C
 from cam.feeds_and_speeds import (
@@ -73,6 +73,136 @@ def normalize_unit_system(unit_system: Optional[str]) -> Optional[str]:
         f"Unsupported unit_system {unit_system!r}; expected 'millimeters'/'metric'/'mm', "
         "'inches'/'us'/'imperial'/'in', or None/'both'/'all'"
     )
+
+
+MIN_TOOL_FLUTES: int = 1
+MAX_TOOL_FLUTES: int = 12
+DEFAULT_TOOL_FLUTES: int = 2
+
+
+def normalize_tool_flute_overrides(
+    tool_flute_overrides: Optional[Mapping[str, Any]] = None,
+    *,
+    default_flutes: Optional[Any] = None,
+    valid_tool_ids: Optional[AbstractSet[str]] = None,
+) -> Tuple[Optional[int], Dict[str, int]]:
+    """Validate optional global ``default_flutes`` and per-tool ``tool_flute_overrides`` (1..12 flutes)."""
+
+    def _parse_flutes(raw: Any, ctx: str) -> int:
+        if isinstance(raw, bool):
+            raise ValueError(f"{ctx} must be an integer between {MIN_TOOL_FLUTES} and {MAX_TOOL_FLUTES}.")
+        try:
+            if isinstance(raw, float):
+                if not math.isfinite(raw) or float(int(raw)) != raw:
+                    raise ValueError
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{ctx} must be an integer between {MIN_TOOL_FLUTES} and {MAX_TOOL_FLUTES}.") from exc
+        if val < MIN_TOOL_FLUTES or val > MAX_TOOL_FLUTES:
+            raise ValueError(f"{ctx} must be between {MIN_TOOL_FLUTES} and {MAX_TOOL_FLUTES}.")
+        return val
+
+    norm_default: Optional[int] = None
+    if default_flutes is not None and default_flutes != "":
+        norm_default = _parse_flutes(default_flutes, "default_flutes")
+
+    norm_overrides: Dict[str, int] = {}
+    if tool_flute_overrides is not None:
+        if not isinstance(tool_flute_overrides, Mapping):
+            raise ValueError("tool_flute_overrides must be a mapping of tool_id to flute count.")
+        if len(tool_flute_overrides) > 2500:
+            raise ValueError("tool_flute_overrides exceeds maximum supported size.")
+        for raw_tid, raw_fl in tool_flute_overrides.items():
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                raise ValueError("tool_flute_overrides keys must be non-empty tool_id strings.")
+            tid = raw_tid.strip()
+            if valid_tool_ids is not None and tid not in valid_tool_ids:
+                raise ValueError(f"Unknown tool_id {tid!r} in tool_flute_overrides.")
+            norm_overrides[tid] = _parse_flutes(raw_fl, f"tool_flute_overrides[{tid!r}]")
+
+    return norm_default, norm_overrides
+
+
+_GEOM_OVERRIDE_LIMITS: Dict[str, Tuple[float, float]] = {
+    "flute_length_mm": (1.0, 250.0),
+    "stickout_mm": (2.0, 300.0),
+    "overall_length_mm": (5.0, 400.0),
+    "shank_diameter_mm": (0.5, 50.0),
+}
+
+
+def normalize_tool_geometry_overrides(
+    tool_geometry_overrides: Optional[Mapping[str, Any]] = None,
+    *,
+    valid_tool_ids: Optional[AbstractSet[str]] = None,
+) -> Dict[str, Dict[str, float]]:
+    """Validate optional per-tool physical geometry overrides (mm)."""
+    if tool_geometry_overrides is None:
+        return {}
+    if not isinstance(tool_geometry_overrides, Mapping):
+        raise ValueError("tool_geometry_overrides must be a mapping of tool_id to geometry fields.")
+    if len(tool_geometry_overrides) > 2500:
+        raise ValueError("tool_geometry_overrides exceeds maximum supported size.")
+
+    norm: Dict[str, Dict[str, float]] = {}
+    for raw_tid, raw_spec in tool_geometry_overrides.items():
+        if not isinstance(raw_tid, str) or not raw_tid.strip():
+            raise ValueError("tool_geometry_overrides keys must be non-empty tool_id strings.")
+        tid = raw_tid.strip()
+        if valid_tool_ids is not None and tid not in valid_tool_ids:
+            raise ValueError(f"Unknown tool_id {tid!r} in tool_geometry_overrides.")
+        if not isinstance(raw_spec, Mapping):
+            raise ValueError(f"tool_geometry_overrides[{tid!r}] must be an object.")
+        cleaned_spec: Dict[str, float] = {}
+        for k, raw_val in raw_spec.items():
+            if k not in _GEOM_OVERRIDE_LIMITS:
+                raise ValueError(f"Unsupported geometry field {k!r} for tool {tid!r}.")
+            if raw_val is None or raw_val == "":
+                continue
+            if isinstance(raw_val, bool):
+                raise ValueError(f"tool_geometry_overrides[{tid!r}].{k} must be a finite number.")
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"tool_geometry_overrides[{tid!r}].{k} must be a finite number.") from exc
+            lo, hi = _GEOM_OVERRIDE_LIMITS[k]
+            if not math.isfinite(val) or val < lo or val > hi:
+                raise ValueError(f"tool_geometry_overrides[{tid!r}].{k} must be between {lo:g} and {hi:g} mm.")
+            cleaned_spec[k] = round(val, 4)
+        if (
+            "flute_length_mm" in cleaned_spec
+            and "stickout_mm" in cleaned_spec
+            and cleaned_spec["stickout_mm"] + 1e-6 < cleaned_spec["flute_length_mm"]
+        ):
+            raise ValueError(f"tool_geometry_overrides[{tid!r}]: stickout_mm must be >= flute_length_mm (LOC).")
+        if (
+            "overall_length_mm" in cleaned_spec
+            and "stickout_mm" in cleaned_spec
+            and cleaned_spec["overall_length_mm"] + 1e-6 < cleaned_spec["stickout_mm"]
+        ):
+            raise ValueError(f"tool_geometry_overrides[{tid!r}]: overall_length_mm must be >= stickout_mm.")
+        if cleaned_spec:
+            norm[tid] = cleaned_spec
+    return norm
+
+
+def normalize_holder_taper(spindle_taper: Optional[str]) -> str:
+    """Normalize machine spindle taper names (e.g. ``'CT40'`` -> ``'CAT40'``)."""
+    if spindle_taper is None:
+        return "CAT40"
+    cleaned = str(spindle_taper).strip().upper().replace("_", "-")
+    compact = cleaned.replace("-", "")
+    if not compact:
+        return "CAT40"
+    if compact in ("CT40", "CAT40", "BT40", "NT40"):
+        return "CAT40"
+    if compact in ("BT30", "CT30", "CAT30"):
+        return "BT30"
+    if compact in ("HSKA63", "HSK63", "HSK63A"):
+        return "HSK-A63"
+    if compact in ("ISO20", "ISO-20"):
+        return "ISO20"
+    return "CAT40"
 
 
 @dataclass(frozen=True)
@@ -280,20 +410,20 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
         flute_len = round(max(3.0, 2.4 * d), 2)
         stickout = round(flute_len + max(2.0, 0.45 * d), 2)
         oal = round(max(38.0, stickout + 26.0), 2)
-        # Flat end mill (3-flute coated carbide general/Al)
+        # Flat end mill (2-flute coated carbide general/Al)
         tools.append(
             CatalogToolRecord(
                 tool_id=f"mill_mm_flat_{str(d).replace('.', 'p')}",
                 library_group="Milling Tools (Metric)",
                 entity_type="flat end mill",
                 unit_system="millimeters",
-                nominal_label=f"Ø{d:g} mm 3FL Flat Carbide End Mill",
+                nominal_label=f"Ø{d:g} mm Flat Carbide End Mill",
                 tool_material_id="carbide_coated",
                 diameter_mm=d,
                 corner_radius_mm=0.0,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=flute_len,
                 stickout_mm=stickout,
                 shank_diameter_mm=shank,
@@ -317,7 +447,7 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
                 corner_radius_mm=rc,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=4 if d >= 6.0 else 3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=flute_len,
                 stickout_mm=stickout,
                 shank_diameter_mm=shank,
@@ -334,13 +464,13 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
                 library_group="Milling Tools (Metric)",
                 entity_type="ball end mill",
                 unit_system="millimeters",
-                nominal_label=f"Ø{d:g} mm 2FL Ball Carbide End Mill",
+                nominal_label=f"Ø{d:g} mm Ball Carbide End Mill",
                 tool_material_id="carbide_coated",
                 diameter_mm=d,
                 corner_radius_mm=0.5 * d,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=2,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=round(2.0 * d, 2),
                 stickout_mm=stickout,
                 shank_diameter_mm=shank,
@@ -353,16 +483,16 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
 
     # Specialty Metric Milling Cutters
     specialty_mm = [
-        ("face mill", [40.0, 50.0], 5, 8.0, 32.0, 20.0, 180.0, 0.8, 10000.0),
-        ("chamfer mill", [6.0, 8.0, 10.0, 12.0], 4, 6.0, 18.0, 10.0, 90.0, 0.0, 18000.0),
-        ("counter sink", [6.3, 10.4, 16.5], 3, 8.0, 22.0, 8.0, 90.0, 0.0, 8000.0),
-        ("slot mill", [12.0, 16.0], 6, 3.0, 26.0, 8.0, 180.0, 0.0, 12000.0),
-        ("dovetail mill", [8.0, 12.0, 16.0], 4, 6.0, 24.0, 8.0, 60.0, 0.0, 12000.0),
-        ("lollipop mill", [4.0, 6.0, 8.0], 3, 4.0, 24.0, 6.0, 180.0, 2.0, 16000.0),
-        ("tapered mill", [3.0, 6.0, 8.0], 3, 16.0, 28.0, 8.0, 10.0, 0.5, 20000.0),
-        ("form mill", [10.0, 14.0], 4, 10.0, 25.0, 10.0, 180.0, 1.0, 12000.0),
-        ("radius mill", [6.0, 8.0, 10.0, 12.0], 4, 6.0, 22.0, 10.0, 180.0, 2.0, 16000.0),
-        ("thread mill", [4.8, 6.0, 8.0], 3, 12.0, 24.0, 6.0, 60.0, 0.0, 15000.0),
+        ("face mill", [40.0, 50.0], DEFAULT_TOOL_FLUTES, 8.0, 32.0, 20.0, 180.0, 0.8, 10000.0),
+        ("chamfer mill", [6.0, 8.0, 10.0, 12.0], DEFAULT_TOOL_FLUTES, 6.0, 18.0, 10.0, 90.0, 0.0, 18000.0),
+        ("counter sink", [6.3, 10.4, 16.5], DEFAULT_TOOL_FLUTES, 8.0, 22.0, 8.0, 90.0, 0.0, 8000.0),
+        ("slot mill", [12.0, 16.0], DEFAULT_TOOL_FLUTES, 3.0, 26.0, 8.0, 180.0, 0.0, 12000.0),
+        ("dovetail mill", [8.0, 12.0, 16.0], DEFAULT_TOOL_FLUTES, 6.0, 24.0, 8.0, 60.0, 0.0, 12000.0),
+        ("lollipop mill", [4.0, 6.0, 8.0], DEFAULT_TOOL_FLUTES, 4.0, 24.0, 6.0, 180.0, 2.0, 16000.0),
+        ("tapered mill", [3.0, 6.0, 8.0], DEFAULT_TOOL_FLUTES, 16.0, 28.0, 8.0, 10.0, 0.5, 20000.0),
+        ("form mill", [10.0, 14.0], DEFAULT_TOOL_FLUTES, 10.0, 25.0, 10.0, 180.0, 1.0, 12000.0),
+        ("radius mill", [6.0, 8.0, 10.0, 12.0], DEFAULT_TOOL_FLUTES, 6.0, 22.0, 10.0, 180.0, 2.0, 16000.0),
+        ("thread mill", [4.8, 6.0, 8.0], DEFAULT_TOOL_FLUTES, 12.0, 24.0, 6.0, 60.0, 0.0, 15000.0),
     ]
     for etype, diams, fl, fl_len, stk, shk, ang, rc, rpm in specialty_mm:
         slug = etype.replace(" ", "_")
@@ -416,7 +546,7 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
                 corner_radius_mm=0.0,
                 tip_angle_deg=60.0,
                 pitch_mm=pitch_tm,
-                flutes=3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=fl_tm,
                 stickout_mm=stk_tm,
                 shank_diameter_mm=shk_tm,
@@ -448,9 +578,9 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
         stk_mm = round(fl_mm + max(2.5, 0.4 * d_mm), 3)
         fslug = frac_lbl.replace("/", "_")
         for etype, rc_mm, fl_cnt in (
-            ("flat end mill", 0.0, 3),
-            ("bull nose end mill", round(0.030 * INCH_MM, 4), 4),
-            ("ball end mill", round(0.5 * d_mm, 4), 2),
+            ("flat end mill", 0.0, DEFAULT_TOOL_FLUTES),
+            ("bull nose end mill", round(0.030 * INCH_MM, 4), DEFAULT_TOOL_FLUTES),
+            ("ball end mill", round(0.5 * d_mm, 4), DEFAULT_TOOL_FLUTES),
         ):
             eslug = etype.split()[0]
             tools.append(
@@ -477,16 +607,16 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
             )
 
     specialty_in = [
-        ("face mill", [("2", 2.0), ("2.5", 2.5)], 5, 8.0, 35.0, 19.05, 180.0),
-        ("chamfer mill", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], 4, 6.35, 20.0, 9.525, 90.0),
-        ("counter sink", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], 3, 6.35, 22.0, 6.35, 82.0),
-        ("dovetail mill", [("3/8", 0.375), ("1/2", 0.50)], 4, 6.35, 24.0, 9.525, 60.0),
-        ("slot mill", [("1/2", 0.50), ("3/4", 0.75)], 6, 3.175, 26.0, 9.525, 180.0),
-        ("lollipop mill", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], 3, 6.0, 25.0, 6.35, 180.0),
-        ("tapered mill", [("1/8", 0.125), ("1/4", 0.25), ("3/8", 0.375)], 3, 15.0, 28.0, 6.35, 10.0),
-        ("form mill", [("3/8", 0.375), ("1/2", 0.50)], 4, 9.5, 25.0, 9.525, 180.0),
-        ("radius mill", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], 4, 6.35, 22.0, 9.525, 180.0),
-        ("thread mill", [("3/16", 0.1875), ("1/4", 0.25), ("3/8", 0.375)], 3, 12.7, 24.0, 6.35, 60.0),
+        ("face mill", [("2", 2.0), ("2.5", 2.5)], DEFAULT_TOOL_FLUTES, 8.0, 35.0, 19.05, 180.0),
+        ("chamfer mill", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], DEFAULT_TOOL_FLUTES, 6.35, 20.0, 9.525, 90.0),
+        ("counter sink", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], DEFAULT_TOOL_FLUTES, 6.35, 22.0, 6.35, 82.0),
+        ("dovetail mill", [("3/8", 0.375), ("1/2", 0.50)], DEFAULT_TOOL_FLUTES, 6.35, 24.0, 9.525, 60.0),
+        ("slot mill", [("1/2", 0.50), ("3/4", 0.75)], DEFAULT_TOOL_FLUTES, 3.175, 26.0, 9.525, 180.0),
+        ("lollipop mill", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], DEFAULT_TOOL_FLUTES, 6.0, 25.0, 6.35, 180.0),
+        ("tapered mill", [("1/8", 0.125), ("1/4", 0.25), ("3/8", 0.375)], DEFAULT_TOOL_FLUTES, 15.0, 28.0, 6.35, 10.0),
+        ("form mill", [("3/8", 0.375), ("1/2", 0.50)], DEFAULT_TOOL_FLUTES, 9.5, 25.0, 9.525, 180.0),
+        ("radius mill", [("1/4", 0.25), ("3/8", 0.375), ("1/2", 0.50)], DEFAULT_TOOL_FLUTES, 6.35, 22.0, 9.525, 180.0),
+        ("thread mill", [("3/16", 0.1875), ("1/4", 0.25), ("3/8", 0.375)], DEFAULT_TOOL_FLUTES, 12.7, 24.0, 6.35, 60.0),
     ]
     for etype, items, fl, fl_len, stk, shk, ang in specialty_in:
         slug = etype.replace(" ", "_")
@@ -538,7 +668,7 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
                 corner_radius_mm=0.0,
                 tip_angle_deg=90.0,
                 pitch_mm=0.0,
-                flutes=3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=6.35,
                 stickout_mm=22.0,
                 shank_diameter_mm=_std_shank_in_mm(d_cs_in),
@@ -576,7 +706,7 @@ def _build_milling_tools(default_holder_mm: str, default_holder_in: str) -> List
                 corner_radius_mm=0.0,
                 tip_angle_deg=60.0,
                 pitch_mm=round(INCH_MM / tpi_un, 5),
-                flutes=3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=fl_un_mm,
                 stickout_mm=stk_un_mm,
                 shank_diameter_mm=_std_shank_in_mm(shk_in),
@@ -883,7 +1013,7 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
                     corner_radius_mm=0.0,
                     tip_angle_deg=180.0,
                     pitch_mm=pitch,
-                    flutes=3,
+                    flutes=DEFAULT_TOOL_FLUTES,
                     flute_length_mm=round(2.5 * d, 2),
                     stickout_mm=round(3.5 * d + 8.0, 2),
                     shank_diameter_mm=_std_shank_mm(d),
@@ -916,7 +1046,7 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
                     corner_radius_mm=0.0,
                     tip_angle_deg=180.0,
                     pitch_mm=pitch_mm,
-                    flutes=3,
+                    flutes=DEFAULT_TOOL_FLUTES,
                     flute_length_mm=round(2.5 * d_mm, 2),
                     stickout_mm=round(3.5 * d_mm + 8.0, 2),
                     shank_diameter_mm=_std_shank_in_mm(d_in),
@@ -941,7 +1071,7 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
                 corner_radius_mm=0.0,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=6,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=round(3.0 * d, 2),
                 stickout_mm=round(4.0 * d + 6.0, 2),
                 shank_diameter_mm=d,
@@ -965,7 +1095,7 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
                 corner_radius_mm=0.0,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=6,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=round(3.0 * d_mm, 2),
                 stickout_mm=round(4.0 * d_mm + 6.0, 2),
                 shank_diameter_mm=d_mm,
@@ -995,7 +1125,7 @@ def _build_holemaking_tools(default_holder_mm: str, default_holder_in: str) -> L
                 corner_radius_mm=0.2,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=3 if "counter" in etype else 1,
+                flutes=DEFAULT_TOOL_FLUTES if "counter" in etype else 1,
                 flute_length_mm=18.0,
                 stickout_mm=30.0,
                 shank_diameter_mm=10.0,
@@ -1026,7 +1156,7 @@ def _build_auxiliary_libraries(default_holder_mm: str, default_holder_in: str) -
                 corner_radius_mm=0.0,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=2.2 * d,
                 stickout_mm=2.8 * d,
                 shank_diameter_mm=d,
@@ -1050,7 +1180,7 @@ def _build_auxiliary_libraries(default_holder_mm: str, default_holder_in: str) -
                 corner_radius_mm=0.0,
                 tip_angle_deg=180.0,
                 pitch_mm=0.0,
-                flutes=3,
+                flutes=DEFAULT_TOOL_FLUTES,
                 flute_length_mm=round(2.2 * d_mm, 2),
                 stickout_mm=round(2.8 * d_mm, 2),
                 shank_diameter_mm=d_mm,
@@ -1379,9 +1509,11 @@ class StandardToolLibrary:
     def __init__(self) -> None:
         self.holders: List[HolderSpec] = _build_holders()
         self.holder_by_id: Dict[str, HolderSpec] = {h.holder_id: h for h in self.holders}
-        default_mm = next(h.holder_id for h in self.holders if h.taper == "BT30" and h.collet_system == "ER20")
+        default_mm = next(h.holder_id for h in self.holders if h.taper == "CAT40" and h.collet_system == "ER32")
         default_in = next(
-            h.holder_id for h in self.holders if h.unit_system == "inches" and h.taper == "BT30"
+            h.holder_id
+            for h in self.holders
+            if h.unit_system == "inches" and h.taper == "CAT40" and h.collet_system == "ER20"
         )
         self.tools: List[CatalogToolRecord] = []
         self.tools.extend(_build_milling_tools(default_mm, default_in))
@@ -1391,6 +1523,7 @@ class StandardToolLibrary:
         self.preferred_unit_system: Optional[str] = "millimeters"
         self.active_unit_filter: Optional[str] = None
         self.has_custom_crib: bool = False
+        self.custom_stickout_tool_ids: FrozenSet[str] = frozenset()
 
     @classmethod
     def _from_records(
@@ -1401,6 +1534,7 @@ class StandardToolLibrary:
         preferred_unit_system: Optional[str] = None,
         active_unit_filter: Optional[str] = None,
         has_custom_crib: bool = False,
+        custom_stickout_tool_ids: Optional[AbstractSet[str]] = None,
     ) -> "StandardToolLibrary":
         inst = cls.__new__(cls)
         inst.holders = list(holders)
@@ -1410,6 +1544,7 @@ class StandardToolLibrary:
         inst.preferred_unit_system = preferred_unit_system
         inst.active_unit_filter = active_unit_filter
         inst.has_custom_crib = has_custom_crib
+        inst.custom_stickout_tool_ids = frozenset(custom_stickout_tool_ids or ())
         return inst
 
     def _resolve_unit_system(self, unit_system: Optional[str]) -> Optional[str]:
@@ -1422,9 +1557,17 @@ class StandardToolLibrary:
         *,
         unit_system: Optional[str] = None,
         allowed_tool_ids: Optional[Sequence[str]] = None,
+        default_flutes: Optional[int] = None,
+        tool_flute_overrides: Optional[Mapping[str, Any]] = None,
+        tool_geometry_overrides: Optional[Mapping[str, Any]] = None,
     ) -> "StandardToolLibrary":
-        """Construct a fast filtered view restricted by ``unit_system`` and/or ``allowed_tool_ids``."""
+        """Construct a fast filtered view restricted by ``unit_system``, ``allowed_tool_ids``, and optional flute/geometry overrides."""
         norm_unit = normalize_unit_system(unit_system)
+        norm_default_flutes, norm_flute_overrides = normalize_tool_flute_overrides(
+            tool_flute_overrides,
+            default_flutes=default_flutes,
+        )
+        norm_geom_overrides = normalize_tool_geometry_overrides(tool_geometry_overrides)
         has_crib = allowed_tool_ids is not None
 
         if allowed_tool_ids is not None:
@@ -1449,6 +1592,58 @@ class StandardToolLibrary:
         else:
             sub_tools = list(self.tools)
 
+        custom_stickout_ids = set(self.custom_stickout_tool_ids)
+        if norm_default_flutes is not None or norm_flute_overrides or norm_geom_overrides:
+            updated_tools: List[CatalogToolRecord] = []
+            for t in sub_tools:
+                if t.entity_type == "probe" or t.entity_type in _NON_3AXIS_MILL_ENTITY_TYPES:
+                    updated_tools.append(t)
+                    continue
+                eff_flutes = (
+                    norm_flute_overrides[t.tool_id]
+                    if t.tool_id in norm_flute_overrides
+                    else (norm_default_flutes if norm_default_flutes is not None else t.flutes)
+                )
+                g_ov = norm_geom_overrides.get(t.tool_id)
+                eff_loc = t.flute_length_mm
+                eff_stk = t.stickout_mm
+                eff_oal = t.overall_length_mm
+                eff_shk = t.shank_diameter_mm
+                if g_ov:
+                    has_loc = "flute_length_mm" in g_ov
+                    has_stk = "stickout_mm" in g_ov
+                    if has_loc:
+                        eff_loc = g_ov["flute_length_mm"]
+                    if has_stk:
+                        eff_stk = g_ov["stickout_mm"]
+                        if not has_loc and eff_stk < eff_loc:
+                            eff_loc = eff_stk
+                    elif has_loc:
+                        if eff_loc > eff_stk:
+                            eff_stk = round(eff_loc + 2.0, 3)
+                        elif eff_loc < t.flute_length_mm:
+                            # Shortening LOC automatically tightens excess stickout unless explicitly overridden
+                            eff_stk = round(eff_loc + max(2.0, min(5.0, t.stickout_mm - t.flute_length_mm)), 3)
+                    if "shank_diameter_mm" in g_ov:
+                        eff_shk = g_ov["shank_diameter_mm"]
+                    if "overall_length_mm" in g_ov:
+                        eff_oal = max(g_ov["overall_length_mm"], eff_stk)
+                    else:
+                        eff_oal = max(eff_oal, eff_stk + 12.0)
+                    if has_loc or has_stk:
+                        custom_stickout_ids.add(t.tool_id)
+                updated_tools.append(
+                    dataclass_replace(
+                        t,
+                        flutes=eff_flutes,
+                        flute_length_mm=round(eff_loc, 3),
+                        stickout_mm=round(eff_stk, 3),
+                        overall_length_mm=round(eff_oal, 3),
+                        shank_diameter_mm=round(eff_shk, 4),
+                    )
+                )
+            sub_tools = updated_tools
+
         if norm_unit is not None:
             sub_holders = [h for h in self.holders if h.unit_system == norm_unit]
             if not sub_holders:
@@ -1464,6 +1659,7 @@ class StandardToolLibrary:
             preferred_unit_system=pref_unit,
             active_unit_filter=norm_unit,
             has_custom_crib=has_crib,
+            custom_stickout_tool_ids=custom_stickout_ids,
         )
 
     @property
@@ -1494,14 +1690,15 @@ class StandardToolLibrary:
     def select_holder_for_tool(
         self,
         tool: CatalogToolRecord,
-        taper: str = "BT30",
+        taper: str = "CAT40",
         min_reach_mm: float = 0.0,
     ) -> HolderSpec:
         """Select the shortest rigid collet/shrink holder fitting ``tool`` and ``min_reach_mm``."""
+        eff_taper = normalize_holder_taper(taper)
         candidates = [
             h
             for h in self.holders
-            if h.taper == taper
+            if h.taper == eff_taper
             and h.collet_system != "Blank"
             and h.max_shank_mm + 1e-6 >= tool.shank_diameter_mm
         ]

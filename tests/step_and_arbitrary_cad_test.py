@@ -199,6 +199,16 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
     assert sheet["ots_position"]["clearance_from_vise_x_mm"] >= 50.0
     assert sheet["tools_schedule"][0]["tool_number"] == 10
     assert any(t["ots_mode"] == "ots_length_and_diameter" for t in sheet["tools_schedule"])
+    cutting_sched = [t for t in sheet["tools_schedule"] if t["tool_number"] != 10]
+    assert cutting_sched
+    for trow in cutting_sched:
+        assert trow["holder_taper"] == "CAT40"
+        assert "CAT40" in trow["holder_label"]
+        assert trow["flutes"] >= 1
+        assert trow["flute_length_mm"] > 0
+        assert trow["exposed_shank_mm"] >= 0
+        assert trow["shank_diameter_mm"] > 0
+        assert trow["overall_length_mm"] >= trow["stickout_mm"]
 
     opt_segs = res_op2.viewer_variants["chipload_ste"]["segments"]
     for dialect in SUPPORTED_MULTI_DIALECTS:
@@ -1679,6 +1689,166 @@ def test_http_machine_configuration_presets_validation_and_rpm_cap(tmp_path: Pat
             text=True,
         )
         assert proc.returncode == 0
+
+
+def test_preview_part_endpoint_auto_stock_min_dims_and_used_tools(tmp_path: Path) -> None:
+    """Verify preview_cad_part_setup and POST /api/preview-part return auto/min stock & used tools."""
+    from cam.tamp_planner import preview_cad_part_setup
+
+    prev = preview_cad_part_setup(
+        EXAMPLE_PARTS_DIR / "Titan-M1.step",
+        filename_hint="Titan-M1.step",
+        unit_system="inches",
+        setup_mode="auto",
+        stock_top_margin_mm=1.5,
+        machine_profile=resolve_machine_profile("haas_mini_mill_5000"),
+    )
+    assert prev["ok"] is True
+    assert len(prev["part_dims_mm"]) == 3
+    assert len(prev["auto_stock_dims_mm"]) == 3
+    assert len(prev["min_stock_dims_mm"]) == 3
+    for a, m, p in zip(prev["auto_stock_dims_mm"], prev["min_stock_dims_mm"], prev["part_dims_mm"]):
+        assert a + 1e-6 >= m
+        assert m + 1e-6 >= p
+    assert len(prev["used_tool_ids"]) >= 1
+    assert len(prev["used_tools"]) == len(prev["used_tool_ids"])
+
+    srv, port, _thread = _start_test_server(tmp_path)
+    try:
+        cookie_hdr, csrf_tok, _ = _get_session_and_csrf(port)
+
+        def _post_preview(body: dict, csrf: str) -> tuple[int, dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/preview-part",
+                    body=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Cookie": cookie_hdr, "X-CSRF-Token": csrf},
+                )
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw.strip() else {})
+            finally:
+                conn.close()
+
+        st_forbidden, _ = _post_preview({"source_mode": "example", "example_id": "titan-m1"}, "")
+        assert st_forbidden == 403
+
+        st_ok, res_ok = _post_preview(
+            {
+                "source_mode": "example",
+                "example_id": "titan-m1",
+                "unit_system": "inches",
+                "setup_mode": "auto",
+                "stock_top_margin_mm": 1.5,
+                "machine_profile_id": "haas_mini_mill_5000",
+            },
+            csrf_tok,
+        )
+        assert st_ok == 200, res_ok
+        assert res_ok["ok"] is True
+        assert res_ok["used_tool_ids"] == prev["used_tool_ids"]
+        assert res_ok["auto_stock_dims_mm"] == prev["auto_stock_dims_mm"]
+        assert res_ok["min_stock_dims_mm"] == prev["min_stock_dims_mm"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_default_2_flutes_and_configurable_flute_overrides(tmp_path: Path) -> None:
+    """Verify 2-flute default catalog and per-tool / global / subset flute configurability end-to-end."""
+    from cam.tool_library import DEFAULT_TOOL_LIBRARY
+
+    t_half = DEFAULT_TOOL_LIBRARY.tool_by_id["mill_in_flat_1_2"]
+    t_eighth = DEFAULT_TOOL_LIBRARY.tool_by_id["mill_in_flat_1_8"]
+    t_mm6 = DEFAULT_TOOL_LIBRARY.tool_by_id["mill_mm_flat_6p0"]
+    assert t_half.flutes == 2
+    assert t_eighth.flutes == 2
+    assert t_mm6.flutes == 2
+
+    sub_lib = DEFAULT_TOOL_LIBRARY.subset(
+        unit_system="inches",
+        allowed_tool_ids=["mill_in_flat_1_2", "mill_in_flat_1_8"],
+        default_flutes=4,
+        tool_flute_overrides={"mill_in_flat_1_8": 2},
+    )
+    assert sub_lib.tool_by_id["mill_in_flat_1_2"].flutes == 4
+    assert sub_lib.tool_by_id["mill_in_flat_1_8"].flutes == 2
+    probes = [t for t in sub_lib.tools if t.entity_type == "probe"]
+    assert probes and all(p.flutes == 1 for p in probes)
+
+    res = execute_tamp_pipeline(
+        EXAMPLE_PARTS_DIR / "Titan-M1.step",
+        part_id="test-m1-flutes",
+        title="TITAN-M1 Custom Flutes",
+        program_number=2901,
+        unit_system="inches",
+        allowed_tool_ids=["mill_in_flat_1_2", "mill_in_flat_1_8"],
+        default_flutes=4,
+        tool_flute_overrides={"mill_in_flat_1_8": 2},
+        tool_geometry_overrides={"mill_in_flat_1_2": {"flute_length_mm": 19.05, "stickout_mm": 25.4}},
+        opt_iters_per_op=4,
+        machine_profile=resolve_machine_profile("haas_mini_mill_5000"),
+    )
+    plan_opts = res.cad_metadata["plan_options"]
+    assert plan_opts["default_flutes"] == 4
+    assert plan_opts["tool_flute_overrides"] == {"mill_in_flat_1_8": 2}
+    assert plan_opts["tool_geometry_overrides"] == {"mill_in_flat_1_2": {"flute_length_mm": 19.05, "stickout_mm": 25.4}}
+    tools_by_id = {rec["tool_id"]: rec for rec in res.tools_table.values()}
+    assert tools_by_id["mill_in_flat_1_2"]["flutes"] == 4
+    assert tools_by_id["mill_in_flat_1_2"]["flute_length_mm"] == 19.05
+    assert tools_by_id["mill_in_flat_1_2"]["stickout_mm"] == 25.4
+    sched_by_id = {row["tool_id"]: row for row in res.setup_sheet["tools_schedule"]}
+    assert sched_by_id["mill_in_flat_1_2"]["flutes"] == 4
+    assert sched_by_id["mill_in_flat_1_2"]["stickout_mm"] == 25.4
+    haas_prog = res.gcode_by_dialect["haas_ngc"]["text"]
+    assert "G43 H" in haas_prog
+    assert "G65 P9995 A0." not in haas_prog
+
+    srv, port, _thread = _start_test_server(tmp_path)
+    try:
+        cookie_hdr, csrf_tok, _ = _get_session_and_csrf(port)
+
+        def _post_preview(body: dict) -> tuple[int, dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/preview-part",
+                    body=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Cookie": cookie_hdr, "X-CSRF-Token": csrf_tok},
+                )
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw.strip() else {})
+            finally:
+                conn.close()
+
+        st_bad, _ = _post_preview(
+            {
+                "source_mode": "example",
+                "example_id": "titan-m1",
+                "unit_system": "inches",
+                "default_flutes": 99,
+            }
+        )
+        assert st_bad == 400
+
+        st_prev, res_prev = _post_preview(
+            {
+                "source_mode": "example",
+                "example_id": "titan-m1",
+                "unit_system": "inches",
+                "default_flutes": 3,
+                "tool_flute_overrides": {"mill_in_flat_1_8": 2},
+            }
+        )
+        assert st_prev == 200, res_prev
+        assert any(t["flutes"] == 3 for t in res_prev["used_tools"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 

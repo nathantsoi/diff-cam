@@ -174,6 +174,36 @@
     return { ok: true, dimsMm: mmVals };
   }
 
+  function validateStockAgainstMinMm(stockDimsMm, minDimsMm, units) {
+    if (!Array.isArray(stockDimsMm) || stockDimsMm.length !== 3) {
+      return { ok: false, axisIndex: -1, axis: "", error: "Invalid stock dimensions." };
+    }
+    if (!Array.isArray(minDimsMm) || minDimsMm.length !== 3) {
+      return { ok: true, axisIndex: -1, axis: "", error: "" };
+    }
+    const axes = ["X", "Y", "Z"];
+    for (let i = 0; i < 3; i++) {
+      const sVal = Number(stockDimsMm[i]);
+      const mVal = Number(minDimsMm[i]);
+      if (Number.isFinite(mVal) && mVal > 0 && Number.isFinite(sVal) && sVal < mVal - 1e-3) {
+        return {
+          ok: false,
+          axisIndex: i,
+          axis: axes[i],
+          error:
+            "Stock " +
+            axes[i] +
+            " (" +
+            formatLength(sVal, units, 2, 3) +
+            ") is too small — minimum required is " +
+            formatLength(mVal, units, 2, 3) +
+            ".",
+        };
+      }
+    }
+    return { ok: true, axisIndex: -1, axis: "", error: "" };
+  }
+
   function formatFeedRate(mmS, units) {
     const val = Number(mmS || 0);
     if (normalizeDisplayUnits(units) === "inch") {
@@ -221,6 +251,22 @@
       return ((val * 60.0) / INCH_MM3).toFixed(2) + " in³/min";
     }
     return val.toFixed(1) + " mm³/s";
+  }
+
+  function formatTime(seconds) {
+    const raw = Number(seconds);
+    const sec = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (sec < 59.95) {
+      return sec.toFixed(1) + "s";
+    }
+    const totalSec = Math.round(sec);
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const remSec = totalSec % 60;
+    if (hrs > 0) {
+      return hrs + "h " + String(mins).padStart(2, "0") + "m " + String(remSec).padStart(2, "0") + "s";
+    }
+    return mins + "m " + String(remSec).padStart(2, "0") + "s";
   }
 
   const STOCK_PALETTES = {
@@ -404,6 +450,75 @@
       probe_tool_number: 99,
     },
   ];
+
+  function formatMachineHolderTaper(machCfg) {
+    const raw = String((machCfg && machCfg.spindle_taper) || "CT40")
+      .trim()
+      .toUpperCase()
+      .replace(/[_-]/g, "");
+    if (!raw || raw === "CT40" || raw === "CAT40" || raw === "BT40" || raw === "NT40") return "CAT40";
+    if (raw === "BT30" || raw === "CT30" || raw === "CAT30") return "BT30";
+    if (raw === "HSKA63" || raw === "HSK63" || raw === "HSK63A") return "HSK-A63";
+    if (raw === "ISO20") return "ISO20";
+    return String((machCfg && machCfg.spindle_taper) || "CAT40");
+  }
+
+  function enrichSetupSheetToolRow(t, caseData) {
+    if (!t || typeof t !== "object") return t;
+    const tn = Number(t.tool_number || 1);
+    const tbl = caseData && caseData.tools_table;
+    let src = null;
+    if (tbl && typeof tbl === "object") {
+      if (Array.isArray(tbl)) {
+        src = tbl.find((item) => item && Number(item.tool_number || item.t_number) === tn) || null;
+      } else {
+        src = tbl[String(tn)] || Object.values(tbl).find((item) => item && Number(item.tool_number || item.t_number) === tn) || null;
+      }
+    }
+    const machCfg = (caseData && caseData.machine_config) || (caseData && caseData.cad_metadata && caseData.cad_metadata.machine_config) || state.machineConfig;
+    const taperLbl = String(t.holder_taper || (src && src.holder_taper) || formatMachineHolderTaper(machCfg));
+    const dMm = Number(t.diameter_mm !== undefined ? t.diameter_mm : (src && src.diameter_mm) || 6.0);
+    const stickMm = Number(t.stickout_mm !== undefined ? t.stickout_mm : (src && (src.stickout_mm || src.holder_bottom_mm)) || 30.0);
+    const fluteMm = Number(t.flute_length_mm !== undefined ? t.flute_length_mm : (src && src.flute_length_mm) || 0.5 * stickMm);
+    const shankMm = Number(
+      t.shank_diameter_mm !== undefined
+        ? t.shank_diameter_mm
+        : (src && src.shank_diameter_mm !== undefined)
+          ? src.shank_diameter_mm
+          : (src && src.shank_radius_mm !== undefined)
+            ? 2.0 * Number(src.shank_radius_mm)
+            : dMm
+    );
+    const oalMm = Math.max(
+      Number(t.overall_length_mm !== undefined ? t.overall_length_mm : (src && src.overall_length_mm) || stickMm + 28.0),
+      stickMm
+    );
+    const exposedShankMm = Math.max(
+      0.0,
+      Number(t.exposed_shank_mm !== undefined ? t.exposed_shank_mm : stickMm - fluteMm)
+    );
+    let hldLbl = String(t.holder_label || (src && (src.holder_description || src.holder_id)) || (taperLbl + " Collet"));
+    if (hldLbl.indexOf("BT30 / CAT40") === 0) {
+      hldLbl = hldLbl.replace("BT30 / CAT40", taperLbl);
+    }
+    return Object.assign({}, t, {
+      flutes: Math.max(1, Number(t.flutes || (src && src.flutes) || (t.entity_type === "probe" ? 1 : 2))),
+      flute_length_mm: Number(fluteMm.toFixed(2)),
+      flute_length_in: Number((fluteMm / INCH_MM).toFixed(3)),
+      exposed_shank_mm: Number(exposedShankMm.toFixed(2)),
+      exposed_shank_in: Number((exposedShankMm / INCH_MM).toFixed(3)),
+      stickout_mm: Number(stickMm.toFixed(2)),
+      stickout_in: Number((stickMm / INCH_MM).toFixed(3)),
+      shank_diameter_mm: Number(shankMm.toFixed(3)),
+      shank_diameter_in: Number((shankMm / INCH_MM).toFixed(4)),
+      overall_length_mm: Number(oalMm.toFixed(2)),
+      overall_length_in: Number((oalMm / INCH_MM).toFixed(3)),
+      corner_radius_mm: Number(Number(t.corner_radius_mm !== undefined ? t.corner_radius_mm : (src && src.corner_radius_mm) || 0.0).toFixed(3)),
+      tip_angle_deg: Number(Number(t.tip_angle_deg !== undefined ? t.tip_angle_deg : (src && src.tip_angle_deg) || 0.0).toFixed(1)),
+      holder_taper: taperLbl,
+      holder_label: hldLbl,
+    });
+  }
 
   // --- Clean-Room Feeds, Speeds, Chip Thinning & Physical Constraint Solver ---
   function lerpClamped(x1, x2, y1, y2, x) {
@@ -1057,6 +1172,12 @@
           node.className = String(v);
         } else if (k === "text") {
           node.textContent = String(v);
+        } else if (typeof v === "boolean") {
+          if (k === "disabled" || k === "checked" || k === "selected" || k === "readOnly" || k === "required") {
+            node[k] = v;
+          } else if (v) {
+            node.setAttribute(k, "");
+          }
         } else {
           node.setAttribute(k, String(v));
         }
@@ -4452,7 +4573,9 @@
       caseData.setup_sheet.setups.length > 0 &&
       Array.isArray(caseData.setup_sheet.tools_schedule)
     ) {
-      return caseData.setup_sheet;
+      return Object.assign({}, caseData.setup_sheet, {
+        tools_schedule: caseData.setup_sheet.tools_schedule.map((row) => enrichSetupSheetToolRow(row, caseData)),
+      });
     }
 
     const smin = (caseData.stock_min_mm || [-25, -20, -10]).map(Number);
@@ -4677,6 +4800,11 @@
       opsByTnum.get(tn).push("Op" + op.opIndex + " (" + op.workOffset + ")");
     }
 
+    const fallbackTaperLbl = formatMachineHolderTaper(
+      caseData.machine_config ||
+        (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+        state.machineConfig
+    );
     const rawToolMap = new Map();
     rawToolMap.set(sheetProbeTool, {
       tool_number: sheetProbeTool,
@@ -4686,8 +4814,11 @@
       flutes: 1,
       flute_length_mm: 6.0,
       stickout_mm: 50.0,
+      shank_diameter_mm: 10.0,
+      overall_length_mm: 78.0,
       nominal_label: "Renishaw OMP40-2 Optical Spindle Probe (Ø6.0 mm Ruby Stylus, 50 mm Stem)",
-      holder_description: "BT30 / CAT40 Optical Probe Shank",
+      holder_taper: fallbackTaperLbl,
+      holder_description: fallbackTaperLbl + " Optical Probe Shank",
     });
 
     const tbl = caseData.tools_table;
@@ -4703,17 +4834,23 @@
       const t0 = caseData.tool;
       const tn0 = Number(t0.tool_number || 1);
       const d0 = Number(t0.diameter_mm || 2.0 * Number(t0.cutter_radius_mm || 2.5));
+      const stk0 = Number(t0.stickout_mm || t0.holder_bottom_mm || 24.0);
       rawToolMap.set(tn0, {
         tool_number: tn0,
         tool_id: t0.tool_id || "T" + tn0,
         entity_type: t0.entity_type || "flat end mill",
         diameter_mm: d0,
-        flutes: Number(t0.flutes || 3),
+        flutes: Number(t0.flutes || 2),
         flute_length_mm: Number(t0.flute_length_mm || 12.0),
-        stickout_mm: Number(t0.stickout_mm || t0.holder_bottom_mm || 24.0),
+        stickout_mm: stk0,
+        shank_diameter_mm: Number(t0.shank_diameter_mm || (t0.shank_radius_mm ? 2.0 * Number(t0.shank_radius_mm) : d0)),
+        overall_length_mm: Number(t0.overall_length_mm || stk0 + 28.0),
+        corner_radius_mm: Number(t0.corner_radius_mm || 0.0),
+        tip_angle_deg: Number(t0.tip_angle_deg || 0.0),
         nominal_label:
           t0.nominal_label || "Ø" + d0.toFixed(2) + " mm Solid Carbide End Mill",
-        holder_description: t0.holder_description || "BT30 / CAT40 ER Collet Chuck",
+        holder_taper: String(t0.holder_taper || fallbackTaperLbl),
+        holder_description: t0.holder_description || (fallbackTaperLbl + " ER Collet Chuck"),
       });
     }
 
@@ -4729,10 +4866,20 @@
       const dMm = Number(rec.diameter_mm || 2.0 * Number(rec.cutter_radius_mm || 3.0));
       const stickMm = Number(rec.stickout_mm || rec.holder_bottom_mm || 30.0);
       const fluteMm = Number(rec.flute_length_mm || 0.5 * stickMm);
-      const flutes = Math.max(1, Number(rec.flutes || (tn === sheetProbeTool ? 1 : 3)));
+      const shankMm = Number(
+        rec.shank_diameter_mm !== undefined
+          ? rec.shank_diameter_mm
+          : rec.shank_radius_mm !== undefined
+            ? 2.0 * Number(rec.shank_radius_mm)
+            : dMm
+      );
+      const oalMm = Math.max(Number(rec.overall_length_mm || stickMm + 28.0), stickMm);
+      const exposedShankMm = Math.max(0.0, stickMm - fluteMm);
+      const flutes = Math.max(1, Number(rec.flutes || (tn === sheetProbeTool ? 1 : 2)));
       const etype = String(rec.entity_type || (tn === sheetProbeTool ? "probe" : "flat end mill"));
       const lbl = String(rec.nominal_label || rec.label || "Tool T" + tn);
-      const hld = String(rec.holder_description || rec.holder_id || "BT30 / CAT40 Collet");
+      const hldTaper = String(rec.holder_taper || fallbackTaperLbl);
+      const hld = String(rec.holder_description || rec.holder_id || (hldTaper + " Collet"));
       const otsInfo = classifyOtsModeForTool(etype, dMm, true);
       const macroStrMm =
         otsInfo.mode === "spindle_probe_master"
@@ -4769,8 +4916,18 @@
         diameter_in: Number((dMm / INCH_MM).toFixed(4)),
         flutes,
         flute_length_mm: Number(fluteMm.toFixed(2)),
+        flute_length_in: Number((fluteMm / INCH_MM).toFixed(3)),
+        exposed_shank_mm: Number(exposedShankMm.toFixed(2)),
+        exposed_shank_in: Number((exposedShankMm / INCH_MM).toFixed(3)),
         stickout_mm: Number(stickMm.toFixed(2)),
         stickout_in: Number((stickMm / INCH_MM).toFixed(3)),
+        shank_diameter_mm: Number(shankMm.toFixed(3)),
+        shank_diameter_in: Number((shankMm / INCH_MM).toFixed(4)),
+        overall_length_mm: Number(oalMm.toFixed(2)),
+        overall_length_in: Number((oalMm / INCH_MM).toFixed(3)),
+        corner_radius_mm: Number(Number(rec.corner_radius_mm || 0.0).toFixed(3)),
+        tip_angle_deg: Number(Number(rec.tip_angle_deg || 0.0).toFixed(1)),
+        holder_taper: hldTaper,
         holder_label: hld,
         ots_mode: otsInfo.mode,
         ots_mode_label: otsInfo.label,
@@ -4826,6 +4983,99 @@
     };
   }
 
+  const STANDARD_INCH_PARALLELS = [
+    { label: '1/2"', mm: 0.5 * INCH_MM },
+    { label: '5/8"', mm: 0.625 * INCH_MM },
+    { label: '3/4"', mm: 0.75 * INCH_MM },
+    { label: '7/8"', mm: 0.875 * INCH_MM },
+    { label: '1"', mm: 1.0 * INCH_MM },
+    { label: '1-1/8"', mm: 1.125 * INCH_MM },
+    { label: '1-1/4"', mm: 1.25 * INCH_MM },
+    { label: '1-3/8"', mm: 1.375 * INCH_MM },
+    { label: '1-1/2"', mm: 1.5 * INCH_MM },
+    { label: '1-5/8"', mm: 1.625 * INCH_MM },
+  ];
+  const STANDARD_MM_PARALLELS = [14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42].map((v) => ({
+    label: v + " mm",
+    mm: v,
+  }));
+
+  function computeSetupWorkholdingMetrics(sheet, setupObj) {
+    const st = setupObj || {};
+    const sh = sheet || {};
+    const isSoftJawSetup = Number(st.setup_index || 1) >= 2 && Number(st.parallel_height_mm || 0) <= 0;
+    const jawHeightMm = Number(st.jaw_height_mm || 44.45);
+    const gripZMm = Number(st.grip_z_mm !== undefined ? st.grip_z_mm : isSoftJawSetup ? 4.0 : 2.0);
+    const stockDims = Array.isArray(sh.stock_dims_mm) && sh.stock_dims_mm.length === 3 ? sh.stock_dims_mm : null;
+    const stockHeightMm = stockDims
+      ? Math.max(1.0, Number(stockDims[2] || 0))
+      : Math.max(2.0, Math.abs(Number(st.jaw_top_z_mm || -5.0)) + gripZMm);
+    const jawTopZMm = Number(st.jaw_top_z_mm !== undefined ? st.jaw_top_z_mm : -(stockHeightMm - gripZMm));
+    const stockAboveViseMm =
+      st.stock_above_vise_mm !== undefined
+        ? Math.max(0.0, Number(st.stock_above_vise_mm))
+        : Math.max(0.0, -jawTopZMm);
+    const exactParallelMm =
+      st.parallel_height_mm !== undefined && Number(st.parallel_height_mm) > 0
+        ? Number(st.parallel_height_mm)
+        : Math.max(6.0, jawHeightMm - gripZMm);
+
+    const pickStandard = (list) => {
+      const minGripMm = 1.27;
+      const safe = list.filter((p) => p.mm <= exactParallelMm + 0.05 && jawHeightMm - p.mm >= minGripMm - 1e-6);
+      if (safe.length > 0) return safe[safe.length - 1];
+      const underJaw = list.filter((p) => jawHeightMm - p.mm >= minGripMm - 1e-6);
+      if (underJaw.length > 0) {
+        return underJaw.reduce((best, cur) =>
+          Math.abs(cur.mm - exactParallelMm) < Math.abs(best.mm - exactParallelMm) ? cur : best
+        );
+      }
+      return list[0];
+    };
+
+    const recIn = pickStandard(STANDARD_INCH_PARALLELS);
+    const recMm = pickStandard(STANDARD_MM_PARALLELS);
+    const recInMm = st.recommended_parallel_in_mm !== undefined ? Number(st.recommended_parallel_in_mm) : recIn.mm;
+    const recInLabel = st.recommended_parallel_in_label || recIn.label;
+    const recInGripMm =
+      st.recommended_parallel_grip_in_mm !== undefined
+        ? Number(st.recommended_parallel_grip_in_mm)
+        : Math.max(0.0, jawHeightMm - recInMm);
+    const recInStickoutMm =
+      st.recommended_parallel_stickout_in_mm !== undefined
+        ? Number(st.recommended_parallel_stickout_in_mm)
+        : Math.max(0.0, stockHeightMm - recInGripMm);
+
+    const recMmVal = st.recommended_parallel_mm !== undefined ? Number(st.recommended_parallel_mm) : recMm.mm;
+    const recMmLabel = st.recommended_parallel_mm_label || recMm.label;
+    const recMmGripMm =
+      st.recommended_parallel_grip_mm !== undefined
+        ? Number(st.recommended_parallel_grip_mm)
+        : Math.max(0.0, jawHeightMm - recMmVal);
+    const recMmStickoutMm =
+      st.recommended_parallel_stickout_mm !== undefined
+        ? Number(st.recommended_parallel_stickout_mm)
+        : Math.max(0.0, stockHeightMm - recMmGripMm);
+
+    return {
+      isSoftJawSetup,
+      jawHeightMm: Number(jawHeightMm.toFixed(3)),
+      gripZMm: Number(gripZMm.toFixed(3)),
+      stockHeightMm: Number(stockHeightMm.toFixed(3)),
+      jawTopZMm: Number(jawTopZMm.toFixed(3)),
+      stockAboveViseMm: Number(stockAboveViseMm.toFixed(3)),
+      exactParallelMm: Number(exactParallelMm.toFixed(3)),
+      recInLabel,
+      recInMm: Number(recInMm.toFixed(3)),
+      recInGripMm: Number(recInGripMm.toFixed(3)),
+      recInStickoutMm: Number(recInStickoutMm.toFixed(3)),
+      recMmLabel,
+      recMmVal: Number(recMmVal.toFixed(3)),
+      recMmGripMm: Number(recMmGripMm.toFixed(3)),
+      recMmStickoutMm: Number(recMmStickoutMm.toFixed(3)),
+    };
+  }
+
   function formatSetupSheetMarkdown(sheet, units) {
     if (!sheet) return "";
     const u = normalizeDisplayUnits(
@@ -4865,8 +5115,50 @@
         ? "+" + (Number(pStart[2] || 10.0) / INCH_MM).toFixed(3) + " in"
         : "+" + Number(pStart[2] || 10.0).toFixed(1) + " mm";
       const checklist = isInch ? st.checklist_in || st.checklist || [] : st.checklist_mm || st.checklist || [];
+      const whMetrics = computeSetupWorkholdingMetrics(sheet, st);
       out.push("## " + st.title);
       out.push("- Work Offset: " + st.work_offset + " | Vise: " + st.vise_configuration);
+      if (whMetrics.isSoftJawSetup) {
+        out.push(
+          "- Clamping Face (Jaw Height): " +
+            formatLength(whMetrics.jawHeightMm, u, 2, 3) +
+            " | Stock Top Above Vise Top: " +
+            formatLength(whMetrics.stockAboveViseMm, u, 2, 3) +
+            " | Soft-Jaw Bite: " +
+            formatLength(whMetrics.gripZMm, u, 2, 3)
+        );
+      } else {
+        const parStr = isInch
+          ? whMetrics.recInLabel +
+            " (" +
+            (whMetrics.recInMm / INCH_MM).toFixed(3) +
+            " in; gives " +
+            formatLength(whMetrics.recInGripMm, u, 2, 3) +
+            " bite, " +
+            formatLength(whMetrics.recInStickoutMm, u, 2, 3) +
+            " above vise)"
+          : whMetrics.recMmLabel +
+            " (gives " +
+            formatLength(whMetrics.recMmGripMm, u, 2, 3) +
+            " bite, " +
+            formatLength(whMetrics.recMmStickoutMm, u, 2, 3) +
+            " above vise)";
+        out.push(
+          "- Clamping Face (Jaw Height): " +
+            formatLength(whMetrics.jawHeightMm, u, 2, 3) +
+            " | Stock Top Above Vise Top: " +
+            formatLength(whMetrics.stockAboveViseMm, u, 2, 3) +
+            " (Planned Bite: " +
+            formatLength(whMetrics.gripZMm, u, 2, 3) +
+            ")"
+        );
+        out.push(
+          "- Recommended Parallels: " +
+            parStr +
+            " | Exact Target Parallel: " +
+            formatLength(whMetrics.exactParallelMm, u, 2, 3)
+        );
+      }
       out.push("- Datum Origin: " + st.wcs_datum_description);
       out.push(
         "- Pre-Run OMP40-2 Position: X=" +
@@ -4890,6 +5182,7 @@
     }
     out.push("## Tool Crib & Renishaw OTS Calibration Schedule");
     for (const t of sheet.tools_schedule || []) {
+      const isPrb = t.ots_mode === "spindle_probe_master" || t.entity_type === "probe";
       const dStr = isInch
         ? "Ø" + Number(t.diameter_in).toFixed(4) + " in (" + Number(t.diameter_mm).toFixed(2) + " mm)"
         : "Ø" + Number(t.diameter_mm).toFixed(2) + " mm (" + Number(t.diameter_in).toFixed(4) + " in)";
@@ -4897,6 +5190,27 @@
       const otsPreview = isInch
         ? t.ots_macro_preview_in || t.ots_macro_preview
         : t.ots_macro_preview_mm || t.ots_macro_preview;
+      const geomParts = [];
+      if (!isPrb) {
+        const shMm = Number(t.shank_diameter_mm || t.diameter_mm || 0);
+        const locMm = Number(t.flute_length_mm || 0);
+        const expMm = Number(
+          t.exposed_shank_mm !== undefined ? t.exposed_shank_mm : Math.max(0, Number(t.stickout_mm || 0) - locMm)
+        );
+        const oalMm = Number(t.overall_length_mm || Number(t.stickout_mm || 0) + 28.0);
+        const shStr = isInch ? (shMm / INCH_MM).toFixed(4) + " in" : shMm.toFixed(2) + " mm";
+        geomParts.push(Math.max(1, Number(t.flutes || 3)) + "FL");
+        geomParts.push("Shank Ø" + shStr);
+        geomParts.push("LOC " + formatLength(locMm, u, 1, 3));
+        geomParts.push("Exposed Shaft " + formatLength(expMm, u, 1, 3));
+        geomParts.push("Stickout " + stkStr);
+        geomParts.push("OAL " + formatLength(oalMm, u, 1, 3));
+      } else {
+        geomParts.push("Stickout " + stkStr);
+      }
+      if (t.holder_label) {
+        geomParts.push(String(t.holder_label));
+      }
       out.push(
         "- T" +
           t.tool_number +
@@ -4906,8 +5220,8 @@
           t.label +
           " | " +
           dStr +
-          " | Stickout " +
-          stkStr +
+          " | " +
+          geomParts.join(" | ") +
           " | " +
           otsPreview +
           " | Ops: " +
@@ -5145,6 +5459,10 @@
     softJawCaseCache: null,
     activeFixtureMode: "part",
     selectedToolIds: new Set(),
+    defaultFlutes: 2,
+    toolFluteOverrides: {},
+    toolGeometryOverrides: {},
+    partFluteSelectedToolIds: new Set(),
     cribSearch: "",
     cribCategory: "all",
 
@@ -5162,6 +5480,12 @@
     pendingUploadFile: null,
     pendingUploadBase64: "",
     machiningBusy: false,
+    selectedUploadedCase: null,
+    uploadPreview: null,
+    previewBusy: false,
+    previewSeq: 0,
+    previewTimer: null,
+    previewStartMs: 0,
     replanProgressTimer: null,
     replanProgressStartMs: 0,
     replanLoadingStageFinal: false,
@@ -5174,6 +5498,9 @@
     uploadedCases: [],
     pendingDeleteTarget: null,
     deleteBusy: false,
+    exportNcScope: "all",
+    exportNcSelectedOps: new Set(),
+    exportNcSelectedOtsTools: new Set(),
 
     // Layout & Fair / Optimal-Chipload Physics Policy State
     layoutMode: "single", // "single" | "sbs"
@@ -5234,6 +5561,245 @@
       lastY: 0,
     },
   };
+
+  const FLUTE_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6, 8];
+
+  function normalizeFluteCount(raw, fallback) {
+    const fb = Number.isFinite(Number(fallback)) ? Math.max(1, Math.min(12, Math.round(Number(fallback)))) : 2;
+    if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return fb;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fb;
+    return Math.max(1, Math.min(12, Math.round(n)));
+  }
+
+  function isProbeToolRecord(t) {
+    return Boolean(
+      t && (String(t.entity_type || "").toLowerCase() === "probe" || String(t.ots_mode || "") === "spindle_probe_master")
+    );
+  }
+
+  function getEffectiveToolFlutes(tool) {
+    if (!tool || typeof tool !== "object") return normalizeFluteCount(state.defaultFlutes, 2);
+    if (isProbeToolRecord(tool)) return 1;
+    const tid = String(tool.tool_id || "");
+    if (tid && Object.prototype.hasOwnProperty.call(state.toolFluteOverrides, tid)) {
+      return normalizeFluteCount(state.toolFluteOverrides[tid], state.defaultFlutes);
+    }
+    return normalizeFluteCount(state.defaultFlutes, normalizeFluteCount(tool.flutes, 2));
+  }
+
+  function setToolFlutesForSingle(toolId, flutes) {
+    const tid = String(toolId || "").trim();
+    if (!tid) return;
+    const fl = normalizeFluteCount(flutes, state.defaultFlutes);
+    if (fl === normalizeFluteCount(state.defaultFlutes, 2)) {
+      delete state.toolFluteOverrides[tid];
+    } else {
+      state.toolFluteOverrides[tid] = fl;
+    }
+  }
+
+  function setToolFlutesForSubset(toolIds, flutes) {
+    const defFl = normalizeFluteCount(state.defaultFlutes, 2);
+    const fl = normalizeFluteCount(flutes, defFl);
+    if (!toolIds) return;
+    for (const rawId of toolIds) {
+      const tid = String(rawId || "").trim();
+      if (!tid) continue;
+      if (fl === defFl) {
+        delete state.toolFluteOverrides[tid];
+      } else {
+        state.toolFluteOverrides[tid] = fl;
+      }
+    }
+  }
+
+  function setToolFlutesForAll(flutes) {
+    const fl = normalizeFluteCount(flutes, 2);
+    state.defaultFlutes = fl;
+    state.toolFluteOverrides = {};
+    if (typeof document !== "undefined") {
+      const sel = document.getElementById("crib-modal-flutes");
+      if (sel) sel.value = String(fl);
+    }
+  }
+
+  function getEffectiveToolGeometry(tool) {
+    if (!tool || typeof tool !== "object") {
+      return {
+        flutes: normalizeFluteCount(state.defaultFlutes, 2),
+        flute_length_mm: 12.0,
+        stickout_mm: 24.0,
+        exposed_shank_mm: 12.0,
+        shank_diameter_mm: 6.35,
+        overall_length_mm: 52.0,
+      };
+    }
+    const baseStick = Math.max(2.0, Number(tool.stickout_mm || tool.holder_bottom_mm || 30.0));
+    const baseLoc = Math.max(1.0, Number(tool.flute_length_mm || 0.5 * baseStick));
+    const baseShank = Math.max(0.5, Number(tool.shank_diameter_mm || tool.diameter_mm || 6.0));
+    const baseOal = Math.max(baseStick, Number(tool.overall_length_mm || baseStick + 28.0));
+    if (isProbeToolRecord(tool)) {
+      return {
+        flutes: 1,
+        flute_length_mm: baseLoc,
+        stickout_mm: baseStick,
+        exposed_shank_mm: Math.max(0.0, baseStick - baseLoc),
+        shank_diameter_mm: baseShank,
+        overall_length_mm: baseOal,
+      };
+    }
+    const tid = String(tool.tool_id || "");
+    const ov = tid && state.toolGeometryOverrides && state.toolGeometryOverrides[tid];
+    let effLoc = baseLoc;
+    let effStick = baseStick;
+    let effShank = baseShank;
+    let effOal = baseOal;
+    if (ov && typeof ov === "object") {
+      const hasLoc = Number.isFinite(Number(ov.flute_length_mm)) && Number(ov.flute_length_mm) >= 1.0;
+      const hasStick = Number.isFinite(Number(ov.stickout_mm)) && Number(ov.stickout_mm) >= 2.0;
+      if (hasLoc) effLoc = Number(ov.flute_length_mm);
+      if (hasStick) {
+        effStick = Math.max(hasLoc ? effLoc : 2.0, Number(ov.stickout_mm));
+        if (!hasLoc && effStick < effLoc) effLoc = effStick;
+      } else if (hasLoc && effLoc > effStick) {
+        effStick = effLoc + 2.0;
+      }
+      if (Number.isFinite(Number(ov.shank_diameter_mm)) && Number(ov.shank_diameter_mm) >= 0.5) {
+        effShank = Number(ov.shank_diameter_mm);
+      }
+      if (Number.isFinite(Number(ov.overall_length_mm)) && Number(ov.overall_length_mm) >= effStick) {
+        effOal = Number(ov.overall_length_mm);
+      } else {
+        effOal = Math.max(effOal, effStick + 12.0);
+      }
+    }
+    return {
+      flutes: getEffectiveToolFlutes(tool),
+      flute_length_mm: Number(effLoc.toFixed(3)),
+      stickout_mm: Number(effStick.toFixed(3)),
+      exposed_shank_mm: Number(Math.max(0.0, effStick - effLoc).toFixed(3)),
+      shank_diameter_mm: Number(effShank.toFixed(4)),
+      overall_length_mm: Number(effOal.toFixed(3)),
+    };
+  }
+
+  function setToolGeometryOverride(toolId, patch) {
+    const tid = String(toolId || "").trim();
+    if (!tid || !patch || typeof patch !== "object") return;
+    if (!state.toolGeometryOverrides || typeof state.toolGeometryOverrides !== "object") {
+      state.toolGeometryOverrides = {};
+    }
+    const next = Object.assign({}, state.toolGeometryOverrides[tid] || {});
+    for (const k of ["flute_length_mm", "stickout_mm", "overall_length_mm", "shank_diameter_mm"]) {
+      if (!Object.prototype.hasOwnProperty.call(patch, k)) continue;
+      if (patch[k] === null || patch[k] === undefined || patch[k] === "") {
+        delete next[k];
+      } else {
+        const v = Number(patch[k]);
+        if (Number.isFinite(v) && v > 0) next[k] = Number(v.toFixed(4));
+      }
+    }
+    if (next.flute_length_mm !== undefined && next.stickout_mm !== undefined && next.stickout_mm < next.flute_length_mm) {
+      next.stickout_mm = next.flute_length_mm;
+    }
+    if (Object.keys(next).length > 0) {
+      state.toolGeometryOverrides[tid] = next;
+    } else {
+      delete state.toolGeometryOverrides[tid];
+    }
+  }
+
+  function clearToolGeometryOverride(toolId) {
+    const tid = String(toolId || "").trim();
+    if (!tid) return;
+    if (state.toolGeometryOverrides) delete state.toolGeometryOverrides[tid];
+    if (state.toolFluteOverrides) delete state.toolFluteOverrides[tid];
+  }
+
+  function buildFlutePayloadFields() {
+    const defFl = normalizeFluteCount(state.defaultFlutes, 2);
+    const cleaned = {};
+    const ov = state.toolFluteOverrides || {};
+    for (const tid of Object.keys(ov)) {
+      const v = normalizeFluteCount(ov[tid], defFl);
+      if (v !== defFl) cleaned[tid] = v;
+    }
+    const cleanedGeom = {};
+    const gov = state.toolGeometryOverrides || {};
+    for (const tid of Object.keys(gov)) {
+      const entry = gov[tid];
+      if (!entry || typeof entry !== "object") continue;
+      const spec = {};
+      for (const k of ["flute_length_mm", "stickout_mm", "overall_length_mm", "shank_diameter_mm"]) {
+        const num = Number(entry[k]);
+        if (Number.isFinite(num) && num > 0) spec[k] = Number(num.toFixed(4));
+      }
+      if (Object.keys(spec).length > 0) cleanedGeom[tid] = spec;
+    }
+    return {
+      default_flutes: defFl,
+      tool_flute_overrides: cleaned,
+      tool_geometry_overrides: cleanedGeom,
+    };
+  }
+
+  function hydrateFluteStateFromPlanOptions(planOpts) {
+    if (!planOpts || typeof planOpts !== "object") {
+      state.defaultFlutes = 2;
+      state.toolFluteOverrides = {};
+      state.toolGeometryOverrides = {};
+    } else {
+      state.defaultFlutes =
+        planOpts.default_flutes !== undefined && planOpts.default_flutes !== null
+          ? normalizeFluteCount(planOpts.default_flutes, 2)
+          : 2;
+      const nextOv = {};
+      if (planOpts.tool_flute_overrides && typeof planOpts.tool_flute_overrides === "object") {
+        for (const tid of Object.keys(planOpts.tool_flute_overrides)) {
+          nextOv[String(tid)] = normalizeFluteCount(planOpts.tool_flute_overrides[tid], state.defaultFlutes);
+        }
+      }
+      state.toolFluteOverrides = nextOv;
+      const nextGeom = {};
+      if (planOpts.tool_geometry_overrides && typeof planOpts.tool_geometry_overrides === "object") {
+        for (const tid of Object.keys(planOpts.tool_geometry_overrides)) {
+          const rawSpec = planOpts.tool_geometry_overrides[tid];
+          if (!rawSpec || typeof rawSpec !== "object") continue;
+          const cleaned = {};
+          for (const k of ["flute_length_mm", "stickout_mm", "overall_length_mm", "shank_diameter_mm"]) {
+            const val = Number(rawSpec[k]);
+            if (Number.isFinite(val) && val > 0) cleaned[k] = Number(val.toFixed(4));
+          }
+          if (Object.keys(cleaned).length > 0) nextGeom[String(tid)] = cleaned;
+        }
+      }
+      state.toolGeometryOverrides = nextGeom;
+    }
+    if (typeof document !== "undefined") {
+      const sel = document.getElementById("crib-modal-flutes");
+      if (sel) sel.value = String(state.defaultFlutes);
+    }
+  }
+
+  function buildFluteSelectEl(currentFlutes, onChangeFn, ariaLabel) {
+    const effFl = normalizeFluteCount(currentFlutes, state.defaultFlutes);
+    const vals = FLUTE_COUNT_OPTIONS.slice();
+    if (!vals.includes(effFl)) {
+      vals.push(effFl);
+      vals.sort((a, b) => a - b);
+    }
+    const sel = el(
+      "select",
+      { className: "tool-flute-select", "aria-label": ariaLabel || "Tool flute count" },
+      vals.map((n) => el("option", { value: String(n), text: n + " FL" }))
+    );
+    sel.value = String(effFl);
+    if (onChangeFn) {
+      sel.addEventListener("change", () => onChangeFn(normalizeFluteCount(sel.value, effFl), sel));
+    }
+    return sel;
+  }
 
   let renderer = null;
 
@@ -5309,7 +5875,7 @@
       tip_angle_deg: Number(
         seg && seg.tip_angle_deg !== undefined ? seg.tip_angle_deg : base.tip_angle_deg || 180.0
       ),
-      flutes: Math.max(1, Number(base.flutes || 3)),
+      flutes: Math.max(1, Number(base.flutes || 2)),
       flute_length_mm: Math.max(2.0, Number(base.flute_length_mm || rCut * 3.6)),
       shank_radius_mm: Math.max(0.25, Number(base.shank_radius_mm || (base.shank_diameter_mm ? 0.5 * base.shank_diameter_mm : rCut))),
       holder_bottom_mm: Math.max(6.0, Number(base.holder_bottom_mm || base.stickout_mm || rCut * 5.2)),
@@ -5361,36 +5927,12 @@
     const u = normalizeDisplayUnits(state.displayUnits);
     const caseData = state.currentCase;
     const variant = state.currentVariant;
-    const cid = String(caseData.case_id || "part");
-    const dlBaseId = cid.endsWith("__softjaws") ? cid.slice(0, -10) + "_softjaws" : cid;
-    dlNc.setAttribute("download", dlBaseId + (u === "inch" ? "_in.nc" : "_mm.nc"));
+    dlNc.textContent = u === "inch" ? "Export G-Code G20 (.nc)…" : "Export G-Code G21 (.nc)…";
 
     const isDefaultShopPolicy =
       state.speedPolicy === "optimal_chipload" &&
       Math.abs(state.aggressiveness - 1.0) < 1e-3 &&
       (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId);
-
-    const staticUrl =
-      u === "inch"
-        ? variant.haas_nc_inch_url || (normalizeDisplayUnits(variant.output_units || caseData.output_units || "mm") === "inch" ? variant.haas_nc_url : "")
-        : variant.haas_nc_mm_url || (normalizeDisplayUnits(variant.output_units || caseData.output_units || "mm") === "mm" ? variant.haas_nc_url : "");
-
-    if (isDefaultShopPolicy && staticUrl) {
-      dlNc.setAttribute("href", staticUrl);
-      dlNc.textContent = u === "inch" ? "G-Code G20 (.nc)" : "G-Code G21 (.nc)";
-    } else if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
-      const prog = buildGcodeProgramForActiveVariant("haas_ngc");
-      const blob = new Blob([(prog.text || "") + "\n"], { type: "text/plain;charset=utf-8" });
-      state.dlNcBlobUrl = URL.createObjectURL(blob);
-      dlNc.setAttribute("href", state.dlNcBlobUrl);
-      dlNc.textContent = u === "inch" ? "G-Code G20 (.nc)" : "G-Code G21 (.nc)";
-    } else if (variant.haas_nc_url) {
-      dlNc.setAttribute("href", variant.haas_nc_url);
-      dlNc.textContent = "G-Code (.nc)";
-    } else if (variant.camotics_nc_url) {
-      dlNc.setAttribute("href", variant.camotics_nc_url);
-      dlNc.textContent = "RS-274 (.nc)";
-    }
 
     const dlSoftJaws = document.getElementById("dl-softjaws-nc");
     if (dlSoftJaws) {
@@ -6341,6 +6883,11 @@
       (state.machineConfig && Number(state.machineConfig.probe_tool_number)) ||
       10;
     const sjProbeKey = String(sjProbeNum);
+    const sjTaper = formatMachineHolderTaper(
+      (parentCase && parentCase.machine_config) ||
+        (parentCase && parentCase.cad_metadata && parentCase.cad_metadata.machine_config) ||
+        state.machineConfig
+    );
     const sjTools = {
       [sjProbeKey]: {
         tool_number: sjProbeNum,
@@ -6351,6 +6898,10 @@
         cutter_radius_mm: 3.0,
         flute_length_mm: 40.0,
         shank_radius_mm: 2.0,
+        shank_diameter_mm: 4.0,
+        overall_length_mm: 78.0,
+        holder_taper: sjTaper,
+        holder_description: sjTaper + " Optical Probe Shank",
         holder_radius_mm: 20.0,
         holder_bottom_mm: 52.0,
         holder_height_mm: 42.0,
@@ -6359,13 +6910,17 @@
       "1": {
         tool_number: 1,
         tool_id: dRough <= 6.5 ? "sj_em_6mm" : "sj_em_10mm",
-        nominal_label: "Ø" + dRough + " mm 3FL 6061 ZrN Flat End Mill",
+        nominal_label: "Ø" + dRough + " mm 6061 ZrN Flat End Mill",
         entity_type: "flat end mill",
         diameter_mm: dRough,
         cutter_radius_mm: rRough,
-        flutes: 3,
+        flutes: 2,
         flute_length_mm: dRough <= 6.5 ? 18.0 : 22.0,
         shank_radius_mm: rRough,
+        shank_diameter_mm: dRough,
+        overall_length_mm: dRough <= 6.5 ? 60.0 : 65.0,
+        holder_taper: sjTaper,
+        holder_description: sjTaper + " ER20",
         holder_radius_mm: dRough <= 6.5 ? 16.0 : 19.0,
         holder_bottom_mm: dRough <= 6.5 ? 32.0 : 36.0,
         holder_height_mm: 44.0,
@@ -6374,13 +6929,17 @@
       "2": {
         tool_number: 2,
         tool_id: dFin <= 4.2 ? "sj_em_4mm" : "sj_em_5mm",
-        nominal_label: "Ø" + dFin + " mm 3FL 6061 ZrN Flat End Mill",
+        nominal_label: "Ø" + dFin + " mm 6061 ZrN Flat End Mill",
         entity_type: "flat end mill",
         diameter_mm: dFin,
         cutter_radius_mm: rFin,
-        flutes: 3,
+        flutes: 2,
         flute_length_mm: 16.0,
         shank_radius_mm: 3.0,
+        shank_diameter_mm: 6.0,
+        overall_length_mm: 58.0,
+        holder_taper: sjTaper,
+        holder_description: sjTaper + " ER16",
         holder_radius_mm: 16.0,
         holder_bottom_mm: 32.0,
         holder_height_mm: 42.0,
@@ -6389,9 +6948,9 @@
     };
 
     const sjOps = [
-      { op_index: 1, op_id: "sj_op1_wips_probe", op_kind: "wips_probe", setup_index: 1, work_offset: "G56", tool_number: sjProbeNum, tool_label: sjTools[sjProbeKey].nominal_label, holder_label: "BT30 Probe", spindle_rpm: 0, base_feed_mm_s: 25.0 },
-      { op_index: 2, op_id: "sj_op_pocket_rough", op_kind: "levelset_rough", setup_index: 1, work_offset: "G56", tool_number: 1, tool_label: sjTools["1"].nominal_label, holder_label: "BT30 ER20", spindle_rpm: 12000, base_feed_mm_s: 22.0 },
-      { op_index: 3, op_id: "sj_op_contour_finish", op_kind: "contour_finish", setup_index: 1, work_offset: "G56", tool_number: 2, tool_label: sjTools["2"].nominal_label, holder_label: "BT30 ER16", spindle_rpm: 14000, base_feed_mm_s: 16.0 },
+      { op_index: 1, op_id: "sj_op1_wips_probe", op_kind: "wips_probe", setup_index: 1, work_offset: "G56", tool_number: sjProbeNum, tool_label: sjTools[sjProbeKey].nominal_label, holder_label: sjTaper + " Probe", spindle_rpm: 0, base_feed_mm_s: 25.0 },
+      { op_index: 2, op_id: "sj_op_pocket_rough", op_kind: "levelset_rough", setup_index: 1, work_offset: "G56", tool_number: 1, tool_label: sjTools["1"].nominal_label, holder_label: sjTaper + " ER20", spindle_rpm: 12000, base_feed_mm_s: 22.0 },
+      { op_index: 3, op_id: "sj_op_contour_finish", op_kind: "contour_finish", setup_index: 1, work_offset: "G56", tool_number: 2, tool_label: sjTools["2"].nominal_label, holder_label: sjTaper + " ER16", spindle_rpm: 14000, base_feed_mm_s: 16.0 },
     ];
 
     // Precompute contoured roughing scanlines & iso-contour finishing polylines once across variants
@@ -7006,7 +7565,7 @@
         Number(segs[0].tool_number || 1) === probeToolNum ||
         Number(segs[0].tool_number || 1) >= 90 ||
         String(segs[0].entity_type || "").toLowerCase() === "probe");
-    if (!firstIsProbe) {
+    if (!firstIsProbe && !optCfg.skipFallbackProbe) {
       const initWcsInfo = wcsCodesForOffset(
         caseData && caseData.is_soft_jaw_fixture
           ? "G56"
@@ -7044,7 +7603,7 @@
     }
 
     let curTool = -1;
-    let curSetup = 1;
+    let curSetup = segs.length > 0 ? Number(segs[0].setup_index || 1) : 1;
     let curWorkOffset = "";
     let curOpKind = "";
     let lastModal = "";
@@ -7230,6 +7789,222 @@
       text: lines.join("\n"),
       segToLine,
       lineToSeg,
+    };
+  }
+
+  function buildFilteredGcodeExport(caseData, variant, dialectId, units, exportOpts) {
+    if (!caseData || !variant || !variant.plan || !Array.isArray(variant.plan.segments)) {
+      return { ok: false, error: "No active toolpath loaded to export." };
+    }
+    const dial = DIALECT_LABELS[dialectId] ? dialectId : "haas_ngc";
+    const dialExt = dial === "mazak" ? ".eia" : ".nc";
+    const u = normalizeDisplayUnits(units || "mm");
+    const opts = exportOpts || {};
+    const scope = String(opts.scope || "all").toLowerCase();
+    const allSegs = variant.plan.segments || [];
+    const allOps = deriveCaseOperations(caseData, variant);
+
+    let filteredSegs = allSegs;
+    let selectedKeys = null;
+    if (scope === "g54") {
+      filteredSegs = allSegs.filter(
+        (s) => Number(s.setup_index || 1) === 1 || String(s.work_offset || "").toUpperCase() === "G54"
+      );
+    } else if (scope === "g55") {
+      filteredSegs = allSegs.filter(
+        (s) => Number(s.setup_index || 1) === 2 || String(s.work_offset || "").toUpperCase() === "G55"
+      );
+    } else if (scope === "custom") {
+      const rawList = Array.isArray(opts.selectedOpKeys)
+        ? opts.selectedOpKeys
+        : opts.selectedOpKeys instanceof Set
+          ? Array.from(opts.selectedOpKeys)
+          : [];
+      selectedKeys = new Set(rawList.map((k) => String(k)));
+      if (selectedKeys.size === 0) {
+        return { ok: false, error: "Select at least one toolpath to export." };
+      }
+      filteredSegs = allSegs.filter((s) => selectedKeys.has(resolveSegmentOpKey(s)));
+    }
+
+    if (!filteredSegs.length) {
+      return { ok: false, error: "No toolpath segments match the selected export scope." };
+    }
+
+    const cid = String(caseData.case_id || "part");
+    const dlBase = cid.endsWith("__softjaws") ? cid.slice(0, -10) + "_softjaws" : cid;
+    const unitTag = u === "inch" ? "in" : "mm";
+    let scopeSlug = "";
+    let setupLabel = "Full Program";
+    if (scope === "g54") {
+      scopeSlug = "_g54";
+      setupLabel = "Setup 1 (G54)";
+    } else if (scope === "g55") {
+      scopeSlug = "_g55";
+      setupLabel = "Setup 2 (G55)";
+    } else if (scope === "custom" && selectedKeys) {
+      if (selectedKeys.size === 1) {
+        const onlyKey = Array.from(selectedKeys)[0];
+        const safeOp = onlyKey.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32) || "op";
+        scopeSlug = "_" + safeOp;
+        const matchedOp = allOps.find((o) => o.key === onlyKey);
+        setupLabel = matchedOp ? matchedOp.workOffset + " · " + matchedOp.shortKind : onlyKey;
+      } else {
+        scopeSlug = "_custom_" + selectedKeys.size + "ops";
+        setupLabel = selectedKeys.size + " Selected Toolpaths";
+      }
+    }
+    const filename = dlBase + scopeSlug + "_" + unitTag + dialExt;
+
+    const filteredVariant = Object.assign({}, variant, {
+      plan: Object.assign({}, variant.plan, { segments: filteredSegs }),
+    });
+    const skipFallbackProbe = scope === "custom" ? !Boolean(opts.includeAutoProbe) : false;
+
+    const prog = synthesizeClientGcode(caseData, filteredVariant, dial, u, {
+      stockMaterialId: opts.stockMaterialId,
+      speedPolicy: opts.speedPolicy,
+      aggressiveness: opts.aggressiveness,
+      defaultSpindleRpm: opts.defaultSpindleRpm,
+      maxSpindleRpm: opts.maxSpindleRpm,
+      minSpindleRpm: opts.minSpindleRpm,
+      probeToolNumber: opts.probeToolNumber,
+      skipFallbackProbe,
+    });
+
+    const usedOps = new Set();
+    const usedTools = new Set();
+    let totalDur = 0.0;
+    for (let i = 0; i < filteredSegs.length; i++) {
+      const s = filteredSegs[i];
+      usedOps.add(resolveSegmentOpKey(s));
+      usedTools.add(Number(s.tool_number || 1));
+      totalDur += Number(s.duration_s || 0.0);
+    }
+
+    return {
+      ok: true,
+      filename,
+      text: (prog.text || "") + "\n",
+      lineCount: Array.isArray(prog.lines) ? prog.lines.length : 0,
+      opCount: usedOps.size,
+      toolCount: usedTools.size,
+      totalDurationS: Number(totalDur.toFixed(2)),
+      setupLabel,
+    };
+  }
+
+  function buildOtsToolMeasureGcodeExport(caseData, dialectId, units, exportOpts) {
+    if (!caseData) {
+      return { ok: false, error: "No active part loaded." };
+    }
+    const dial = DIALECT_LABELS[dialectId] ? dialectId : "haas_ngc";
+    const info = DIALECT_LABELS[dial];
+    const dialExt = dial === "mazak" ? ".eia" : ".nc";
+    const u = normalizeDisplayUnits(units || "mm");
+    const isInch = u === "inch";
+    const opts = exportOpts || {};
+    const sheet = resolveCaseSetupSheet(caseData, opts.variant || null);
+    const allSched = (sheet && Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : []).filter(
+      (t) => !isProbeToolRecord(t)
+    );
+    let selectedTools = allSched;
+    if (opts.selectedToolNumbers !== undefined && opts.selectedToolNumbers !== null) {
+      const rawNums = Array.isArray(opts.selectedToolNumbers)
+        ? opts.selectedToolNumbers
+        : opts.selectedToolNumbers instanceof Set
+          ? Array.from(opts.selectedToolNumbers)
+          : [];
+      const numSet = new Set(rawNums.map((n) => Number(n)));
+      selectedTools = allSched.filter((t) => numSet.has(Number(t.tool_number)));
+    }
+    if (!selectedTools.length) {
+      return { ok: false, error: "Select at least one cutting tool to measure on WIPS OTS." };
+    }
+
+    const cid = String(caseData.case_id || "part");
+    const dlBase = cid.endsWith("__softjaws") ? cid.slice(0, -10) + "_softjaws" : cid;
+    const unitTag = isInch ? "in" : "mm";
+    const filename = dlBase + "_wips_ots_measure_" + unitTag + dialExt;
+
+    const lines = [];
+    if (dial !== "mazak" && dial !== "rs274") lines.push("%");
+    const progNum = "O" + String(Number((sheet && sheet.program_number) || 2001) + 90).padStart(5, "0");
+    lines.push(progNum + " (" + sanitizeGcodeComment("WIPS OTS ONE-TIME TOOL MEASURE - " + dlBase) + ")");
+    lines.push("(USE ONCE BEFORE RUNNING G54/G55 MACHINING PROGRAM; OFFSETS SAVE TO H#/D#)");
+    lines.push(dial === "rs274" ? "G90 G94 G17 G91.1 G40 G49 G80" : "G90 G94 G17 G40 G49 G80");
+    lines.push(isInch ? "G20" : "G21");
+    const safeRetract = dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0";
+    lines.push(safeRetract);
+    if (dial === "fanuc" || dial === "makino") lines.push("G90");
+
+    const fmtLenG = (mmVal, decIn, decMm) => {
+      const v = Number(mmVal || 0);
+      return isInch ? (v / INCH_MM).toFixed(decIn) : v.toFixed(decMm);
+    };
+
+    for (const t of selectedTools) {
+      const tn = Math.max(1, Math.round(Number(t.tool_number || 1)));
+      const g = getEffectiveToolGeometry(t);
+      const dMm = Number(t.diameter_mm || 6.0);
+      const stkMm = Number(g.stickout_mm || t.stickout_mm || 30.0);
+      const otsInfo = classifyOtsModeForTool(t.entity_type, dMm, true);
+      const bArg = otsInfo.mode === "ots_length_and_diameter" ? "B3." : "B1.";
+      const eStr = fmtLenG(Math.max(5.0, stkMm), 3, 2);
+      const dStr = fmtLenG(Math.max(0.2, dMm), 4, 3);
+      lines.push("(MEASURE T" + tn + " - " + sanitizeGcodeComment(t.label || "Cutting Tool") + ")");
+      lines.push("T" + tn + " M06");
+      if (dial === "haas_ngc") {
+        lines.push(
+          "G65 P9995 A0. " +
+            bArg +
+            " C2. T" +
+            tn +
+            ". E" +
+            eStr +
+            " D" +
+            dStr +
+            " (OTS MEASURE H" +
+            tn +
+            (bArg === "B3." ? " + D" + tn : "") +
+            ")"
+        );
+      } else if (dial === "rs274") {
+        lines.push("G38.2 Z" + fmtLenG(-25.0, 4, 3) + " F" + (isInch ? "6.00" : "150.0") + " (OTS TOUCH H" + tn + ")");
+        lines.push("G10 L1 P" + tn + " Z0.0 R" + fmtLenG(0.5 * dMm, 4, 3) + " (STORE H" + tn + "/D" + tn + ")");
+      } else {
+        lines.push("G65 P9832 (OTS PROBE ON)");
+        lines.push(
+          "G65 P9857 " +
+            bArg +
+            " T" +
+            tn +
+            ". D" +
+            dStr +
+            " (OTS MEASURE H" +
+            tn +
+            (bArg === "B3." ? " + D" + tn : "") +
+            ")"
+        );
+        lines.push("G65 P9833 (OTS PROBE OFF)");
+      }
+      lines.push(safeRetract);
+      if (dial === "fanuc" || dial === "makino") lines.push("G90");
+    }
+
+    lines.push("M05");
+    lines.push("M30");
+    if (dial !== "mazak" && dial !== "rs274") lines.push("%");
+
+    return {
+      ok: true,
+      filename,
+      text: lines.join("\n") + "\n",
+      lineCount: lines.length,
+      opCount: selectedTools.length,
+      toolCount: selectedTools.length,
+      totalDurationS: Number((selectedTools.length * 14.0).toFixed(1)),
+      setupLabel: "WIPS OTS One-Time Tool Measurement (" + info.label + ")",
     };
   }
 
@@ -7894,6 +8669,26 @@
     state.workholding = resolveCaseWorkholding(caseData);
     state.opFilterMode = "all";
     state.selectedOpKeys = new Set();
+    if (!caseData.is_soft_jaw_fixture) {
+      state.partFluteSelectedToolIds = new Set();
+      const planOpts = (caseData.cad_metadata && caseData.cad_metadata.plan_options) || null;
+      hydrateFluteStateFromPlanOptions(planOpts);
+      if (planOpts && Array.isArray(planOpts.allowed_tool_ids) && planOpts.allowed_tool_ids.length > 0) {
+        state.selectedToolIds = new Set(planOpts.allowed_tool_ids.map(String));
+        updateModalCribBadge();
+      } else if (caseData.tools_table && typeof caseData.tools_table === "object") {
+        const tblEntries = Array.isArray(caseData.tools_table)
+          ? caseData.tools_table
+          : Object.values(caseData.tools_table);
+        const cutIds = tblEntries
+          .filter((t) => t && !isProbeToolRecord(t) && t.tool_id)
+          .map((t) => String(t.tool_id));
+        if (cutIds.length > 0 && state.selectedToolIds.size === 0) {
+          state.selectedToolIds = new Set(cutIds);
+          updateModalCribBadge();
+        }
+      }
+    }
 
     let targetMesh = null;
     if (caseData.inline_target_mesh && caseData.inline_target_mesh.positions) {
@@ -8056,7 +8851,101 @@
   }
 
   // --- Load Benchmark or Uploaded CAD Case ---
-  async function loadCase(caseJsonUrl, preferredVariantId) {
+  const SAFE_PART_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+  function parsePartIdFromSearch(searchStr) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get("part") || "").trim();
+      if (!raw || raw.length > 96 || !SAFE_PART_ID_RE.test(raw)) return "";
+      return raw.endsWith("__softjaws") ? raw.slice(0, -10) : raw;
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function buildPartUrl(pathname, searchStr, partId) {
+    const basePath = String(pathname || "/") || "/";
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const cleaned = String(partId || "").trim();
+      const normId = cleaned.endsWith("__softjaws") ? cleaned.slice(0, -10) : cleaned;
+      if (normId && normId.length <= 96 && SAFE_PART_ID_RE.test(normId)) {
+        params.set("part", normId);
+      } else {
+        params.delete("part");
+      }
+      const qs = params.toString();
+      return qs ? basePath + "?" + qs : basePath;
+    } catch (_err) {
+      return basePath;
+    }
+  }
+
+  function syncUrlForPart(partId, pushHistory) {
+    if (typeof window === "undefined" || !window.history || !window.location) return;
+    const targetUrl = buildPartUrl(window.location.pathname, window.location.search, partId);
+    const currentUrl = window.location.pathname + window.location.search;
+    if (targetUrl === currentUrl) return;
+    try {
+      if (pushHistory && window.history.pushState) {
+        window.history.pushState({ partId: String(partId || "") }, "", targetUrl);
+      } else if (window.history.replaceState) {
+        window.history.replaceState({ partId: String(partId || "") }, "", targetUrl);
+      }
+    } catch (_err) {
+      // ignore sandboxed history errors
+    }
+  }
+
+  function setPartSelectedUi(hasPart) {
+    if (typeof document === "undefined" || !document.body) return;
+    document.body.classList.toggle("part-picker-landing", !hasPart);
+    if (hasPart) {
+      const modal = document.getElementById("upload-modal");
+      if (modal) modal.classList.add("hidden");
+      if (typeof window !== "undefined") {
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new Event("resize"));
+        });
+      }
+    }
+  }
+
+  function findCaseOptionByPartId(partId) {
+    if (!partId) return null;
+    const select = document.getElementById("case-select");
+    if (select) {
+      const matched = Array.from(select.options).find(
+        (opt) => String(opt.getAttribute("data-cid") || "") === partId
+      );
+      if (matched) return { case_id: partId, case_json_url: matched.value };
+    }
+    const manifestCases = (state.manifest && Array.isArray(state.manifest.cases) && state.manifest.cases) || [];
+    const fromManifest = manifestCases.find((c) => c && String(c.case_id || "") === partId);
+    if (fromManifest) return fromManifest;
+    const fromUploaded = (state.uploadedCases || []).find((c) => c && String(c.case_id || "") === partId);
+    return fromUploaded || null;
+  }
+
+  function enterNewPartLanding(pushHistory) {
+    state.playing = false;
+    state.currentCase = null;
+    state.currentCaseUrl = "";
+    state.currentVariant = null;
+    state.parentPartCase = null;
+    state.parentPartCaseUrl = "";
+    state.parentTargetPositions = null;
+    state.softJawCaseCache = null;
+    state.activeFixtureMode = "part";
+    state.selectedUploadedCase = null;
+    state.uploadPreview = null;
+    syncUrlForPart("", Boolean(pushHistory));
+    setPartSelectedUi(false);
+    openUploadModal();
+  }
+
+  async function loadCase(caseJsonUrl, preferredVariantId, loadOpts) {
     const mySeq = ++state.loadSeq;
     try {
       clearError();
@@ -8067,7 +8956,21 @@
       state.parentPartCaseUrl = caseJsonUrl;
       state.parentTargetPositions = null;
       state.softJawCaseCache = null;
+      setPartSelectedUi(true);
       await applyCaseDataToViewer(caseData, caseJsonUrl, preferredVariantId, mySeq);
+      const cid = String(caseData.case_id || "");
+      const ownerCid = cid.endsWith("__softjaws") ? cid.slice(0, -10) : cid;
+      if (ownerCid) {
+        const cleanUrl = String(caseJsonUrl || "").split("?")[0];
+        const select = document.getElementById("case-select");
+        if (select) {
+          const optMatch = Array.from(select.options).find(
+            (o) => o.getAttribute("data-cid") === ownerCid || String(o.value || "").split("?")[0] === cleanUrl
+          );
+          if (optMatch) select.value = optMatch.value;
+        }
+        syncUrlForPart(ownerCid, !(loadOpts && loadOpts.skipHistoryPush));
+      }
     } catch (err) {
       showError(err.message || "Unable to load benchmark part.");
     }
@@ -8384,8 +9287,22 @@
 
   function updateModalCribBadge() {
     const badge = document.getElementById("modal-crib-count");
+    const usedCount =
+      state.uploadPreview && Array.isArray(state.uploadPreview.usedToolIds)
+        ? state.uploadPreview.usedToolIds.length
+        : 0;
     if (badge) {
-      badge.textContent = String(state.selectedToolIds.size);
+      badge.textContent =
+        usedCount > 0
+          ? usedCount + " used · " + state.selectedToolIds.size
+          : String(state.selectedToolIds.size);
+    }
+    const modalCnt = document.getElementById("crib-modal-count");
+    if (modalCnt) {
+      modalCnt.textContent =
+        state.selectedToolIds.size +
+        " tools selected" +
+        (usedCount > 0 ? " (" + usedCount + " used by part)" : "");
     }
   }
 
@@ -8497,6 +9414,26 @@
 
     const listContainer = el("div", { className: "crib-list" });
     const countSpan = el("span", { className: "accent-mono" });
+    let lastFilteredCutIds = [];
+
+    const bulkFluteSel = buildFluteSelectEl(
+      state.defaultFlutes,
+      null,
+      "Default flute count for bulk assignment"
+    );
+    const btnFluteAll = el("button", { type: "button", className: "btn btn-tiny", text: "Apply to All" });
+    const btnFluteChecked = el("button", { type: "button", className: "btn btn-tiny", text: "Apply to Checked" });
+    const btnFluteFiltered = el("button", { type: "button", className: "btn btn-tiny", text: "Apply to Filtered" });
+
+    function refreshCribFluteButtons() {
+      const chkCutIds = all3AxisTools
+        .filter((t) => !isProbeToolRecord(t) && state.selectedToolIds.has(t.tool_id))
+        .map((t) => t.tool_id);
+      btnFluteChecked.textContent = "Apply to Checked (" + chkCutIds.length + ")";
+      btnFluteChecked.disabled = chkCutIds.length === 0;
+      btnFluteFiltered.textContent = "Apply to Filtered (" + lastFilteredCutIds.length + ")";
+      btnFluteFiltered.disabled = lastFilteredCutIds.length === 0;
+    }
 
     function populateFilteredList() {
       const q = state.cribSearch.trim().toLowerCase();
@@ -8512,56 +9449,90 @@
         }
         return true;
       });
+      lastFilteredCutIds = filtered.filter((t) => !isProbeToolRecord(t)).map((t) => t.tool_id);
 
       const checkedInUnit = all3AxisTools.filter(
         (t) => state.selectedToolIds.has(t.tool_id) && (state.unitSystem === "both" || t.unit_system === state.unitSystem)
       ).length;
       countSpan.textContent = checkedInUnit + " available tools selected (" + filtered.length + " shown)";
+      refreshCribFluteButtons();
 
       listContainer.replaceChildren();
       const cap = Math.min(filtered.length, 260);
       for (let i = 0; i < cap; i++) {
         const t = filtered[i];
         const isChecked = state.selectedToolIds.has(t.tool_id);
+        const isPrbTool = isProbeToolRecord(t);
         const chk = el("input", { type: "checkbox" });
         chk.checked = isChecked;
 
         const isInch = t.unit_system === "inches";
         const dispIn = normalizeDisplayUnits(state.displayUnits) === "inch";
+        const gTool = getEffectiveToolGeometry(t);
         const diamText = dispIn
           ? t.diameter_in.toFixed(4) + '" (' + t.diameter_mm.toFixed(2) + "mm)"
           : "Ø" + t.diameter_mm.toFixed(2) + " mm (" + t.diameter_in.toFixed(4) + '")';
         const locText = dispIn
-          ? (Number(t.flute_length_mm || 0) / INCH_MM).toFixed(2) + "in"
-          : Number(t.flute_length_mm || 0).toFixed(1) + "mm";
+          ? (Number(gTool.flute_length_mm || 0) / INCH_MM).toFixed(2) + "in"
+          : Number(gTool.flute_length_mm || 0).toFixed(1) + "mm";
+        const stkMm = Number(gTool.stickout_mm || 0);
+        const oalMm = Number(gTool.overall_length_mm || stkMm + 28.0);
+        const shkMm = Number(gTool.shank_diameter_mm || t.diameter_mm || 0);
+        const stkText = formatLength(stkMm, dispIn ? "inch" : "mm", 1, 2);
+        const oalText = formatLength(oalMm, dispIn ? "inch" : "mm", 1, 2);
+        const shkText = dispIn ? (shkMm / INCH_MM).toFixed(3) + '"' : shkMm.toFixed(1) + "mm";
+        const taperText = String(t.holder_taper || formatMachineHolderTaper(state.machineConfig));
+        const effFlutes = gTool.flutes;
+        const makeSubText = (flVal) =>
+          diamText +
+          " · " +
+          flVal +
+          "FL · LOC " +
+          locText +
+          " · Shank Ø" +
+          shkText +
+          " · Stickout " +
+          stkText +
+          " · OAL " +
+          oalText +
+          " · " +
+          taperText;
+        const subEl = el("div", {
+          className: "crib-item-sub",
+          text: makeSubText(effFlutes),
+        });
+
+        const badgesChildren = [];
+        if (!isPrbTool) {
+          const perFluteSel = buildFluteSelectEl(
+            effFlutes,
+            (newFl) => {
+              setToolFlutesForSingle(t.tool_id, newFl);
+              subEl.textContent = makeSubText(newFl);
+            },
+            "Flutes for " + String(t.nominal_label || t.tool_id)
+          );
+          badgesChildren.push(perFluteSel);
+        }
+        badgesChildren.push(
+          el("span", {
+            className: isInch ? "crib-badge crib-badge-us" : "crib-badge crib-badge-mm",
+            text: isInch ? "US" : "MM",
+          })
+        );
 
         const row = el(
-          "label",
+          "div",
           { className: isChecked ? "crib-item crib-item-checked" : "crib-item" },
           [
-            el("div", { className: "crib-item-left" }, [
+            el("label", { className: "crib-item-left" }, [
               chk,
               el("div", null, [
                 el("div", { className: "crib-item-title", text: t.nominal_label }),
-                el("div", {
-                  className: "crib-item-sub",
-                  text:
-                    diamText +
-                    " · " +
-                    t.flutes +
-                    "FL · LOC " +
-                    locText +
-                    " · " +
-                    (t.holder_taper || "BT30"),
-                }),
+                subEl,
               ]),
             ]),
-            el("div", { className: "crib-badges" }, [
-              el("span", {
-                className: isInch ? "crib-badge crib-badge-us" : "crib-badge crib-badge-mm",
-                text: isInch ? "US" : "MM",
-              }),
-            ]),
+            el("div", { className: "crib-badges" }, badgesChildren),
           ]
         );
 
@@ -8580,11 +9551,35 @@
               (state.unitSystem === "both" || item.unit_system === state.unitSystem)
           ).length;
           countSpan.textContent = newChecked + " available tools selected (" + filtered.length + " shown)";
+          refreshCribFluteButtons();
         });
 
         listContainer.appendChild(row);
       }
     }
+
+    btnFluteAll.addEventListener("click", () => {
+      setToolFlutesForAll(bulkFluteSel.value);
+      populateFilteredList();
+    });
+    btnFluteChecked.addEventListener("click", () => {
+      const chkCutIds = all3AxisTools
+        .filter((t) => !isProbeToolRecord(t) && state.selectedToolIds.has(t.tool_id))
+        .map((t) => t.tool_id);
+      setToolFlutesForSubset(chkCutIds, bulkFluteSel.value);
+      populateFilteredList();
+    });
+    btnFluteFiltered.addEventListener("click", () => {
+      setToolFlutesForSubset(lastFilteredCutIds, bulkFluteSel.value);
+      populateFilteredList();
+    });
+    const fluteRow = el("div", { className: "crib-flutes-row" }, [
+      el("span", { className: "tool-flutes-bar-label", text: "Flutes:" }),
+      bulkFluteSel,
+      btnFluteAll,
+      btnFluteChecked,
+      btnFluteFiltered,
+    ]);
 
     searchInput.addEventListener("input", () => {
       state.cribSearch = searchInput.value;
@@ -8622,7 +9617,7 @@
     populateFilteredList();
 
     container.appendChild(
-      el("div", { className: "crib-panel" }, [topRow, presetRow, filterRow, summaryStrip, listContainer])
+      el("div", { className: "crib-panel" }, [topRow, presetRow, fluteRow, filterRow, summaryStrip, listContainer])
     );
   }
 
@@ -8722,6 +9717,10 @@
 
   // --- 2-Panel Shop Setup Sheet SVG Diagram (Top XY Table + Front XZ Elevation) ---
   function buildSetupSheetDiagramSvg(sheet, setupObj) {
+    const u = normalizeDisplayUnits(state.displayUnits);
+    const isInch = u === "inch";
+    const fmtDim = (mmVal) => (isInch ? (Number(mmVal || 0) / INCH_MM).toFixed(3) + " in" : Number(mmVal || 0).toFixed(2) + " mm");
+    const whm = computeSetupWorkholdingMetrics(sheet, setupObj);
     const dims = sheet.stock_dims_mm || [50, 40, 15];
     const pDims = sheet.part_dims_mm || [dims[0] - 2, dims[1] - 2, dims[2] - 2];
     const lx = Math.max(12.0, Number(dims[0] || 50));
@@ -8756,9 +9755,9 @@
     const nodes = [];
 
     // Outer frame + Left/Right panel backgrounds
-    nodes.push(svgEl("rect", { x: "2", y: "2", width: "536", height: "214", rx: "6", class: "setup-svg-bg" }));
-    nodes.push(svgEl("rect", { x: "8", y: "24", width: "256", height: "184", rx: "4", class: "setup-svg-pane" }));
-    nodes.push(svgEl("rect", { x: "274", y: "24", width: "258", height: "184", rx: "4", class: "setup-svg-pane" }));
+    nodes.push(svgEl("rect", { x: "2", y: "2", width: "536", height: "198", rx: "6", class: "setup-svg-bg" }));
+    nodes.push(svgEl("rect", { x: "8", y: "24", width: "256", height: "168", rx: "4", class: "setup-svg-pane" }));
+    nodes.push(svgEl("rect", { x: "274", y: "24", width: "258", height: "168", rx: "4", class: "setup-svg-pane" }));
 
     // Panel Titles
     nodes.push(
@@ -8918,8 +9917,8 @@
 
     // Billet XY dimension label
     nodes.push(
-      svgEl("text", { x: String(topCx), y: "199", "text-anchor": "middle", class: "setup-svg-note" }, [
-        normalizeDisplayUnits(state.displayUnits) === "inch"
+      svgEl("text", { x: String(topCx), y: "185", "text-anchor": "middle", class: "setup-svg-note" }, [
+        isInch
           ? (lx / INCH_MM).toFixed(3) + " × " + (ly / INCH_MM).toFixed(3) + " in · Jog ±" + (xyTol / INCH_MM).toFixed(2) + " in"
           : lx.toFixed(1) + " × " + ly.toFixed(1) + " mm · Jog XY ±" + xyTol.toFixed(0) + " mm",
       ])
@@ -8939,7 +9938,7 @@
     );
 
     // --- RIGHT PANEL: FRONT ELEVATION (XZ) ---
-    const elCx = 403;
+    const elCx = 412;
     const z0Y = 114; // Top datum Z = 0.0
     const stockPxH = Math.max(28, Math.min(48, Math.round(lz * 1.9)));
     const stockBotY = z0Y + stockPxH;
@@ -8958,19 +9957,24 @@
     );
 
     // Parallels (Op1) or Soft-Jaw Seat Step (Op2) + Left/Right Jaws in XZ view
-    const stLeft = elCx - 48;
-    const stRight = elCx + 48;
+    const stLeft = elCx - 44;
+    const stRight = elCx + 44;
     if (!isOp2) {
       nodes.push(svgEl("rect", { x: String(stLeft + 2), y: String(stockBotY), width: "10", height: "18", class: "setup-svg-parallel" }));
       nodes.push(svgEl("rect", { x: String(stRight - 12), y: String(stockBotY), width: "10", height: "18", class: "setup-svg-parallel" }));
+      nodes.push(
+        svgEl("text", { x: String(elCx), y: String(stockBotY + 12), "text-anchor": "middle", class: "setup-svg-par-lbl" }, [
+          (isInch ? whm.recInLabel : whm.recMmLabel) + " PAR",
+        ])
+      );
     } else {
-      nodes.push(svgEl("rect", { x: String(stLeft - 24), y: String(stockBotY), width: "144", height: "18", class: "setup-svg-softjaw" }));
+      nodes.push(svgEl("rect", { x: String(stLeft - 24), y: String(stockBotY), width: "136", height: "18", class: "setup-svg-softjaw" }));
     }
     nodes.push(
       svgEl("rect", {
-        x: String(stLeft - 26),
+        x: String(stLeft - 24),
         y: String(jawTopY),
-        width: "26",
+        width: "24",
         height: String(bedY - jawTopY),
         rx: "2",
         class: isOp2 ? "setup-svg-softjaw" : "setup-svg-hardjaw",
@@ -8980,7 +9984,7 @@
       svgEl("rect", {
         x: String(stRight),
         y: String(jawTopY),
-        width: "26",
+        width: "24",
         height: String(bedY - jawTopY),
         rx: "2",
         class: isOp2 ? "setup-svg-softjaw" : "setup-svg-hardjaw",
@@ -8992,7 +9996,7 @@
       svgEl("rect", {
         x: String(stLeft),
         y: String(z0Y),
-        width: "96",
+        width: "88",
         height: String(stockPxH),
         rx: "2",
         class: "setup-svg-stock",
@@ -9004,7 +10008,7 @@
         svgEl("rect", {
           x: String(stLeft),
           y: String(z0Y),
-          width: "96",
+          width: "88",
           height: "8",
           class: "setup-svg-hat",
         })
@@ -9012,9 +10016,43 @@
     }
 
     // Z = 0.0 Top Datum dashed line
-    nodes.push(svgEl("line", { x1: "284", y1: String(z0Y), x2: "524", y2: String(z0Y), class: "setup-svg-datum-line" }));
+    nodes.push(svgEl("line", { x1: "282", y1: String(z0Y), x2: "524", y2: String(z0Y), class: "setup-svg-datum-line" }));
     nodes.push(
-      svgEl("text", { x: "286", y: String(z0Y - 4), class: "setup-svg-wcs-lbl" }, [wcs + " Z = 0.0"])
+      svgEl("text", { x: "282", y: String(z0Y - 4), class: "setup-svg-wcs-lbl" }, [wcs + " Z = 0"])
+    );
+
+    // Left-side Elevation Dimension Callouts: Stock Top Above Vise Top (z0Y..jawTopY) & Clamping Face / Jaw Height (jawTopY..bedY)
+    const dimStickX = stLeft - 12;
+    nodes.push(svgEl("line", { x1: String(dimStickX), y1: String(z0Y), x2: String(dimStickX), y2: String(jawTopY), class: "setup-svg-dim-line" }));
+    nodes.push(svgEl("line", { x1: String(dimStickX - 3), y1: String(z0Y), x2: String(dimStickX + 3), y2: String(z0Y), class: "setup-svg-dim-line" }));
+    nodes.push(svgEl("line", { x1: String(dimStickX - 3), y1: String(jawTopY), x2: String(dimStickX + 3), y2: String(jawTopY), class: "setup-svg-dim-line" }));
+    nodes.push(
+      svgEl(
+        "text",
+        {
+          x: String(dimStickX - 5),
+          y: String(Math.round(0.5 * (z0Y + jawTopY)) + 3),
+          "text-anchor": "end",
+          class: "setup-svg-note",
+        },
+        ["+" + fmtDim(whm.stockAboveViseMm)]
+      )
+    );
+    const dimJawX = stLeft - 28;
+    nodes.push(svgEl("line", { x1: String(dimJawX), y1: String(jawTopY), x2: String(dimJawX), y2: String(bedY), class: "setup-svg-jaw-dim-line" }));
+    nodes.push(svgEl("line", { x1: String(dimJawX - 3), y1: String(jawTopY), x2: String(dimJawX + 3), y2: String(jawTopY), class: "setup-svg-jaw-dim-line" }));
+    nodes.push(svgEl("line", { x1: String(dimJawX - 3), y1: String(bedY), x2: String(dimJawX + 3), y2: String(bedY), class: "setup-svg-jaw-dim-line" }));
+    nodes.push(
+      svgEl(
+        "text",
+        {
+          x: String(dimJawX - 4),
+          y: String(Math.round(0.5 * (jawTopY + bedY)) + 3),
+          "text-anchor": "end",
+          class: "setup-svg-par-lbl",
+        },
+        ["Jaw " + fmtDim(whm.jawHeightMm)]
+      )
     );
 
     // Safe Side Web Touch Z marker & ruby side ball
@@ -9022,7 +10060,7 @@
       svgEl("line", {
         x1: String(stRight),
         y1: String(sideTouchY),
-        x2: "522",
+        x2: "524",
         y2: String(sideTouchY),
         class: "setup-svg-sidez-line",
       })
@@ -9031,14 +10069,14 @@
       svgEl("circle", { cx: String(stRight + 4), cy: String(sideTouchY), r: "3.2", class: "setup-svg-ruby" })
     );
     nodes.push(
-      svgEl("text", { x: "522", y: String(sideTouchY - 3), "text-anchor": "end", class: "setup-svg-dim" }, [
-        normalizeDisplayUnits(state.displayUnits) === "inch"
+      svgEl("text", { x: "524", y: String(sideTouchY - 3), "text-anchor": "end", class: "setup-svg-dim" }, [
+        isInch
           ? "Web Z " + (sideTouchZ / INCH_MM).toFixed(3) + " > Jaw " + (jawTopZ / INCH_MM).toFixed(3) + " in"
-          : "Web Z " + sideTouchZ.toFixed(2) + " > Jaw " + jawTopZ.toFixed(2),
+          : "Web Z " + sideTouchZ.toFixed(2) + " > Jaw " + jawTopZ.toFixed(2) + " mm",
       ])
     );
 
-    // T99 Renishaw OMP40-2 Spindle Probe Assembly hovering at Z = +10 mm above top center
+    // Renishaw OMP40-2 Spindle Probe Assembly hovering above top center
     nodes.push(svgEl("rect", { x: String(elCx - 16), y: "30", width: "32", height: "14", rx: "2", class: "setup-svg-probe-body" }));
     nodes.push(svgEl("rect", { x: String(elCx - 16), y: "44", width: "32", height: "4", class: "setup-svg-optical" }));
     nodes.push(svgEl("rect", { x: String(elCx - 2), y: "48", width: "4", height: String(probeBallCy - 48), class: "setup-svg-stem" }));
@@ -9057,18 +10095,11 @@
     );
     nodes.push(
       svgEl("text", { x: String(elCx + 10), y: String(probeBallCy + 3), class: "setup-svg-note" }, [
-        "Start Z = +" + preZ.toFixed(0) + " mm (+" + (preZ / INCH_MM).toFixed(2) + '")',
-      ])
-    );
-    nodes.push(
-      svgEl("text", { x: String(elCx), y: "199", "text-anchor": "middle", class: "setup-svg-note" }, [
-        isOp2
-          ? "After M00: Flip 180° around X → Re-Probe G55 Top & XY"
-          : "Pre-Run: Jog Ruby Tip +10 mm Over Billet Center (±5 mm)",
+        isInch ? "Start Z = +" + (preZ / INCH_MM).toFixed(2) + " in" : "Start Z = +" + preZ.toFixed(0) + " mm",
       ])
     );
 
-    return svgEl("svg", { viewBox: "0 0 540 218", class: "setup-svg", role: "img", "aria-label": "Part and OMP40-2 probe setup diagram" }, nodes);
+    return svgEl("svg", { viewBox: "0 0 540 202", class: "setup-svg", role: "img", "aria-label": "Part and OMP40-2 probe setup diagram" }, nodes);
   }
 
   function renderSetupSheetAndToolsSection(container) {
@@ -9224,7 +10255,7 @@
               el("div", { className: "setup-meta-val mono", text: fmtDimsTrip(stockInfo.partDimsMm) }),
             ]),
             el("div", { className: "setup-meta-box" }, [
-              el("div", { className: "setup-meta-label", text: "Top Face Allowance" }),
+              el("div", { className: "setup-meta-label", text: "Part Offset (-Z)" }),
               el("div", { className: "setup-meta-val mono", text: formatLength(stockInfo.topMarginMm, uSheet, 2, 3) }),
             ]),
           ]),
@@ -9475,48 +10506,150 @@
             )
           : el("div", { className: "setup-stage-badge-row" }, [
               el("span", { className: "ots-badge ots-badge-probe", text: activeSetup.stage_badge || "STEP 1 · G54 PROBE" }),
-              el("span", { className: "setup-stage-ref", text: activeSetup.vise_configuration || "" }),
+              el("span", {
+                className: "setup-stage-ref",
+                text: (() => {
+                  const m = computeSetupWorkholdingMetrics(sheet, activeSetup);
+                  if (m.isSoftJawSetup) return activeSetup.vise_configuration || "Kurt DX6 Contoured Soft Jaws";
+                  return isInSheet
+                    ? "Kurt DX6 · " + activeSetup.work_offset + " Hard Jaws + " + m.recInLabel + " (" + (m.recInMm / INCH_MM).toFixed(3) + " in) Parallels"
+                    : "Kurt DX6 · " + activeSetup.work_offset + " Hard Jaws + " + m.recMmLabel + " Parallels";
+                })(),
+              }),
             ]),
 
-        // Key Part-to-Probe Positioning Coordinates Grid
-        el("div", { className: "setup-kv-grid" }, [
-          el("div", { className: "setup-kv-box" }, [
-            el("span", { className: "setup-kv-label", text: activeSetup.work_offset + " WCS Datum Origin" }),
-            el("span", { className: "setup-kv-val", text: "Top-Center (X0, Y0, Z0)" }),
-          ]),
-          el("div", { className: "setup-kv-box" }, [
-            el("span", { className: "setup-kv-label", text: "Pre-Run OMP40-2 Tip Pos" }),
-            el("span", {
-              className: "setup-kv-val setup-kv-cyan",
-              text: isInSheet
-                ? "X0 Y0 (±" +
-                  (Number(activeSetup.xy_jog_tolerance_mm || 5) / INCH_MM).toFixed(2) +
-                  " in), Z +" +
-                  (Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]) / INCH_MM).toFixed(2) +
-                  " in"
-                : "X0 Y0 (±" +
-                  Number(activeSetup.xy_jog_tolerance_mm || 5) +
-                  "mm), Z +" +
-                  Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]).toFixed(0) +
-                  "mm",
-            }),
-          ]),
-          el("div", { className: "setup-kv-box" }, [
-            el("span", { className: "setup-kv-label", text: "Side Web Touch Z (Safe)" }),
-            el("span", {
-              className: "setup-kv-val setup-kv-good",
-              text:
-                "Z " +
-                formatCoord(activeSetup.side_touch_z_mm !== undefined ? activeSetup.side_touch_z_mm : -3.5, uSheet) +
-                " (> Jaw " +
-                formatCoord(activeSetup.jaw_top_z_mm !== undefined ? activeSetup.jaw_top_z_mm : -5.0, uSheet) +
-                ")",
-            }),
-          ]),
-        ]),
+        // Key Part-to-Probe Positioning & Workholding / Parallels Grid
+        (() => {
+          const whm = computeSetupWorkholdingMetrics(sheet, activeSetup);
+          const recParText = whm.isSoftJawSetup
+            ? "Soft Jaws · Bite " + formatLength(whm.gripZMm, uSheet, 2, 3)
+            : isInSheet
+              ? whm.recInLabel +
+                " (" +
+                (whm.recInMm / INCH_MM).toFixed(3) +
+                " in) · " +
+                formatLength(whm.recInGripMm, uSheet, 2, 3) +
+                " bite"
+              : whm.recMmLabel + " · " + formatLength(whm.recMmGripMm, uSheet, 2, 3) + " bite";
+          const stickoutSub = whm.isSoftJawSetup
+            ? " (Bite " + formatLength(whm.gripZMm, uSheet, 2, 3) + ")"
+            : " (w/ " +
+              (isInSheet ? whm.recInLabel : whm.recMmLabel) +
+              ": " +
+              formatLength(isInSheet ? whm.recInStickoutMm : whm.recMmStickoutMm, uSheet, 2, 3) +
+              ")";
+          return el("div", { className: "setup-kv-grid" }, [
+            el("div", { className: "setup-kv-box" }, [
+              el("span", { className: "setup-kv-label", text: activeSetup.work_offset + " WCS Datum Origin" }),
+              el("span", { className: "setup-kv-val", text: "Top-Center (X0, Y0, Z0)" }),
+            ]),
+            el("div", { className: "setup-kv-box" }, [
+              el("span", { className: "setup-kv-label", text: "Pre-Run OMP40-2 Tip Pos" }),
+              el("span", {
+                className: "setup-kv-val setup-kv-cyan",
+                text: isInSheet
+                  ? "X0 Y0 (±" +
+                    (Number(activeSetup.xy_jog_tolerance_mm || 5) / INCH_MM).toFixed(2) +
+                    " in), Z +" +
+                    (Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]) / INCH_MM).toFixed(2) +
+                    " in"
+                  : "X0 Y0 (±" +
+                    Number(activeSetup.xy_jog_tolerance_mm || 5) +
+                    "mm), Z +" +
+                    Number((activeSetup.probe_start_xyz_mm || [0, 0, 10])[2]).toFixed(0) +
+                    "mm",
+              }),
+            ]),
+            el("div", { className: "setup-kv-box" }, [
+              el("span", { className: "setup-kv-label", text: "Side Web Touch Z (Safe)" }),
+              el("span", {
+                className: "setup-kv-val setup-kv-good",
+                text:
+                  "Z " +
+                  formatCoord(activeSetup.side_touch_z_mm !== undefined ? activeSetup.side_touch_z_mm : -3.5, uSheet) +
+                  " (> Jaw " +
+                  formatCoord(activeSetup.jaw_top_z_mm !== undefined ? activeSetup.jaw_top_z_mm : -5.0, uSheet) +
+                  ")",
+              }),
+            ]),
+            el("div", { className: "setup-kv-box" }, [
+              el("span", { className: "setup-kv-label", text: "Clamping Face (Jaw Height)" }),
+              el("span", {
+                className: "setup-kv-val",
+                text:
+                  formatLength(whm.jawHeightMm, uSheet, 2, 3) +
+                  " (Bite " +
+                  formatLength(whm.gripZMm, uSheet, 2, 3) +
+                  ")",
+              }),
+            ]),
+            el("div", { className: "setup-kv-box" }, [
+              el("span", { className: "setup-kv-label", text: "Stock Top Above Vise Top" }),
+              el("span", {
+                className: "setup-kv-val setup-kv-cyan",
+                text: formatLength(whm.stockAboveViseMm, uSheet, 2, 3) + stickoutSub,
+              }),
+            ]),
+            el("div", { className: "setup-kv-box" }, [
+              el("span", {
+                className: "setup-kv-label",
+                text: whm.isSoftJawSetup ? "Workholding Seating" : "Recommended Parallels (Target " + formatLength(whm.exactParallelMm, uSheet, 2, 3) + ")",
+              }),
+              el("span", {
+                className: "setup-kv-val setup-kv-good",
+                text: recParText,
+              }),
+            ]),
+          ]);
+        })(),
 
-        // 2-Panel Positioning Diagram (Top XY + Front XZ)
-        el("div", { className: "setup-diagram-wrap" }, [buildSetupSheetDiagramSvg(sheet, activeSetup)]),
+        // 2-Panel Positioning Diagram (Top XY + Front XZ) + Wrapping Caption Box
+        (() => {
+          const whmCap = computeSetupWorkholdingMetrics(sheet, activeSetup);
+          const isOp2Cap = Number(activeSetup.setup_index || 1) >= 2;
+          const wcsCap = String(activeSetup.work_offset || (isOp2Cap ? "G55" : "G54"));
+          const preZCap = Number((activeSetup.probe_start_xyz_mm && activeSetup.probe_start_xyz_mm[2]) || 10.0);
+          const xyTolCap = Number(activeSetup.xy_jog_tolerance_mm || 5.0);
+          const fmtCap = (mmVal) =>
+            isInSheet ? (Number(mmVal || 0) / INCH_MM).toFixed(3) + " in" : Number(mmVal || 0).toFixed(2) + " mm";
+          const parLine = isOp2Cap
+            ? "Soft Jaws · Above Vise: " +
+              fmtCap(whmCap.stockAboveViseMm) +
+              " · Bite: " +
+              fmtCap(whmCap.gripZMm) +
+              " · Jaw Height: " +
+              fmtCap(whmCap.jawHeightMm)
+            : "Parallels: " +
+              (isInSheet
+                ? whmCap.recInLabel + " (" + (whmCap.recInMm / INCH_MM).toFixed(3) + " in)"
+                : whmCap.recMmLabel) +
+              " · Above Vise: " +
+              fmtCap(isInSheet ? whmCap.recInStickoutMm : whmCap.recMmStickoutMm) +
+              " · Jaw Height: " +
+              fmtCap(whmCap.jawHeightMm) +
+              " · Bite: " +
+              fmtCap(isInSheet ? whmCap.recInGripMm : whmCap.recMmGripMm);
+          const noteLine = isOp2Cap
+            ? "After M00: Flip 180° around X → Re-Probe " + wcsCap + " Top & XY"
+            : isInSheet
+              ? "Pre-Run: Jog Ruby Tip +" +
+                (preZCap / INCH_MM).toFixed(2) +
+                " in Over Billet Center (±" +
+                (xyTolCap / INCH_MM).toFixed(2) +
+                " in)"
+              : "Pre-Run: Jog Ruby Tip +" +
+                preZCap.toFixed(0) +
+                " mm Over Billet Center (±" +
+                xyTolCap.toFixed(0) +
+                " mm)";
+          return el("div", { className: "setup-diagram-wrap" }, [
+            buildSetupSheetDiagramSvg(sheet, activeSetup),
+            el("div", { className: "setup-diagram-caption" }, [
+              el("div", { className: "setup-diagram-caption-par", text: parLine }),
+              el("div", { className: "setup-diagram-caption-note", text: noteLine }),
+            ]),
+          ]);
+        })(),
 
         // Operator Pre-Start Positioning Checklist
         el(
@@ -9544,8 +10677,129 @@
             " Tools)",
         })
       );
+      const cuttingSchedRows = toolsSched.filter((t) => !isProbeToolRecord(t) && t.tool_id);
+      const cuttingIdsOnPart = cuttingSchedRows.map((t) => String(t.tool_id));
+      for (const existingSel of Array.from(state.partFluteSelectedToolIds)) {
+        if (!cuttingIdsOnPart.includes(existingSel)) {
+          state.partFluteSelectedToolIds.delete(existingSel);
+        }
+      }
+      const checkedOnPartIds = cuttingIdsOnPart.filter((tid) => state.partFluteSelectedToolIds.has(tid));
+      const ownerPartForFlutes = getActiveOwnerPartCase() || state.currentCase;
+      const canReplanFlutes = Boolean(
+        state.serverInteractive &&
+          ownerPartForFlutes &&
+          (ownerPartForFlutes.can_replan ||
+            ownerPartForFlutes.source_cad_id ||
+            String(ownerPartForFlutes.case_id || "").startsWith("titan-"))
+      );
+      const isToolRowDirty = (t) => {
+        const effG = getEffectiveToolGeometry(t);
+        const pFl = Math.max(1, Number(t.flutes || 2));
+        const pLoc = Number(t.flute_length_mm || 0.5 * Number(t.stickout_mm || 30.0));
+        const pStk = Number(t.stickout_mm || 30.0);
+        return (
+          effG.flutes !== pFl ||
+          Math.abs(effG.flute_length_mm - pLoc) > 0.05 ||
+          Math.abs(effG.stickout_mm - pStk) > 0.05
+        );
+      };
+      const hasDirtyPartTools = cuttingSchedRows.some(isToolRowDirty);
+      let bannerEl = null;
+      let btnReplanFlutes = null;
+      const syncPartToolsDirtyUi = () => {
+        const dirtyNow = cuttingSchedRows.some(isToolRowDirty);
+        if (bannerEl) bannerEl.classList.toggle("hidden", !dirtyNow);
+        if (btnReplanFlutes) btnReplanFlutes.classList.toggle("btn-accent", dirtyNow);
+      };
+
+      if (cuttingSchedRows.length > 0) {
+        const bannerReplanBtn = el("button", {
+          type: "button",
+          className: "btn btn-tiny btn-primary js-replan-btn",
+          text: "Apply Tool Changes & Re-Plan",
+          disabled: Boolean(state.machiningBusy) || !canReplanFlutes,
+          title: canReplanFlutes
+            ? "Re-plan toolpaths, speeds, feeds, and G-code with updated tool flutes / LOC / stickout"
+            : "Start interactive simulator server (scripts/serve_simulator.py) to re-plan parts",
+        });
+        bannerReplanBtn.addEventListener("click", () => {
+          if (canReplanFlutes) triggerReplanCurrentPart();
+        });
+        bannerEl = el("div", { className: hasDirtyPartTools ? "tool-replan-banner" : "tool-replan-banner hidden" }, [
+          el("span", {
+            className: "tool-replan-banner-text",
+            text: "Pending tool edits (flutes / LOC / stickout) — re-plan to update cutting speeds, feeds & G-code.",
+          }),
+          bannerReplanBtn,
+        ]);
+        container.appendChild(bannerEl);
+      }
+
+      if (cuttingSchedRows.length > 0) {
+        const partBulkSel = buildFluteSelectEl(state.defaultFlutes, null, "Flutes for part tools");
+        const btnSetCheckedPart = el("button", {
+          type: "button",
+          className: "btn btn-tiny",
+          text: "Set Checked (" + checkedOnPartIds.length + ")",
+          disabled: checkedOnPartIds.length === 0,
+        });
+        btnSetCheckedPart.addEventListener("click", () => {
+          setToolFlutesForSubset(checkedOnPartIds, partBulkSel.value);
+          renderInspectorTab();
+        });
+        const btnSetAllPart = el("button", {
+          type: "button",
+          className: "btn btn-tiny",
+          text: "Set All on Part (" + cuttingIdsOnPart.length + ")",
+        });
+        btnSetAllPart.addEventListener("click", () => {
+          setToolFlutesForSubset(cuttingIdsOnPart, partBulkSel.value);
+          renderInspectorTab();
+        });
+        const btnSetAllGlobal = el("button", {
+          type: "button",
+          className: "btn btn-tiny",
+          text: "Set All Tools",
+          title: "Update default flutes for all catalog cutting tools",
+        });
+        btnSetAllGlobal.addEventListener("click", () => {
+          setToolFlutesForAll(partBulkSel.value);
+          renderInspectorTab();
+        });
+        btnReplanFlutes = el("button", {
+          type: "button",
+          className: hasDirtyPartTools ? "btn btn-tiny btn-accent js-replan-btn" : "btn btn-tiny js-replan-btn",
+          text: "Re-Plan w/ Tool Changes",
+          disabled: Boolean(state.machiningBusy) || !canReplanFlutes,
+          title: canReplanFlutes
+            ? "Re-plan current part with selected tools, flutes, LOC & stickout"
+            : "Requires live server (scripts/serve_simulator.py) to re-plan",
+        });
+        btnReplanFlutes.addEventListener("click", () => {
+          if (canReplanFlutes) triggerReplanCurrentPart();
+        });
+        const btnExportOtsQuick = el("button", {
+          type: "button",
+          className: "btn btn-tiny",
+          text: "Export WIPS Tool Measure (.nc)",
+          title: "Download a one-time OTS tool-setter program for these tools",
+        });
+        btnExportOtsQuick.addEventListener("click", () => openExportNcModal("ots_measure"));
+        const barChildren = [
+          el("span", { className: "tool-flutes-bar-label", text: "Flutes:" }),
+          partBulkSel,
+          btnSetCheckedPart,
+          btnSetAllPart,
+          btnSetAllGlobal,
+          btnReplanFlutes,
+          btnExportOtsQuick,
+        ];
+        container.appendChild(el("div", { className: "tool-flutes-bar" }, barChildren));
+      }
+
       const toolRows = toolsSched.map((t) => {
-        const isPrb = t.ots_mode === "spindle_probe_master" || t.entity_type === "probe";
+        const isPrb = isProbeToolRecord(t);
         const badgeCls = isPrb
           ? "ots-badge ots-badge-probe"
           : t.ots_mode === "ots_length_and_diameter"
@@ -9570,11 +10824,218 @@
           tBtn.addEventListener("click", () => scrubToOperation(firstOpForTool, false));
         }
 
+        const idTopChildren = [];
+        if (!isPrb && t.tool_id) {
+          const subsetChk = el("input", {
+            type: "checkbox",
+            "aria-label": "Select T" + t.tool_number + " for bulk flute update",
+          });
+          subsetChk.checked = state.partFluteSelectedToolIds.has(String(t.tool_id));
+          subsetChk.addEventListener("change", () => {
+            const tid = String(t.tool_id);
+            if (subsetChk.checked) state.partFluteSelectedToolIds.add(tid);
+            else state.partFluteSelectedToolIds.delete(tid);
+            renderInspectorTab();
+          });
+          idTopChildren.push(subsetChk);
+        }
+        idTopChildren.push(tBtn);
+
+        const fmtDia = (mmVal) => {
+          const v = Number(mmVal || 0);
+          return isInSheet ? (v / INCH_MM).toFixed(4) + '"' : v.toFixed(2) + " mm";
+        };
+        const fmtLen = (mmVal) => formatLength(Number(mmVal || 0), uSheet, 1, 3);
+        const fmtEditVal = (mmVal) => {
+          const v = Number(mmVal || 0);
+          return isInSheet ? (v / INCH_MM).toFixed(3) : v.toFixed(2);
+        };
+        const plannedFlutes = Math.max(1, Number(t.flutes || (isPrb ? 1 : 2)));
+        const plannedLocMm = Number(t.flute_length_mm || 0.5 * Number(t.stickout_mm || 30.0));
+        const plannedStickMm = Number(t.stickout_mm || 30.0);
+        const effG = getEffectiveToolGeometry(t);
+        const activeFlutes = isPrb ? 1 : effG.flutes;
+        const fluteMm = effG.flute_length_mm;
+        const stickMm = effG.stickout_mm;
+        const exposedShankMm = effG.exposed_shank_mm;
+        const shankDiaMm = effG.shank_diameter_mm;
+        const oalMm = effG.overall_length_mm;
+        const crMm = Number(t.corner_radius_mm || 0);
+        const tipDeg = Number(t.tip_angle_deg || 0);
+
+        let geomCell;
+        if (isPrb) {
+          geomCell = el("div", { className: "tool-sched-geom" }, [
+            el("div", {
+              className: "tool-sched-geom-main",
+              text: "Ruby Ball Ø" + fmtDia(t.diameter_mm),
+            }),
+            el("div", {
+              className: "tool-sched-geom-sub",
+              text: "Stem / Stickout: " + fmtLen(stickMm) + " · OAL: " + fmtLen(oalMm),
+            }),
+          ]);
+        } else {
+          let mainSpec = "Ø" + fmtDia(t.diameter_mm) + " · Shank Ø" + fmtDia(shankDiaMm);
+          if (crMm > 0.01) {
+            mainSpec += " · R" + (isInSheet ? (crMm / INCH_MM).toFixed(3) + '"' : crMm.toFixed(2) + " mm");
+          } else if (tipDeg > 0 && tipDeg < 179.0) {
+            mainSpec += " · " + tipDeg.toFixed(0) + "° Tip";
+          }
+          const fluteSel = buildFluteSelectEl(
+            activeFlutes,
+            (newFl) => {
+              if (t.tool_id) setToolFlutesForSingle(t.tool_id, newFl);
+              renderInspectorTab();
+            },
+            "Flutes for T" + t.tool_number
+          );
+          if (activeFlutes !== plannedFlutes) {
+            fluteSel.classList.add("is-dirty");
+          }
+          const locDirty = Math.abs(fluteMm - plannedLocMm) > 0.05;
+          const stkDirty = Math.abs(stickMm - plannedStickMm) > 0.05;
+          const locInput = el("input", {
+            type: "number",
+            step: "any",
+            min: isInSheet ? "0.05" : "1.0",
+            className: locDirty ? "tool-geom-input is-dirty" : "tool-geom-input",
+            value: fmtEditVal(fluteMm),
+            "aria-label": "Cutting length LOC for T" + t.tool_number,
+            title: "Cutting length (LOC) in " + (isInSheet ? "in" : "mm"),
+          });
+          const stkInput = el("input", {
+            type: "number",
+            step: "any",
+            min: isInSheet ? "0.1" : "2.0",
+            className: stkDirty ? "tool-geom-input is-dirty" : "tool-geom-input",
+            value: fmtEditVal(stickMm),
+            "aria-label": "Stickout below holder for T" + t.tool_number,
+            title: "Tool stickout below holder collet nose in " + (isInSheet ? "in" : "mm"),
+          });
+          const shaftOalSub = el("div", {
+            className: "tool-sched-geom-sub",
+            text:
+              "Exposed Shaft: " +
+              fmtLen(exposedShankMm) +
+              " · OAL: " +
+              fmtLen(oalMm) +
+              (locDirty || stkDirty ? " (edited — Re-Plan to apply)" : ""),
+          });
+          const unitScale = isInSheet ? INCH_MM : 1.0;
+          const applyLocFromInput = (shouldRerender) => {
+            if (!t.tool_id) return;
+            const rawVal = Number(locInput.value);
+            if (!Number.isFinite(rawVal) || rawVal <= 0) return;
+            const newLocMm = Math.max(1.0, Math.min(250.0, rawVal * unitScale));
+            const curGov = state.toolGeometryOverrides && state.toolGeometryOverrides[t.tool_id];
+            const hasExplicitStick = Boolean(curGov && curGov.stickout_mm !== undefined);
+            const patch = { flute_length_mm: newLocMm };
+            if (!hasExplicitStick) {
+              const autoStick =
+                newLocMm < plannedLocMm
+                  ? Math.max(newLocMm, Math.min(plannedStickMm, Number((newLocMm + 3.81).toFixed(3))))
+                  : Math.max(plannedStickMm, Number((newLocMm + 2.0).toFixed(3)));
+              patch.stickout_mm = autoStick;
+              stkInput.value = fmtEditVal(autoStick);
+            } else if (Number(curGov.stickout_mm) < newLocMm) {
+              patch.stickout_mm = newLocMm;
+              stkInput.value = fmtEditVal(newLocMm);
+            }
+            setToolGeometryOverride(t.tool_id, patch);
+            if (shouldRerender) {
+              renderInspectorTab();
+            } else {
+              const gNow = getEffectiveToolGeometry(t);
+              locInput.classList.toggle("is-dirty", Math.abs(gNow.flute_length_mm - plannedLocMm) > 0.05);
+              stkInput.classList.toggle("is-dirty", Math.abs(gNow.stickout_mm - plannedStickMm) > 0.05);
+              shaftOalSub.textContent =
+                "Exposed Shaft: " + fmtLen(gNow.exposed_shank_mm) + " · OAL: " + fmtLen(gNow.overall_length_mm) + " (edited — Re-Plan to apply)";
+              syncPartToolsDirtyUi();
+            }
+          };
+          const applyStickFromInput = (shouldRerender) => {
+            if (!t.tool_id) return;
+            const rawVal = Number(stkInput.value);
+            if (!Number.isFinite(rawVal) || rawVal <= 0) return;
+            const gCur = getEffectiveToolGeometry(t);
+            const newStkMm = Math.max(gCur.flute_length_mm, Math.min(300.0, rawVal * unitScale));
+            setToolGeometryOverride(t.tool_id, { stickout_mm: newStkMm });
+            if (shouldRerender) {
+              renderInspectorTab();
+            } else {
+              const gNow = getEffectiveToolGeometry(t);
+              stkInput.classList.toggle("is-dirty", Math.abs(gNow.stickout_mm - plannedStickMm) > 0.05);
+              shaftOalSub.textContent =
+                "Exposed Shaft: " + fmtLen(gNow.exposed_shank_mm) + " · OAL: " + fmtLen(gNow.overall_length_mm) + " (edited — Re-Plan to apply)";
+              syncPartToolsDirtyUi();
+            }
+          };
+          locInput.addEventListener("input", () => applyLocFromInput(false));
+          locInput.addEventListener("change", () => applyLocFromInput(false));
+          locInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              applyLocFromInput(true);
+            }
+          });
+          stkInput.addEventListener("input", () => applyStickFromInput(false));
+          stkInput.addEventListener("change", () => applyStickFromInput(false));
+          stkInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              applyStickFromInput(true);
+            }
+          });
+
+          const fluteRowChildren = [
+            el("span", { className: "tool-sched-geom-sub", text: "Edges:" }),
+            fluteSel,
+          ];
+          if (activeFlutes !== plannedFlutes) {
+            fluteRowChildren.push(
+              el("span", {
+                className: "tool-sched-flute-hint",
+                text: "(planned " + plannedFlutes + " FL)",
+              })
+            );
+          }
+          if (t.tool_id && (activeFlutes !== plannedFlutes || locDirty || stkDirty)) {
+            const rstRowBtn = el("button", {
+              type: "button",
+              className: "btn btn-tiny",
+              text: "Reset",
+              title: "Reset flutes, LOC & stickout for this tool",
+            });
+            rstRowBtn.addEventListener("click", () => {
+              clearToolGeometryOverride(t.tool_id);
+              renderInspectorTab();
+            });
+            fluteRowChildren.push(rstRowBtn);
+          }
+          const uUnitShort = isInSheet ? "in" : "mm";
+          geomCell = el("div", { className: "tool-sched-geom" }, [
+            el("div", { className: "tool-sched-geom-main", text: mainSpec }),
+            el("div", { className: "tool-sched-flute-row" }, fluteRowChildren),
+            el("div", { className: "tool-geom-edit-row" }, [
+              el("label", { className: "tool-geom-input-lbl" }, [
+                el("span", { text: "LOC (" + uUnitShort + "):" }),
+                locInput,
+              ]),
+              el("label", { className: "tool-geom-input-lbl" }, [
+                el("span", { text: "Stickout (" + uUnitShort + "):" }),
+                stkInput,
+              ]),
+            ]),
+            shaftOalSub,
+          ]);
+        }
+
         return {
           raw: t,
           cells: [
             el("div", { className: "tool-sched-id" }, [
-              tBtn,
+              el("div", { className: "tool-sched-id-row" }, idTopChildren),
               el("span", { className: "tool-sched-reg", text: t.offset_registers }),
             ]),
             el("div", { className: "tool-sched-desc" }, [
@@ -9584,21 +11045,7 @@
                 text: t.holder_label + " · Used: " + (t.used_in_ops || []).join(", "),
               }),
             ]),
-            isInSheet
-              ? "Ø" +
-                Number(t.diameter_in).toFixed(4) +
-                '" (' +
-                Number(t.diameter_mm).toFixed(2) +
-                "mm) · Out " +
-                (Number(t.stickout_mm) / INCH_MM).toFixed(2) +
-                '"'
-              : "Ø" +
-                Number(t.diameter_mm).toFixed(2) +
-                "mm (" +
-                Number(t.diameter_in).toFixed(3) +
-                '") · Out ' +
-                Number(t.stickout_mm).toFixed(1) +
-                "mm",
+            geomCell,
             el("div", { className: "tool-sched-ots" }, [
               el("span", { className: badgeCls, text: badgeShort }),
               el("div", {
@@ -9614,7 +11061,7 @@
 
       container.appendChild(
         buildTable(
-          ["Tool / Reg", "Tool & Holder (Used In)", "Dia / Stickout", "WIPS-R Calibration"],
+          ["Tool / Reg", "Tool & Holder (Used In)", "Cutter & Shaft Geometry", "WIPS-R Calibration"],
           toolRows,
           (r) => {
             const activeOp = state.opByKey.get(state.activeOpKey);
@@ -10675,6 +12122,7 @@
 
     const ownerCur = getActiveOwnerPartCase();
     const activeId = ownerCur ? String(ownerCur.case_id || "") : "";
+    const selectedId = state.selectedUploadedCase ? String(state.selectedUploadedCase.case_id || "") : "";
     const rows = [];
     for (const entry of visibleItems) {
       const cid = String(entry.case_id);
@@ -10683,7 +12131,9 @@
       const caseUrl = String(entry.case_json_url || ("/data/cases/" + cid + ".json"));
 
       const titleChildren = [el("span", { className: "uploaded-part-title", text: title })];
-      if (activeId === cid) {
+      if (selectedId === cid) {
+        titleChildren.push(el("span", { className: "uploaded-part-active-badge", text: "Selected" }));
+      } else if (activeId === cid) {
         titleChildren.push(el("span", { className: "uploaded-part-active-badge", text: "Active" }));
       }
       const infoEl = el("div", { className: "uploaded-part-info" }, [
@@ -10691,13 +12141,14 @@
         el("div", { className: "uploaded-part-meta", text: cid + " · " + fam }),
       ]);
 
-      const loadBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Load" });
-      loadBtn.disabled = Boolean(state.deleteBusy);
+      const loadBtn = el("button", {
+        type: "button",
+        className: selectedId === cid ? "btn btn-tiny btn-active" : "btn btn-tiny",
+        text: selectedId === cid ? "Loaded" : "Load",
+      });
+      loadBtn.disabled = Boolean(state.deleteBusy || state.previewBusy || state.machiningBusy);
       loadBtn.addEventListener("click", () => {
-        const select = document.getElementById("case-select");
-        if (select) select.value = caseUrl;
-        closeUploadModal();
-        loadCase(caseUrl + "?v=" + Date.now(), "chipload_ste");
+        selectUploadedPartInModal(entry);
       });
 
       const delBtn = el("button", { type: "button", className: "btn btn-tiny btn-danger", text: "Delete" });
@@ -10716,6 +12167,148 @@
 
     listEl.replaceChildren(...rows);
     box.classList.remove("hidden");
+  }
+
+  async function selectUploadedPartInModal(entry) {
+    if (!entry || !entry.case_id) return;
+    const cid = String(entry.case_id);
+    const title = String(entry.part_title || cid);
+    const caseUrl = String(entry.case_json_url || ("/data/cases/" + cid + ".json"));
+    const srcCadId = String(entry.source_cad_id || cid);
+
+    state.selectedUploadedCase = {
+      case_id: cid,
+      part_title: title,
+      case_json_url: caseUrl,
+      source_cad_id: srcCadId,
+    };
+    state.pendingUploadFile = null;
+    state.pendingUploadBase64 = "";
+    state.uploadSourceMode = "replan_case";
+
+    const bUp = document.getElementById("src-mode-upload");
+    const bEx = document.getElementById("src-mode-example");
+    const pUp = document.getElementById("src-upload-panel");
+    const pEx = document.getElementById("src-example-panel");
+    if (bUp) bUp.classList.add("btn-active");
+    if (bEx) bEx.classList.remove("btn-active");
+    if (pUp) pUp.classList.remove("hidden");
+    if (pEx) pEx.classList.add("hidden");
+
+    const fileSumEl = document.getElementById("cad-file-summary");
+    if (fileSumEl) {
+      fileSumEl.textContent =
+        "Selected saved part: " + title + " (" + cid + ") — adjust stock, machine, or tools below, then click Plan Tools & Optimize Trajectories";
+    }
+    const titleInput = document.getElementById("mach-part-title");
+    if (titleInput) titleInput.value = title;
+    renderUploadedPartsList();
+    setUploadModalStatus("", false);
+    setPreviewLoadingUi(true, "Loading saved part configuration, stock bounds & tools…");
+
+    try {
+      const caseDoc = await fetchJson(caseUrl + "?v=" + Date.now());
+      if (!state.selectedUploadedCase || state.selectedUploadedCase.case_id !== cid) return;
+
+      const planOpts = (caseDoc.cad_metadata && caseDoc.cad_metadata.plan_options) || {};
+      const unitSys = String(planOpts.unit_system || state.unitSystem || "inches");
+      state.unitSystem = unitSys;
+      const machUnit = document.getElementById("mach-unit-system");
+      if (machUnit) machUnit.value = unitSys;
+
+      const modalU = normalizeDisplayUnits(
+        caseDoc.output_units || (caseDoc.cad_metadata && caseDoc.cad_metadata.output_units) || (unitSys === "inches" ? "inch" : "mm")
+      );
+      const machOutUnits = document.getElementById("mach-output-units");
+      if (machOutUnits) machOutUnits.value = modalU;
+      state.uploadModalUnitSnapshot = modalU;
+
+      const setSelectVal = (id, val) => {
+        const elSel = document.getElementById(id);
+        if (elSel && val !== undefined && val !== null && val !== "") {
+          elSel.value = String(val);
+        }
+      };
+      setSelectVal("mach-part-title", caseDoc.part_title || title);
+      setSelectVal("mach-setup-mode", planOpts.setup_mode || "auto");
+      setSelectVal("mach-stock-mat", caseDoc.stock_material_id || state.stockMaterialId);
+      setSelectVal("mach-tool-mat", planOpts.tool_material_id || state.toolMaterialId);
+      setSelectVal("mach-dialect", (caseDoc.cad_metadata && caseDoc.cad_metadata.primary_dialect) || state.gcodeDialect);
+      setSelectVal("mach-probing-profile", (caseDoc.cad_metadata && caseDoc.cad_metadata.probing_profile) || planOpts.probing_profile || "haas_wips_r");
+      setSelectVal("mach-opt-iters", planOpts.opt_iters || 28);
+      setSelectVal("mach-crib-mode", planOpts.crib_mode || "selected_crib");
+
+      const setChk = (id, val) => {
+        const chk = document.getElementById(id);
+        if (chk && val !== undefined) chk.checked = Boolean(val);
+      };
+      setChk("chk-mach-probing", planOpts.enable_probing !== false);
+      setChk("chk-mach-ots", planOpts.enable_ots !== false);
+      setChk("chk-mach-chamfer", planOpts.enable_chamfer !== false);
+      setChk("chk-mach-thread", planOpts.enable_threading !== false);
+
+      if (caseDoc.machine_config && typeof caseDoc.machine_config === "object") {
+        hydrateMachineStateFromConfig(caseDoc.machine_config);
+        syncModalMachineInputs();
+      }
+
+      const firstVar = Array.isArray(caseDoc.variants) && caseDoc.variants.length > 0 ? caseDoc.variants[0] : null;
+      const stockInfo = resolveCaseStockInfo(caseDoc, firstVar);
+      const tbl = caseDoc.tools_table && typeof caseDoc.tools_table === "object" ? Object.values(caseDoc.tools_table) : [];
+      const usedToolIds = [];
+      for (const rec of tbl) {
+        if (!rec || String(rec.entity_type || "").toLowerCase() === "probe") continue;
+        const tid = String(rec.tool_id || "");
+        if (tid && !usedToolIds.includes(tid)) usedToolIds.push(tid);
+      }
+
+      const resolvedSrcId = String(caseDoc.source_cad_id || srcCadId || cid);
+      state.selectedUploadedCase.source_cad_id = resolvedSrcId;
+      state.uploadPreview = {
+        sourceCadId: resolvedSrcId,
+        filename: String(caseDoc.part_title || title),
+        partDimsMm: stockInfo.partDimsMm.slice(),
+        autoStockDimsMm: stockInfo.autoStockDimsMm.slice(),
+        minStockDimsMm: stockInfo.minStockDimsMm.slice(),
+        stockTopMarginMm: Number(stockInfo.topMarginMm !== undefined ? stockInfo.topMarginMm : 1.5),
+        usedToolIds,
+        usedTools: [],
+      };
+
+      const targetDims = stockInfo.hasCustomStock ? stockInfo.stockDimsMm : stockInfo.autoStockDimsMm;
+      fillModalStockInputsFromDims(targetDims, state.uploadPreview.stockTopMarginMm, modalU);
+      const grid = document.getElementById("mach-stock-custom-fields");
+      const note = document.getElementById("mach-stock-auto-note");
+      if (note) note.classList.remove("hidden");
+      if (grid) grid.classList.remove("hidden");
+      renderPreviewStockNotes(modalU);
+      setUploadStockMode(stockInfo.hasCustomStock ? "custom" : "auto");
+
+      if (usedToolIds.length > 0) {
+        state.selectedToolIds = new Set(usedToolIds);
+        const cribModeEl = document.getElementById("mach-crib-mode");
+        if (cribModeEl) cribModeEl.value = "selected_crib";
+      } else if (Array.isArray(planOpts.allowed_tool_ids) && planOpts.allowed_tool_ids.length > 0) {
+        state.selectedToolIds = new Set(planOpts.allowed_tool_ids.map(String));
+      }
+      hydrateFluteStateFromPlanOptions(planOpts);
+      updateModalCribBadge();
+      const cribModal = document.getElementById("crib-picker-modal");
+      if (cribModal && !cribModal.classList.contains("hidden")) {
+        renderCribPickerModalList();
+      }
+      setUploadModalStatus(
+        "Loaded saved part " +
+          String(caseDoc.part_title || title) +
+          " — adjust stock, machine, or tool crib below, then click Plan Tools & Optimize Trajectories.",
+        false
+      );
+    } catch (_err) {
+      await requestPartPreview();
+    } finally {
+      setPreviewLoadingUi(false);
+      renderUploadedPartsList();
+    }
   }
 
   function setDeletePartError(msg) {
@@ -10819,26 +12412,8 @@
       renderUploadedPartsList();
 
       if (deletedActive) {
-        const select = document.getElementById("case-select");
-        const remainingOpts = select ? Array.from(select.options) : [];
-        const fallbackOpt =
-          remainingOpts.find((opt) => opt.getAttribute("data-cid") === "titan-m1") ||
-          remainingOpts[0] ||
-          null;
-        if (fallbackOpt) {
-          select.value = fallbackOpt.value;
-          await loadCase(fallbackOpt.value, "chipload_ste");
-        } else {
-          state.currentCase = null;
-          state.currentCaseUrl = "";
-          state.currentVariant = null;
-          state.parentPartCase = null;
-          state.parentPartCaseUrl = "";
-          state.parentTargetPositions = null;
-          state.softJawCaseCache = null;
-          state.activeFixtureMode = "part";
-          syncDeleteButtonUi();
-        }
+        enterNewPartLanding(false);
+        syncDeleteButtonUi();
       } else {
         syncDeleteButtonUi();
       }
@@ -10940,48 +12515,144 @@
       state.uploadModalUnitSnapshot = nextU;
     }
     syncModalStockUnitLabels();
+    renderPreviewStockNotes(nextU);
+    validateUploadModalStockInputs();
   }
 
-  function setUploadStockMode(mode) {
-    state.uploadStockMode = mode === "custom" ? "custom" : "auto";
-    const bAuto = document.getElementById("mach-stock-mode-auto");
-    const bCust = document.getElementById("mach-stock-mode-custom");
-    const note = document.getElementById("mach-stock-auto-note");
-    const grid = document.getElementById("mach-stock-custom-fields");
-    const isCustom = state.uploadStockMode === "custom";
-    if (bAuto) bAuto.classList.toggle("active", !isCustom);
-    if (bCust) bCust.classList.toggle("active", isCustom);
-    if (note) note.classList.toggle("hidden", isCustom);
-    if (grid) grid.classList.toggle("hidden", !isCustom);
-    if (isCustom && state.currentCase) {
-      const xEl = document.getElementById("mach-stock-x");
-      const yEl = document.getElementById("mach-stock-y");
-      const zEl = document.getElementById("mach-stock-z");
-      if (xEl && yEl && zEl && !xEl.value && !yEl.value && !zEl.value) {
-        seedModalStockFromCurrentCase();
+  function setUploadModalStockError(msg, badAxisIdx) {
+    const errEl = document.getElementById("mach-stock-error");
+    if (errEl) {
+      if (msg) {
+        errEl.textContent = String(msg);
+        errEl.classList.remove("hidden");
+      } else {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+    }
+    const axisIds = ["mach-stock-x", "mach-stock-y", "mach-stock-z"];
+    for (let i = 0; i < axisIds.length; i++) {
+      const inp = document.getElementById(axisIds[i]);
+      if (inp) {
+        inp.classList.toggle("input-invalid", Boolean(msg) && (badAxisIdx === i || badAxisIdx === -1));
       }
     }
   }
 
-  function seedModalStockFromCurrentCase() {
+  function validateUploadModalStockInputs() {
     const sel = document.getElementById("mach-output-units");
-    const u = normalizeDisplayUnits(sel ? sel.value : state.displayUnits);
+    const modalOutUnits = normalizeDisplayUnits(sel ? sel.value : state.displayUnits);
+    const sxEl = document.getElementById("mach-stock-x");
+    const syEl = document.getElementById("mach-stock-y");
+    const szEl = document.getElementById("mach-stock-z");
+    const stEl = document.getElementById("mach-stock-top-z");
+    if (!sxEl || !syEl || !szEl) return { ok: true, dimsMm: null, topMarginMm: 1.5 };
+
+    const hasPreview = Boolean(state.uploadPreview && Array.isArray(state.uploadPreview.autoStockDimsMm));
+    if (state.uploadStockMode !== "custom" && !hasPreview) {
+      setUploadModalStockError("", -1);
+      return { ok: true, dimsMm: null, topMarginMm: 1.5 };
+    }
+    if (state.uploadStockMode !== "custom" && (!sxEl.value || !syEl.value || !szEl.value)) {
+      setUploadModalStockError("", -1);
+      return { ok: true, dimsMm: null, topMarginMm: 1.5 };
+    }
+
+    const parsed = parseStockInputsToMm(sxEl.value, syEl.value, szEl.value, modalOutUnits);
+    if (!parsed.ok) {
+      setUploadModalStockError(parsed.error, -1);
+      return { ok: false, error: parsed.error };
+    }
+    if (state.uploadPreview && Array.isArray(state.uploadPreview.minStockDimsMm)) {
+      const minChk = validateStockAgainstMinMm(parsed.dimsMm, state.uploadPreview.minStockDimsMm, modalOutUnits);
+      if (!minChk.ok) {
+        setUploadModalStockError(minChk.error, minChk.axisIndex);
+        return { ok: false, error: minChk.error };
+      }
+    }
+    const rawMargin = stEl ? Number(String(stEl.value || "").trim()) : 1.5;
+    if (!Number.isFinite(rawMargin) || rawMargin < 0) {
+      const mErr = "Part Offset (-Z) must be a finite number >= 0.";
+      setUploadModalStockError(mErr, -1);
+      return { ok: false, error: mErr };
+    }
+    const topMarginMm = Math.round(rawMargin * (modalOutUnits === "inch" ? INCH_MM : 1.0) * 1000) / 1000;
+    if (topMarginMm > MAX_STOCK_TOP_MARGIN_MM) {
+      const maxErr = "Part Offset (-Z) cannot exceed " + formatLength(MAX_STOCK_TOP_MARGIN_MM, modalOutUnits, 1, 2) + ".";
+      setUploadModalStockError(maxErr, -1);
+      return { ok: false, error: maxErr };
+    }
+    setUploadModalStockError("", -1);
+    return { ok: true, dimsMm: parsed.dimsMm, topMarginMm };
+  }
+
+  function renderPreviewStockNotes(units) {
+    const u = normalizeDisplayUnits(units !== undefined ? units : state.displayUnits);
+    const noteEl = document.getElementById("mach-stock-auto-note");
+    const minEl = document.getElementById("mach-stock-min-note");
+    const prev = state.uploadPreview;
+    if (!prev) {
+      if (noteEl) {
+        noteEl.textContent =
+          "Automatically sizes a tight machinable billet around the CAD bounding box (1.5 mm -Z part offset).";
+      }
+      if (minEl) {
+        minEl.textContent = "";
+        minEl.classList.add("hidden");
+      }
+      return;
+    }
+    const fmtTriplet = (dims) =>
+      dims
+        .map((d) => (u === "inch" ? (Number(d || 0) / INCH_MM).toFixed(3) : Number(d || 0).toFixed(1)))
+        .join(" × ") + (u === "inch" ? " in" : " mm");
+    if (noteEl) {
+      noteEl.textContent = "Computed Auto Stock: " + fmtTriplet(prev.autoStockDimsMm) + " (edit below or click Auto to reset).";
+    }
+    if (minEl) {
+      minEl.textContent =
+        "Part Size: " + fmtTriplet(prev.partDimsMm) + " · Min Required Stock (X × Y × Z): " + fmtTriplet(prev.minStockDimsMm);
+      minEl.classList.remove("hidden");
+    }
+  }
+
+  function fillModalStockInputsFromDims(dimsMm, topMarginMm, units) {
+    const u = normalizeDisplayUnits(units);
     state.uploadModalUnitSnapshot = u;
-    const info = state.currentCase
-      ? resolveCaseStockInfo(state.currentCase, state.currentVariant)
-      : { stockDimsMm: state.draftStockDimsMm.slice(), topMarginMm: state.draftStockTopMarginMm };
     const xEl = document.getElementById("mach-stock-x");
     const yEl = document.getElementById("mach-stock-y");
     const zEl = document.getElementById("mach-stock-z");
     const tEl = document.getElementById("mach-stock-top-z");
-    if (xEl) xEl.value = formatStockInputValue(info.stockDimsMm[0], u);
-    if (yEl) yEl.value = formatStockInputValue(info.stockDimsMm[1], u);
-    if (zEl) zEl.value = formatStockInputValue(info.stockDimsMm[2], u);
-    if (tEl) tEl.value = formatStockInputValue(info.topMarginMm, u);
+    if (xEl) xEl.value = formatStockInputValue(dimsMm[0], u);
+    if (yEl) yEl.value = formatStockInputValue(dimsMm[1], u);
+    if (zEl) zEl.value = formatStockInputValue(dimsMm[2], u);
+    if (tEl && topMarginMm !== undefined) tEl.value = formatStockInputValue(topMarginMm, u);
     syncModalStockUnitLabels();
-    if (state.uploadStockMode !== "custom") {
-      setUploadStockMode("custom");
+  }
+
+  function setUploadStockMode(mode) {
+    state.uploadStockMode = mode === "custom" ? "custom" : "auto";
+    const badge = document.getElementById("mach-stock-mode-badge");
+    const resetBtn = document.getElementById("btn-mach-stock-reset");
+    const note = document.getElementById("mach-stock-auto-note");
+    const grid = document.getElementById("mach-stock-custom-fields");
+    const isCustom = state.uploadStockMode === "custom";
+    if (badge) {
+      badge.textContent = isCustom ? "Custom" : "Auto";
+      badge.classList.toggle("stock-mode-custom", isCustom);
     }
+    if (resetBtn) {
+      resetBtn.classList.toggle("hidden", !isCustom);
+    }
+    const hasPreview = Boolean(state.uploadPreview && Array.isArray(state.uploadPreview.autoStockDimsMm));
+    if (note) note.classList.remove("hidden");
+    if (grid) grid.classList.toggle("hidden", !hasPreview && !isCustom);
+    const sel = document.getElementById("mach-output-units");
+    const u = normalizeDisplayUnits(sel ? sel.value : state.displayUnits);
+    if (!isCustom && hasPreview) {
+      fillModalStockInputsFromDims(state.uploadPreview.autoStockDimsMm, state.uploadPreview.stockTopMarginMm, u);
+    }
+    validateUploadModalStockInputs();
   }
 
   function commitPhysicsBarStockInputs() {
@@ -11073,11 +12744,22 @@
     if (topZEl) topZEl.value = formatStockInputValue(1.5, modalU);
     syncModalStockUnitLabels();
     setUploadStockMode("auto");
+    renderPreviewStockNotes(modalU);
+    validateUploadModalStockInputs();
     renderUploadedPartsList();
     modal.classList.remove("hidden");
+    if (
+      state.serverInteractive &&
+      state.csrfToken &&
+      !state.uploadPreview &&
+      (state.uploadSourceMode === "example" || state.pendingUploadBase64)
+    ) {
+      requestPartPreview();
+    }
   }
 
   function closeUploadModal() {
+    if (!state.currentCase) return;
     const modal = document.getElementById("upload-modal");
     if (modal) modal.classList.add("hidden");
   }
@@ -11202,22 +12884,219 @@
     submitMachiningRequest(nextPayload, fromModal);
   }
 
+  function setPreviewLoadingUi(active, labelText) {
+    if (state.previewTimer) {
+      clearInterval(state.previewTimer);
+      state.previewTimer = null;
+    }
+    state.previewBusy = Boolean(active);
+    const modalProg = document.getElementById("mach-modal-progress");
+    const modalStage = document.getElementById("mach-modal-stage");
+    const modalElapsed = document.getElementById("mach-modal-elapsed");
+    const runBtn = document.getElementById("btn-run-machining");
+    const jumpCrib = document.getElementById("btn-jump-crib");
+    if (!active) {
+      state.previewStartMs = 0;
+      if (!state.machiningBusy) {
+        if (modalProg) modalProg.classList.add("hidden");
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.classList.remove("btn-loading");
+        }
+      }
+      if (jumpCrib) jumpCrib.disabled = false;
+      return;
+    }
+    state.previewStartMs = Date.now();
+    if (modalStage) modalStage.textContent = labelText || "Analyzing CAD geometry, auto stock & required tools…";
+    if (modalElapsed) modalElapsed.textContent = "0.0s";
+    if (modalProg) modalProg.classList.remove("hidden");
+    if (runBtn) {
+      runBtn.disabled = true;
+      runBtn.classList.add("btn-loading");
+    }
+    if (jumpCrib) jumpCrib.disabled = true;
+    state.previewTimer = setInterval(() => {
+      if (!state.previewBusy || state.machiningBusy) return;
+      const el = document.getElementById("mach-modal-elapsed");
+      if (el && state.previewStartMs > 0) {
+        el.textContent = Math.max(0, (Date.now() - state.previewStartMs) / 1000).toFixed(1) + "s";
+      }
+    }, 200);
+  }
+
+  function applyUploadPreviewData(data) {
+    if (!data || !data.ok) return;
+    const prev = {
+      sourceCadId: String(data.source_cad_id || ""),
+      filename: String(data.filename || ""),
+      partDimsMm: Array.isArray(data.part_dims_mm) ? data.part_dims_mm.map(Number) : [0, 0, 0],
+      autoStockDimsMm: Array.isArray(data.auto_stock_dims_mm) ? data.auto_stock_dims_mm.map(Number) : [0, 0, 0],
+      minStockDimsMm: Array.isArray(data.min_stock_dims_mm) ? data.min_stock_dims_mm.map(Number) : [0, 0, 0],
+      stockTopMarginMm: Number(data.stock_top_margin_mm !== undefined ? data.stock_top_margin_mm : 1.5),
+      usedToolIds: Array.isArray(data.used_tool_ids) ? data.used_tool_ids.map(String) : [],
+      usedTools: Array.isArray(data.used_tools) ? data.used_tools : [],
+    };
+    state.uploadPreview = prev;
+    const outSel = document.getElementById("mach-output-units");
+    const u = normalizeDisplayUnits(outSel ? outSel.value : state.displayUnits);
+    fillModalStockInputsFromDims(prev.autoStockDimsMm, prev.stockTopMarginMm, u);
+    renderPreviewStockNotes(u);
+    setUploadStockMode("auto");
+
+    if (prev.usedToolIds.length > 0) {
+      state.selectedToolIds = new Set(prev.usedToolIds);
+      const cribModeEl = document.getElementById("mach-crib-mode");
+      if (cribModeEl) cribModeEl.value = "selected_crib";
+    }
+    updateModalCribBadge();
+    if (state.activeTab === "tools") renderInspectorTab();
+    const cribModal = document.getElementById("crib-picker-modal");
+    if (cribModal && !cribModal.classList.contains("hidden")) {
+      renderCribPickerModalList();
+    }
+    setUploadModalStatus(
+      "Ready: auto stock " +
+        (u === "inch"
+          ? prev.autoStockDimsMm.map((d) => (d / INCH_MM).toFixed(3)).join(" × ") + " in"
+          : prev.autoStockDimsMm.map((d) => d.toFixed(1)).join(" × ") + " mm") +
+        " · " +
+        prev.usedToolIds.length +
+        " tool(s) pre-selected.",
+      false
+    );
+  }
+
+  async function requestPartPreview() {
+    if (!state.serverInteractive || !state.csrfToken) return;
+    if (state.uploadSourceMode === "upload" && !state.pendingUploadBase64 && !(state.uploadPreview && state.uploadPreview.sourceCadId)) {
+      return;
+    }
+    if (state.uploadSourceMode === "replan_case" && !state.selectedUploadedCase && !(state.uploadPreview && state.uploadPreview.sourceCadId)) {
+      return;
+    }
+    const exSel = document.getElementById("example-part-select");
+    const exId = state.uploadSourceMode === "example" && exSel ? String(exSel.value || "") : "";
+    if (state.uploadSourceMode === "example" && !exId) return;
+
+    const mySeq = ++state.previewSeq;
+    const parsedMach = readModalMachineConfig();
+    const machUnitEl = document.getElementById("mach-unit-system");
+    const outSel = document.getElementById("mach-output-units");
+    const setupSel = document.getElementById("mach-setup-mode");
+    const stockMatSel = document.getElementById("mach-stock-mat");
+    const toolMatSel = document.getElementById("mach-tool-mat");
+    const topZEl = document.getElementById("mach-stock-top-z");
+    const modalOutU = normalizeDisplayUnits(outSel ? outSel.value : state.displayUnits);
+    let topMarginMm = 1.5;
+    if (topZEl) {
+      const rawT = Number(String(topZEl.value || "").trim());
+      if (Number.isFinite(rawT) && rawT >= 0) {
+        topMarginMm = Math.min(MAX_STOCK_TOP_MARGIN_MM, rawT * (modalOutU === "inch" ? INCH_MM : 1.0));
+      }
+    }
+
+    let payload;
+    if (state.uploadSourceMode === "example") {
+      payload = {
+        source_mode: "example",
+        example_id: exId,
+      };
+    } else if (state.uploadSourceMode === "replan_case" && state.selectedUploadedCase) {
+      payload = {
+        source_mode: "replan_case",
+        case_id: state.selectedUploadedCase.case_id,
+        source_cad_id: state.selectedUploadedCase.source_cad_id,
+      };
+    } else if (state.pendingUploadBase64) {
+      payload = {
+        source_mode: "upload",
+        filename: state.pendingUploadFile ? state.pendingUploadFile.name : "part.step",
+        cad_base64: state.pendingUploadBase64,
+      };
+    } else {
+      payload = {
+        source_mode: "replan_case",
+        source_cad_id: state.uploadPreview.sourceCadId,
+      };
+    }
+    Object.assign(
+      payload,
+      {
+        unit_system: machUnitEl ? machUnitEl.value : state.unitSystem,
+        setup_mode: setupSel ? setupSel.value : "auto",
+        stock_material_id: stockMatSel ? stockMatSel.value : state.stockMaterialId,
+        tool_material_id: toolMatSel ? toolMatSel.value : state.toolMaterialId,
+        stock_top_margin_mm: topMarginMm,
+        machine_profile_id: parsedMach.ok ? parsedMach.profileId : state.machineProfileId || DEFAULT_MACHINE_PROFILE_ID,
+        machine_config: parsedMach.ok ? parsedMach.config : Object.assign({}, state.machineConfig || DEFAULT_MACHINE_PRESETS[0]),
+        enable_probing: document.getElementById("chk-mach-probing") ? document.getElementById("chk-mach-probing").checked : true,
+        enable_ots: document.getElementById("chk-mach-ots") ? document.getElementById("chk-mach-ots").checked : true,
+        enable_chamfer: document.getElementById("chk-mach-chamfer") ? document.getElementById("chk-mach-chamfer").checked : true,
+        enable_threading: document.getElementById("chk-mach-thread") ? document.getElementById("chk-mach-thread").checked : true,
+      },
+      buildFlutePayloadFields()
+    );
+
+    setPreviewLoadingUi(true, "Computing auto stock dimensions & required cutting tools…");
+    try {
+      const resp = await fetch("/api/preview-part", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "X-CSRF-Token": state.csrfToken,
+        },
+        credentials: "same-origin",
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (mySeq !== state.previewSeq) return;
+      if (!resp.ok) {
+        throw new Error(data.error || "Unable to inspect CAD geometry.");
+      }
+      applyUploadPreviewData(data);
+    } catch (err) {
+      if (mySeq !== state.previewSeq) return;
+      setUploadModalStatus(err.message || "Unable to preview CAD part.", true);
+    } finally {
+      if (mySeq === state.previewSeq) {
+        setPreviewLoadingUi(false);
+      }
+    }
+  }
+
   function setUploadSourceMode(mode) {
+    state.selectedUploadedCase = null;
     state.uploadSourceMode = mode === "example" ? "example" : "upload";
     const bUp = document.getElementById("src-mode-upload");
     const bEx = document.getElementById("src-mode-example");
     const pUp = document.getElementById("src-upload-panel");
     const pEx = document.getElementById("src-example-panel");
+    renderUploadedPartsList();
     if (state.uploadSourceMode === "example") {
       bEx.classList.add("btn-active");
       bUp.classList.remove("btn-active");
       pEx.classList.remove("hidden");
       pUp.classList.add("hidden");
+      requestPartPreview();
     } else {
       bUp.classList.add("btn-active");
       bEx.classList.remove("btn-active");
       pUp.classList.remove("hidden");
       pEx.classList.add("hidden");
+      if (state.pendingUploadBase64) {
+        requestPartPreview();
+      } else if (state.uploadPreview) {
+        state.uploadPreview = null;
+        renderPreviewStockNotes(
+          document.getElementById("mach-output-units")
+            ? document.getElementById("mach-output-units").value
+            : state.displayUnits
+        );
+        updateModalCribBadge();
+        setUploadStockMode("auto");
+      }
     }
   }
 
@@ -11246,16 +13125,20 @@
       return;
     }
     const buf = await file.arrayBuffer();
+    state.selectedUploadedCase = null;
+    state.uploadSourceMode = "upload";
     state.pendingUploadFile = file;
     state.pendingUploadBase64 = arrayBufferToBase64(buf);
+    renderUploadedPartsList();
     if (summaryEl) {
-      summaryEl.textContent = rawName + " (" + (file.size / 1024).toFixed(1) + " KB) ready for B-Rep planning";
+      summaryEl.textContent = rawName + " (" + (file.size / 1024).toFixed(1) + " KB) loaded — analyzing geometry…";
     }
     const titleInput = document.getElementById("mach-part-title");
-    if (titleInput && !titleInput.value.trim()) {
+    if (titleInput) {
       titleInput.value = rawName.replace(/\.(step|stp|stl)$/i, "").slice(0, 40);
     }
     setUploadModalStatus("", false);
+    requestPartPreview();
   }
 
   const REPLAN_PROGRESS_STAGES = [
@@ -11549,6 +13432,7 @@
       stock_mode: stockInfo.hasCustomStock ? "custom" : "auto",
       stock_top_margin_mm: stockInfo.topMarginMm,
       prompt_drill_tolerance: true,
+      ...buildFlutePayloadFields(),
     };
     if (stockInfo.hasCustomStock) {
       payload.stock_dims_mm = stockInfo.stockDimsMm.slice();
@@ -11977,6 +13861,8 @@
     }
 
     // Upload / Machine CAD Modal & Re-Plan Controls
+    const btnNewPart = document.getElementById("btn-new-part");
+    if (btnNewPart) btnNewPart.addEventListener("click", () => enterNewPartLanding(true));
     const btnOpenUpload = document.getElementById("btn-open-upload");
     if (btnOpenUpload) btnOpenUpload.addEventListener("click", openUploadModal);
     const btnCloseUpload = document.getElementById("btn-close-upload");
@@ -12035,34 +13921,135 @@
         if (!hasChecked) {
           applyStarterCribPreset(state.unitSystem === "millimeters" ? "metric_haas_10t" : "us_haas_10t");
         }
+        if (state.uploadSourceMode === "example" || state.pendingUploadBase64 || state.uploadPreview) {
+          requestPartPreview();
+        }
+      });
+    }
+
+    const exPartSel = document.getElementById("example-part-select");
+    if (exPartSel) {
+      exPartSel.addEventListener("change", () => {
+        if (state.uploadSourceMode === "example") {
+          requestPartPreview();
+        }
+      });
+    }
+
+    const machSetupSel = document.getElementById("mach-setup-mode");
+    if (machSetupSel) {
+      machSetupSel.addEventListener("change", () => {
+        if (state.uploadSourceMode === "example" || state.pendingUploadBase64 || state.uploadPreview) {
+          requestPartPreview();
+        }
       });
     }
 
     const btnJumpCrib = document.getElementById("btn-jump-crib");
     if (btnJumpCrib) {
-      btnJumpCrib.addEventListener("click", () => {
-        closeUploadModal();
-        for (const other of Array.from(document.querySelectorAll(".tab-btn"))) {
-          const isTools = other.getAttribute("data-tab") === "tools";
-          other.classList.toggle("active", isTools);
-          other.setAttribute("aria-selected", isTools ? "true" : "false");
+      btnJumpCrib.addEventListener("click", openCribPickerModal);
+    }
+
+    for (const mStockId of ["mach-stock-x", "mach-stock-y", "mach-stock-z", "mach-stock-top-z"]) {
+      const mStockInp = document.getElementById(mStockId);
+      if (mStockInp) {
+        mStockInp.addEventListener("input", () => {
+          setUploadStockMode("custom");
+        });
+      }
+    }
+
+    const btnCloseCribModal = document.getElementById("btn-close-crib-modal");
+    if (btnCloseCribModal) btnCloseCribModal.addEventListener("click", closeCribPickerModal);
+    const btnDoneCribModal = document.getElementById("btn-done-crib-modal");
+    if (btnDoneCribModal) btnDoneCribModal.addEventListener("click", closeCribPickerModal);
+    const cribPickerModal = document.getElementById("crib-picker-modal");
+    if (cribPickerModal) {
+      cribPickerModal.addEventListener("click", (e) => {
+        if (e.target === cribPickerModal) closeCribPickerModal();
+      });
+    }
+    const cribSearchEl = document.getElementById("crib-modal-search");
+    if (cribSearchEl) cribSearchEl.addEventListener("input", renderCribPickerModalList);
+    const cribCatEl = document.getElementById("crib-modal-cat");
+    if (cribCatEl) cribCatEl.addEventListener("change", renderCribPickerModalList);
+    const btnCribUsed = document.getElementById("btn-crib-modal-used");
+    if (btnCribUsed) {
+      btnCribUsed.addEventListener("click", () => {
+        if (state.uploadPreview && Array.isArray(state.uploadPreview.usedToolIds) && state.uploadPreview.usedToolIds.length > 0) {
+          state.selectedToolIds = new Set(state.uploadPreview.usedToolIds);
         }
-        state.activeTab = "tools";
-        renderInspectorTab();
+        renderCribPickerModalList();
+        updateModalCribBadge();
+      });
+    }
+    const btnCribStarter = document.getElementById("btn-crib-modal-starter");
+    if (btnCribStarter) {
+      btnCribStarter.addEventListener("click", () => {
+        const machU = document.getElementById("mach-unit-system");
+        const uVal = machU ? machU.value : state.unitSystem;
+        applyStarterCribPreset(uVal === "millimeters" ? "metric_haas_10t" : "us_haas_10t");
+        renderCribPickerModalList();
+      });
+    }
+    const btnCribAll = document.getElementById("btn-crib-modal-all");
+    if (btnCribAll) {
+      btnCribAll.addEventListener("click", () => {
+        const machU = document.getElementById("mach-unit-system");
+        const uVal = machU ? machU.value : state.unitSystem;
+        state.selectedToolIds = new Set(
+          state.toolLibrary
+            .filter((t) => t.is_3axis_mill_compatible !== false && t.entity_type !== "probe" && (uVal === "both" || t.unit_system === uVal))
+            .map((t) => t.tool_id)
+        );
+        renderCribPickerModalList();
+        updateModalCribBadge();
+      });
+    }
+    const btnCribNone = document.getElementById("btn-crib-modal-none");
+    if (btnCribNone) {
+      btnCribNone.addEventListener("click", () => {
+        state.selectedToolIds = new Set();
+        renderCribPickerModalList();
+        updateModalCribBadge();
+      });
+    }
+    const cribModalFlutesSel = document.getElementById("crib-modal-flutes");
+    const btnCribFlutesUsed = document.getElementById("btn-crib-modal-flutes-used");
+    if (btnCribFlutesUsed) {
+      btnCribFlutesUsed.addEventListener("click", () => {
+        const usedIds =
+          state.uploadPreview && Array.isArray(state.uploadPreview.usedToolIds)
+            ? state.uploadPreview.usedToolIds
+            : [];
+        if (usedIds.length > 0 && cribModalFlutesSel) {
+          setToolFlutesForSubset(usedIds, cribModalFlutesSel.value);
+          renderCribPickerModalList();
+        }
+      });
+    }
+    const btnCribFlutesChecked = document.getElementById("btn-crib-modal-flutes-checked");
+    if (btnCribFlutesChecked) {
+      btnCribFlutesChecked.addEventListener("click", () => {
+        if (cribModalFlutesSel) {
+          setToolFlutesForSubset(Array.from(state.selectedToolIds), cribModalFlutesSel.value);
+          renderCribPickerModalList();
+        }
+      });
+    }
+    const btnCribFlutesAll = document.getElementById("btn-crib-modal-flutes-all");
+    if (btnCribFlutesAll) {
+      btnCribFlutesAll.addEventListener("click", () => {
+        if (cribModalFlutesSel) {
+          setToolFlutesForAll(cribModalFlutesSel.value);
+          renderCribPickerModalList();
+        }
       });
     }
 
-    const btnMachModeAuto = document.getElementById("mach-stock-mode-auto");
-    if (btnMachModeAuto) {
-      btnMachModeAuto.addEventListener("click", () => setUploadStockMode("auto"));
-    }
-    const btnMachModeCustom = document.getElementById("mach-stock-mode-custom");
-    if (btnMachModeCustom) {
-      btnMachModeCustom.addEventListener("click", () => setUploadStockMode("custom"));
-    }
-    const btnSeedModalStock = document.getElementById("btn-seed-modal-stock");
-    if (btnSeedModalStock) {
-      btnSeedModalStock.addEventListener("click", () => seedModalStockFromCurrentCase());
+    const btnMachStockReset = document.getElementById("btn-mach-stock-reset");
+    if (btnMachStockReset) {
+      btnMachStockReset.addEventListener("click", () => setUploadStockMode("auto"));
     }
     for (const sId of ["bar-stock-x", "bar-stock-y", "bar-stock-z"]) {
       const elInp = document.getElementById(sId);
@@ -12096,7 +14083,11 @@
           return;
         }
         if (state.uploadSourceMode === "upload" && !state.pendingUploadBase64) {
-          setUploadModalStatus("Please choose a .step, .stp, or .stl file first (or switch to Example Parts).", true);
+          setUploadModalStatus("Please choose a .step, .stp, or .stl file, pick a saved part, or switch to Example Parts.", true);
+          return;
+        }
+        if (state.uploadSourceMode === "replan_case" && !state.selectedUploadedCase) {
+          setUploadModalStatus("Please select a saved part or upload a CAD file.", true);
           return;
         }
         const modalOutUnits = normalizeDisplayUnits(
@@ -12106,35 +14097,16 @@
         );
         let stockDimsPayload = null;
         let topMarginMm = 1.5;
+        const stockCheck = validateUploadModalStockInputs();
+        if (!stockCheck.ok) {
+          setUploadModalStatus(stockCheck.error, true);
+          return;
+        }
         if (state.uploadStockMode === "custom") {
-          const sxEl = document.getElementById("mach-stock-x");
-          const syEl = document.getElementById("mach-stock-y");
-          const szEl = document.getElementById("mach-stock-z");
-          const stEl = document.getElementById("mach-stock-top-z");
-          const parsedStock = parseStockInputsToMm(
-            sxEl ? sxEl.value : "",
-            syEl ? syEl.value : "",
-            szEl ? szEl.value : "",
-            modalOutUnits
-          );
-          if (!parsedStock.ok) {
-            setUploadModalStatus(parsedStock.error, true);
-            return;
-          }
-          stockDimsPayload = parsedStock.dimsMm;
-          const rawMargin = stEl ? Number(String(stEl.value || "").trim()) : 1.5;
-          if (!Number.isFinite(rawMargin) || rawMargin < 0) {
-            setUploadModalStatus("Top Face Margin must be a finite number >= 0.", true);
-            return;
-          }
-          topMarginMm = Math.round(rawMargin * (modalOutUnits === "inch" ? INCH_MM : 1.0) * 1000) / 1000;
-          if (topMarginMm > MAX_STOCK_TOP_MARGIN_MM) {
-            setUploadModalStatus(
-              "Top Face Margin cannot exceed " + formatLength(MAX_STOCK_TOP_MARGIN_MM, modalOutUnits, 1, 2) + ".",
-              true
-            );
-            return;
-          }
+          stockDimsPayload = stockCheck.dimsMm;
+          topMarginMm = stockCheck.topMarginMm;
+        } else if (stockCheck.topMarginMm !== undefined) {
+          topMarginMm = stockCheck.topMarginMm;
         }
         const parsedMach = readModalMachineConfig();
         if (!parsedMach.ok) {
@@ -12142,8 +14114,11 @@
           return;
         }
         const exSel = document.getElementById("example-part-select");
+        const isReplanSel = state.uploadSourceMode === "replan_case" && state.selectedUploadedCase;
         const payload = {
           source_mode: state.uploadSourceMode,
+          case_id: isReplanSel ? state.selectedUploadedCase.case_id : "",
+          source_cad_id: isReplanSel ? state.selectedUploadedCase.source_cad_id : "",
           filename: state.pendingUploadFile ? state.pendingUploadFile.name : "",
           cad_base64: state.uploadSourceMode === "upload" ? state.pendingUploadBase64 : "",
           example_id: state.uploadSourceMode === "example" && exSel ? exSel.value : "",
@@ -12172,6 +14147,7 @@
           stock_dims_mm: stockDimsPayload,
           stock_top_margin_mm: topMarginMm,
           prompt_drill_tolerance: true,
+          ...buildFlutePayloadFields(),
         };
         submitMachiningRequest(payload, true);
       });
@@ -12205,8 +14181,106 @@
     const btnExecuteDeletePart = document.getElementById("btn-execute-delete-part");
     if (btnExecuteDeletePart) btnExecuteDeletePart.addEventListener("click", executeDeletePartModal);
 
+    const dlNcBtn = document.getElementById("dl-nc");
+    if (dlNcBtn) dlNcBtn.addEventListener("click", () => openExportNcModal("all"));
+    const btnCloseExportNc = document.getElementById("btn-close-export-nc");
+    if (btnCloseExportNc) btnCloseExportNc.addEventListener("click", closeExportNcModal);
+    const btnCancelExportNc = document.getElementById("btn-cancel-export-nc");
+    if (btnCancelExportNc) btnCancelExportNc.addEventListener("click", closeExportNcModal);
+    const btnConfirmExportNc = document.getElementById("btn-confirm-export-nc");
+    if (btnConfirmExportNc) btnConfirmExportNc.addEventListener("click", executeExportNcDownload);
+    const exportNcModal = document.getElementById("export-nc-modal");
+    if (exportNcModal) {
+      exportNcModal.addEventListener("click", (e) => {
+        if (e.target === exportNcModal) closeExportNcModal();
+      });
+    }
+    const exportScopeBtns = [
+      ["btn-export-scope-all", "all"],
+      ["btn-export-scope-g54", "g54"],
+      ["btn-export-scope-g55", "g55"],
+      ["btn-export-scope-custom", "custom"],
+      ["btn-export-scope-ots", "ots_measure"],
+    ];
+    for (const [btnId, sc] of exportScopeBtns) {
+      const b = document.getElementById(btnId);
+      if (b) b.addEventListener("click", () => setExportNcScope(sc));
+    }
+    const btnExportOtsAll = document.getElementById("btn-export-ots-all");
+    if (btnExportOtsAll) {
+      btnExportOtsAll.addEventListener("click", () => {
+        const sheet = resolveCaseSetupSheet(state.currentCase, state.currentVariant);
+        const allCut = (sheet && Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : []).filter(
+          (t) => !isProbeToolRecord(t)
+        );
+        state.exportNcSelectedOtsTools = new Set(allCut.map((t) => Number(t.tool_number)));
+        renderExportNcOtsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOtsNone = document.getElementById("btn-export-ots-none");
+    if (btnExportOtsNone) {
+      btnExportOtsNone.addEventListener("click", () => {
+        state.exportNcSelectedOtsTools = new Set();
+        renderExportNcOtsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const exportDialectSel = document.getElementById("export-nc-dialect");
+    if (exportDialectSel) exportDialectSel.addEventListener("change", refreshExportNcSummary);
+    const exportUnitsSel = document.getElementById("export-nc-units");
+    if (exportUnitsSel) exportUnitsSel.addEventListener("change", refreshExportNcSummary);
+    const exportProbeChk = document.getElementById("chk-export-include-probe");
+    if (exportProbeChk) exportProbeChk.addEventListener("change", refreshExportNcSummary);
+    const btnExportOpsAll = document.getElementById("btn-export-ops-all");
+    if (btnExportOpsAll) {
+      btnExportOpsAll.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set((state.operations || []).map((o) => o.key));
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOpsNone = document.getElementById("btn-export-ops-none");
+    if (btnExportOpsNone) {
+      btnExportOpsNone.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set();
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOpsG54 = document.getElementById("btn-export-ops-g54");
+    if (btnExportOpsG54) {
+      btnExportOpsG54.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set(
+          (state.operations || []).filter((o) => Number(o.setupIndex || 1) === 1).map((o) => o.key)
+        );
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+    const btnExportOpsG55 = document.getElementById("btn-export-ops-g55");
+    if (btnExportOpsG55) {
+      btnExportOpsG55.addEventListener("click", () => {
+        state.exportNcSelectedOps = new Set(
+          (state.operations || []).filter((o) => Number(o.setupIndex || 1) === 2).map((o) => o.key)
+        );
+        renderExportNcOpsChecklist();
+        refreshExportNcSummary();
+      });
+    }
+
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        const cribModal = document.getElementById("crib-picker-modal");
+        if (cribModal && !cribModal.classList.contains("hidden")) {
+          closeCribPickerModal();
+          return;
+        }
+        const expModal = document.getElementById("export-nc-modal");
+        if (expModal && !expModal.classList.contains("hidden")) {
+          closeExportNcModal();
+          return;
+        }
         const delModal = document.getElementById("delete-part-modal");
         if (delModal && !delModal.classList.contains("hidden")) {
           closeDeletePartModal();
@@ -12218,6 +14292,394 @@
         }
       }
     });
+  }
+
+  function setExportNcError(msg) {
+    const errEl = document.getElementById("export-nc-error");
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = String(msg);
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function renderExportNcOpsChecklist() {
+    const listEl = document.getElementById("export-nc-ops-list");
+    if (!listEl) return;
+    const ops = state.operations || [];
+    const rows = ops.map((op) => {
+      const chk = el("input", { type: "checkbox" });
+      chk.checked = state.exportNcSelectedOps.has(op.key);
+      chk.addEventListener("change", () => {
+        if (chk.checked) state.exportNcSelectedOps.add(op.key);
+        else state.exportNcSelectedOps.delete(op.key);
+        refreshExportNcSummary();
+      });
+      const isG55 = Number(op.setupIndex || 1) >= 2 || String(op.workOffset || "").toUpperCase() === "G55";
+      return el("label", { className: "export-nc-op-row" }, [
+        chk,
+        el("span", {
+          className: isG55 ? "export-nc-op-badge export-nc-op-badge-g55" : "export-nc-op-badge",
+          text: String(op.workOffset || (isG55 ? "G55" : "G54")),
+        }),
+        el("span", { className: "export-nc-op-tool", text: "T" + String(op.toolNumber || 1) }),
+        el("span", { className: "export-nc-op-title", text: "Op " + op.opIndex + " · " + op.shortKind }),
+        el("span", { className: "export-nc-op-dur", text: formatTime(op.durationS || 0) }),
+      ]);
+    });
+    listEl.replaceChildren(...rows);
+  }
+
+  function renderExportNcOtsChecklist() {
+    const listEl = document.getElementById("export-nc-ots-list");
+    if (!listEl) return;
+    const sheet = resolveCaseSetupSheet(state.currentCase, state.currentVariant);
+    const cutTools = (sheet && Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : []).filter(
+      (t) => !isProbeToolRecord(t)
+    );
+    const rows = cutTools.map((t) => {
+      const tn = Number(t.tool_number || 1);
+      const chk = el("input", { type: "checkbox" });
+      chk.checked = state.exportNcSelectedOtsTools.has(tn);
+      chk.addEventListener("change", () => {
+        if (chk.checked) state.exportNcSelectedOtsTools.add(tn);
+        else state.exportNcSelectedOtsTools.delete(tn);
+        refreshExportNcSummary();
+      });
+      return el("label", { className: "export-nc-op-row" }, [
+        chk,
+        el("span", { className: "export-nc-op-tool", text: "T" + tn }),
+        el("span", { className: "export-nc-op-badge", text: String(t.offset_registers || "H" + tn) }),
+        el("span", { className: "export-nc-op-title", text: String(t.label || "Tool T" + tn) }),
+      ]);
+    });
+    listEl.replaceChildren(...rows);
+  }
+
+  function buildActiveExportNcResult() {
+    if (!state.currentCase || !state.currentVariant) {
+      return { ok: false, error: "No active part loaded." };
+    }
+    const dialSel = document.getElementById("export-nc-dialect");
+    const unitSel = document.getElementById("export-nc-units");
+    const prbChk = document.getElementById("chk-export-include-probe");
+    const dial = dialSel ? String(dialSel.value || state.gcodeDialect || "haas_ngc") : state.gcodeDialect || "haas_ngc";
+    const u = normalizeDisplayUnits(unitSel ? unitSel.value : state.displayUnits);
+    const scope = state.exportNcScope || "all";
+    if (scope === "ots_measure") {
+      return buildOtsToolMeasureGcodeExport(state.currentCase, dial, u, {
+        variant: state.currentVariant,
+        selectedToolNumbers: state.exportNcSelectedOtsTools,
+      });
+    }
+    const activeMaxRpm = Math.round(Number((state.machineConfig && state.machineConfig.max_rpm) || 5000));
+    const activeMinRpm = Math.round(Number((state.machineConfig && state.machineConfig.min_rpm) || 100));
+    const activeProbeTool = Math.round(Number((state.machineConfig && state.machineConfig.probe_tool_number) || 10));
+
+    const res = buildFilteredGcodeExport(state.currentCase, state.currentVariant, dial, u, {
+      scope,
+      selectedOpKeys: state.exportNcSelectedOps,
+      includeAutoProbe: prbChk ? Boolean(prbChk.checked) : false,
+      stockMaterialId: state.stockMaterialId,
+      speedPolicy: state.speedPolicy,
+      aggressiveness: state.aggressiveness,
+      defaultSpindleRpm: state.baselinePhysics ? state.baselinePhysics.spindle_rpm : activeMaxRpm,
+      maxSpindleRpm: activeMaxRpm,
+      minSpindleRpm: activeMinRpm,
+      probeToolNumber: activeProbeTool,
+    });
+    if (res.ok && scope === "all" && u === normalizeDisplayUnits(state.displayUnits)) {
+      const fullProg = buildGcodeProgramForActiveVariant(dial);
+      if (fullProg && fullProg.text) {
+        res.text = fullProg.text.endsWith("\n") ? fullProg.text : fullProg.text + "\n";
+        res.lineCount = Array.isArray(fullProg.lines) ? fullProg.lines.length : res.lineCount;
+      }
+    }
+    return res;
+  }
+
+  function refreshExportNcSummary() {
+    const sumEl = document.getElementById("export-nc-summary");
+    const dlBtn = document.getElementById("btn-confirm-export-nc");
+    const res = buildActiveExportNcResult();
+    if (!res.ok) {
+      setExportNcError(res.error || "Unable to prepare G-code export.");
+      if (sumEl) sumEl.textContent = "Select a valid scope or at least one toolpath to export.";
+      if (dlBtn) dlBtn.disabled = true;
+      return;
+    }
+    setExportNcError("");
+    if (dlBtn) {
+      dlBtn.disabled = false;
+      dlBtn.textContent = "Download " + res.filename;
+    }
+    if (sumEl) {
+      sumEl.textContent =
+        "File: " +
+        res.filename +
+        " · " +
+        res.setupLabel +
+        " · " +
+        res.opCount +
+        " op(s) · " +
+        res.toolCount +
+        " tool(s) · " +
+        res.lineCount +
+        " lines · Est. " +
+        formatTime(res.totalDurationS);
+    }
+  }
+
+  function setExportNcScope(scope) {
+    state.exportNcScope = scope || "all";
+    const map = [
+      ["btn-export-scope-all", "all"],
+      ["btn-export-scope-g54", "g54"],
+      ["btn-export-scope-g55", "g55"],
+      ["btn-export-scope-custom", "custom"],
+      ["btn-export-scope-ots", "ots_measure"],
+    ];
+    for (const [id, sc] of map) {
+      const b = document.getElementById(id);
+      if (b) b.classList.toggle("btn-active", sc === state.exportNcScope);
+    }
+    const opsPanel = document.getElementById("export-nc-ops-panel");
+    if (opsPanel) {
+      opsPanel.classList.toggle("hidden", state.exportNcScope !== "custom");
+    }
+    const otsPanel = document.getElementById("export-nc-ots-panel");
+    if (otsPanel) {
+      otsPanel.classList.toggle("hidden", state.exportNcScope !== "ots_measure");
+    }
+    if (state.exportNcScope === "custom") {
+      renderExportNcOpsChecklist();
+    } else if (state.exportNcScope === "ots_measure") {
+      renderExportNcOtsChecklist();
+    }
+    refreshExportNcSummary();
+  }
+
+  function openExportNcModal(initialScope) {
+    if (!state.currentCase || !state.currentVariant) {
+      showError("Load a part before exporting G-code.");
+      return;
+    }
+    const modal = document.getElementById("export-nc-modal");
+    if (!modal) return;
+    const ops = state.operations || [];
+    const hasG54 = ops.some((o) => Number(o.setupIndex || 1) === 1 || String(o.workOffset || "").toUpperCase() === "G54");
+    const hasG55 = ops.some((o) => Number(o.setupIndex || 1) === 2 || String(o.workOffset || "").toUpperCase() === "G55");
+    const isSoftJaw = Boolean(state.currentCase.is_soft_jaw_fixture);
+
+    const bAll = document.getElementById("btn-export-scope-all");
+    const bG54 = document.getElementById("btn-export-scope-g54");
+    const bG55 = document.getElementById("btn-export-scope-g55");
+    const bOts = document.getElementById("btn-export-scope-ots");
+    const bOpsG54 = document.getElementById("btn-export-ops-g54");
+    const bOpsG55 = document.getElementById("btn-export-ops-g55");
+    if (bAll) {
+      bAll.textContent = hasG54 && hasG55 ? "Both (G54 + G55)" : isSoftJaw ? "Full Soft-Jaw Program (G56)" : "Full Program";
+    }
+    if (bG54) bG54.classList.toggle("hidden", !hasG54 || isSoftJaw || !hasG55);
+    if (bG55) bG55.classList.toggle("hidden", !hasG55);
+    if (bOpsG54) bOpsG54.classList.toggle("hidden", !hasG54 || !hasG55);
+    if (bOpsG55) bOpsG55.classList.toggle("hidden", !hasG55);
+
+    const sheet = resolveCaseSetupSheet(state.currentCase, state.currentVariant);
+    const cutToolsForOts = (sheet && Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : []).filter(
+      (t) => !isProbeToolRecord(t)
+    );
+    state.exportNcSelectedOtsTools = new Set(cutToolsForOts.map((t) => Number(t.tool_number)));
+    if (bOts) bOts.classList.toggle("hidden", cutToolsForOts.length === 0);
+
+    const sub = document.getElementById("export-nc-subtitle");
+    if (sub) {
+      sub.textContent =
+        "Part: " +
+        String(state.currentCase.part_title || state.currentCase.case_id || "Part") +
+        " · Export G54/G55 toolpaths (uses stored G43 H# offsets) or one-time WIPS OTS tool measurement.";
+    }
+    const dialSel = document.getElementById("export-nc-dialect");
+    if (dialSel) dialSel.value = DIALECT_LABELS[state.gcodeDialect] ? state.gcodeDialect : "haas_ngc";
+    const unitSel = document.getElementById("export-nc-units");
+    if (unitSel) unitSel.value = normalizeDisplayUnits(state.displayUnits);
+    const prbChk = document.getElementById("chk-export-include-probe");
+    if (prbChk) prbChk.checked = false;
+
+    state.exportNcSelectedOps = new Set(ops.map((o) => o.key));
+    const targetScope =
+      typeof initialScope === "string" && initialScope && (initialScope !== "ots_measure" || cutToolsForOts.length > 0)
+        ? initialScope
+        : "all";
+    setExportNcScope(targetScope);
+    modal.classList.remove("hidden");
+  }
+
+  function closeExportNcModal() {
+    const modal = document.getElementById("export-nc-modal");
+    if (modal) modal.classList.add("hidden");
+    setExportNcError("");
+  }
+
+  function executeExportNcDownload() {
+    const res = buildActiveExportNcResult();
+    if (!res.ok) {
+      setExportNcError(res.error || "Unable to generate G-code.");
+      return;
+    }
+    if (typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+      setExportNcError("Browser Blob downloads are unavailable in this environment.");
+      return;
+    }
+    const blob = new Blob([res.text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const tmpA = document.createElement("a");
+    tmpA.setAttribute("href", url);
+    tmpA.setAttribute("download", res.filename);
+    document.body.appendChild(tmpA);
+    tmpA.click();
+    tmpA.remove();
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (_err) {
+        // ignore
+      }
+    }, 1000);
+    closeExportNcModal();
+  }
+
+  function openCribPickerModal() {
+    const modal = document.getElementById("crib-picker-modal");
+    if (!modal) return;
+    const sub = document.getElementById("crib-modal-subtitle");
+    const usedIds =
+      state.uploadPreview && Array.isArray(state.uploadPreview.usedToolIds)
+        ? state.uploadPreview.usedToolIds
+        : [];
+    if (sub) {
+      sub.textContent =
+        usedIds.length > 0
+          ? usedIds.length + " tool(s) detected as used by this CAD part (highlighted first); check or add tools below."
+          : "Select cutting tools available to the TAMP planner for this part.";
+    }
+    const btnUsed = document.getElementById("btn-crib-modal-used");
+    if (btnUsed) btnUsed.disabled = usedIds.length === 0;
+    const btnFlutesUsed = document.getElementById("btn-crib-modal-flutes-used");
+    if (btnFlutesUsed) btnFlutesUsed.disabled = usedIds.length === 0;
+    const modalFlutesSel = document.getElementById("crib-modal-flutes");
+    if (modalFlutesSel) modalFlutesSel.value = String(normalizeFluteCount(state.defaultFlutes, 2));
+    renderCribPickerModalList();
+    updateModalCribBadge();
+    modal.classList.remove("hidden");
+  }
+
+  function closeCribPickerModal() {
+    const modal = document.getElementById("crib-picker-modal");
+    if (modal) modal.classList.add("hidden");
+    updateModalCribBadge();
+    if (state.activeTab === "tools" || state.activeTab === "case") renderInspectorTab();
+  }
+
+  function renderCribPickerModalList() {
+    const listEl = document.getElementById("crib-modal-list");
+    if (!listEl) return;
+    const machUnitEl = document.getElementById("mach-unit-system");
+    const uSys = machUnitEl ? String(machUnitEl.value || "inches") : state.unitSystem;
+    const searchEl = document.getElementById("crib-modal-search");
+    const catEl = document.getElementById("crib-modal-cat");
+    const q = searchEl ? String(searchEl.value || "").trim().toLowerCase() : "";
+    const cat = catEl ? String(catEl.value || "all") : "all";
+    const usedSet = new Set(
+      state.uploadPreview && Array.isArray(state.uploadPreview.usedToolIds)
+        ? state.uploadPreview.usedToolIds
+        : []
+    );
+
+    const tools = state.toolLibrary
+      .filter((t) => t && t.is_3axis_mill_compatible !== false && t.entity_type !== "probe")
+      .filter((t) => uSys === "both" || t.unit_system === uSys || usedSet.has(t.tool_id) || state.selectedToolIds.has(t.tool_id))
+      .filter((t) => {
+        if (cat !== "all" && classifyToolCategory(t) !== cat) return false;
+        if (!q) return true;
+        return (
+          String(t.nominal_label || "").toLowerCase().includes(q) ||
+          String(t.entity_type || "").toLowerCase().includes(q) ||
+          String(t.tool_id || "").toLowerCase().includes(q)
+        );
+      })
+      .slice()
+      .sort((a, b) => {
+        const ua = usedSet.has(a.tool_id) ? 0 : 1;
+        const ub = usedSet.has(b.tool_id) ? 0 : 1;
+        if (ua !== ub) return ua - ub;
+        const ca = state.selectedToolIds.has(a.tool_id) ? 0 : 1;
+        const cb = state.selectedToolIds.has(b.tool_id) ? 0 : 1;
+        if (ca !== cb) return ca - cb;
+        return Number(a.diameter_mm || 0) - Number(b.diameter_mm || 0);
+      });
+
+    const outU = normalizeDisplayUnits(
+      document.getElementById("mach-output-units") ? document.getElementById("mach-output-units").value : state.displayUnits
+    );
+    const btnFlChecked = document.getElementById("btn-crib-modal-flutes-checked");
+    if (btnFlChecked) {
+      btnFlChecked.disabled = state.selectedToolIds.size === 0;
+      btnFlChecked.textContent = "Set Checked (" + state.selectedToolIds.size + ")";
+    }
+    const rows = tools.map((t) => {
+      const isUsed = usedSet.has(t.tool_id);
+      const chk = el("input", { type: "checkbox" });
+      chk.checked = state.selectedToolIds.has(t.tool_id);
+      chk.addEventListener("change", () => {
+        if (chk.checked) state.selectedToolIds.add(t.tool_id);
+        else state.selectedToolIds.delete(t.tool_id);
+        updateModalCribBadge();
+        if (btnFlChecked) {
+          btnFlChecked.disabled = state.selectedToolIds.size === 0;
+          btnFlChecked.textContent = "Set Checked (" + state.selectedToolIds.size + ")";
+        }
+      });
+      const checkWrapChildren = [
+        chk,
+        el("span", { className: "crib-picker-label", text: String(t.nominal_label || t.tool_id) }),
+      ];
+      if (isUsed) {
+        checkWrapChildren.push(el("span", { className: "crib-used-badge", text: "USED BY PART" }));
+      }
+      const effPick = getEffectiveToolGeometry(t);
+      const flutesPick = effPick.flutes;
+      const locPick = formatLength(Number(effPick.flute_length_mm || 0), outU, 1, 2);
+      const stkPick = formatLength(Number(effPick.stickout_mm || 0), outU, 1, 2);
+      const shkPick = outU === "inch"
+        ? (Number(effPick.shank_diameter_mm || t.diameter_mm || 0) / INCH_MM).toFixed(3) + '"'
+        : Number(effPick.shank_diameter_mm || t.diameter_mm || 0).toFixed(1) + "mm";
+      const metaSpan = el("span", {
+        className: "crib-picker-meta",
+        text: "LOC " + locPick + " · Out " + stkPick + " · Shank Ø" + shkPick,
+      });
+      const flutePickSel = buildFluteSelectEl(
+        flutesPick,
+        (newFl) => {
+          setToolFlutesForSingle(t.tool_id, newFl);
+        },
+        "Flutes for " + String(t.nominal_label || t.tool_id)
+      );
+      return el("div", { className: isUsed ? "crib-picker-row is-used" : "crib-picker-row" }, [
+        el("label", { className: "crib-picker-check-wrap" }, checkWrapChildren),
+        flutePickSel,
+        metaSpan,
+        el("span", {
+          className: "crib-picker-dia",
+          text: outU === "inch" ? (Number(t.diameter_mm || 0) / INCH_MM).toFixed(4) + '"' : Number(t.diameter_mm || 0).toFixed(2) + " mm",
+        }),
+      ]);
+    });
+    listEl.replaceChildren(...rows);
+    updateModalCribBadge();
   }
 
   // --- Bootstrap ---
@@ -12270,13 +14732,29 @@
 
       await probeInteractiveServer();
 
-      if (manifest.cases && manifest.cases.length > 0) {
-        const defaultCase =
-          manifest.cases.find((c) => c.case_id === "titan-m1") ||
-          manifest.cases.find((c) => c.case_id === "pocket-test-00") ||
-          manifest.cases[0];
-        select.value = defaultCase.case_json_url;
-        await loadCase(defaultCase.case_json_url, "chipload_ste");
+      const requestedPartId =
+        typeof window !== "undefined" && window.location
+          ? parsePartIdFromSearch(window.location.search)
+          : "";
+      const requestedEntry = requestedPartId ? findCaseOptionByPartId(requestedPartId) : null;
+      if (requestedEntry && requestedEntry.case_json_url) {
+        select.value = requestedEntry.case_json_url;
+        await loadCase(requestedEntry.case_json_url, "chipload_ste", { skipHistoryPush: true });
+      } else {
+        enterNewPartLanding(false);
+      }
+
+      if (typeof window !== "undefined") {
+        window.addEventListener("popstate", () => {
+          const pid = parsePartIdFromSearch(window.location.search);
+          const entry = pid ? findCaseOptionByPartId(pid) : null;
+          if (entry && entry.case_json_url) {
+            select.value = entry.case_json_url;
+            loadCase(entry.case_json_url, "chipload_ste", { skipHistoryPush: true });
+          } else {
+            enterNewPartLanding(false);
+          }
+        });
       }
       state.lastFrameMs = performance.now();
       requestAnimationFrame(renderFrame);
@@ -12317,6 +14795,7 @@
       formatChipShort,
       formatVolume,
       formatMrr,
+      formatTime,
       formatShortOpKind,
       synthesizeClientGcode,
       resolveCaseStockInfo,
@@ -12327,6 +14806,21 @@
       computeContouredSoftJawProfile,
       buildFallbackSoftJawCase,
       computeReplanProgressState,
+      computeSetupWorkholdingMetrics,
+      buildFilteredGcodeExport,
+      parsePartIdFromSearch,
+      buildPartUrl,
+      validateStockAgainstMinMm,
+      getEffectiveToolFlutes,
+      setToolFlutesForAll,
+      setToolFlutesForSubset,
+      setToolFlutesForSingle,
+      getEffectiveToolGeometry,
+      setToolGeometryOverride,
+      clearToolGeometryOverride,
+      buildFlutePayloadFields,
+      buildOtsToolMeasureGcodeExport,
+      el,
     };
   }
 
