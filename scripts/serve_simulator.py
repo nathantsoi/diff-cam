@@ -58,9 +58,19 @@ from cam.feeds_and_speeds import (
     MACHINE_PRESETS,
     STOCK_MATERIALS,
     TOOL_MATERIALS,
+    CutterGeometrySpec,
     resolve_machine_profile,
 )
 from cam.multi_dialect_post import SUPPORTED_MULTI_DIALECTS
+from cam.physics_optimizer import (
+    ALL_GOALS,
+    KIENZLE_MATERIALS,
+    evaluate_milling_point,
+    minimum_chip_thickness_mm,
+    solve_fixed_cut_milling,
+    solve_segment_feed_band,
+    strategy_and_goal_for_op_kind,
+)
 from cam.probing import PROBING_DRIVERS
 from cam.step_brep import is_step_payload
 from cam.tamp_planner import (
@@ -89,6 +99,7 @@ ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SERVED_BYTES = 64 * 1024 * 1024  # 64 MiB defensive static ceiling
 MAX_JSON_BODY_BYTES = 15 * 1024 * 1024  # 15 MiB max JSON envelope (covers 10 MiB base64 CAD)
 MAX_DELETE_BODY_BYTES = 16 * 1024  # 16 KiB max JSON body for /api/delete-part
+MAX_PHYSICS_BODY_BYTES = 64 * 1024  # 64 KiB max JSON body for /api/evaluate-physics
 MAX_UPLOAD_CAD_BYTES = 10 * 1024 * 1024  # 10 MiB max decoded CAD binary/STEP payload
 
 RATE_LIMIT_MAX_REQUESTS = 240
@@ -631,7 +642,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
 
         srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
         try:
-            if len(segments) == 0 or segments == ["index.html"]:
+            if len(segments) == 0 or segments == ["index.html"] or segments == ["compare"]:
                 return safe_resolve_under(srv.viewer_root, "index.html"), False, None
             if segments == ["styles.css"]:
                 return safe_resolve_under(srv.viewer_root, "styles.css"), False, None
@@ -1463,6 +1474,522 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    @staticmethod
+    def _cutter_from_tool_dict(tool_dict: Optional[Dict[str, Any]]) -> Tuple[CutterGeometrySpec, str]:
+        src = tool_dict if isinstance(tool_dict, dict) else {}
+        diam = max(0.5, float(src.get("diameter_mm") or (2.0 * float(src.get("cutter_radius_mm") or 2.5))))
+        flute_len = max(1.0, float(src.get("flute_length_mm") or 12.0))
+        stickout = max(flute_len + 1.5, float(src.get("stickout_mm") or src.get("holder_bottom_mm") or 14.0))
+        shank_d = max(0.5, float(src.get("shank_diameter_mm") or (2.0 * float(src.get("shank_radius_mm") or (0.5 * diam)))))
+        etype = str(src.get("entity_type") or "flat end mill").lower()
+        is_face = etype == "face mill"
+        cutter = CutterGeometrySpec(
+            diameter_mm=diam,
+            flutes=max(1, int(round(float(src.get("flutes") or 3)))),
+            flute_length_mm=flute_len,
+            stickout_mm=stickout,
+            shank_diameter_mm=shank_d,
+            corner_radius_mm=max(0.0, float(src.get("corner_radius_mm") or 0.0)),
+            helix_deg=float(src.get("helix_deg") if src.get("helix_deg") is not None else 35.0),
+            slot_ipt_factor=0.90 if is_face else 0.80,
+            tool_type_ipt=1.15 if is_face else 1.0,
+            max_rpm=max(1000.0, float(src.get("max_rpm") or 24000.0)),
+        )
+        return cutter, etype
+
+    @staticmethod
+    def _resolve_tools_lookup(case_doc: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
+        out: Dict[int, Dict[str, Any]] = {}
+        raw_tbl = case_doc.get("tools_table")
+        rows = raw_tbl.values() if isinstance(raw_tbl, dict) else (raw_tbl if isinstance(raw_tbl, list) else [])
+        for row in rows:
+            if isinstance(row, dict) and row.get("tool_number") is not None:
+                out[int(row["tool_number"])] = row
+        if not out and isinstance(case_doc.get("tool"), dict):
+            t0 = case_doc["tool"]
+            out[int(t0.get("tool_number") or 1)] = t0
+        return out
+
+    @staticmethod
+    def _extract_variant_doc(case_doc: Dict[str, Any], preferred_ids: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
+        variants = case_doc.get("variants")
+        if isinstance(variants, dict):
+            for vid in preferred_ids:
+                if isinstance(variants.get(vid), dict):
+                    return variants[vid]
+            for val in variants.values():
+                if isinstance(val, dict):
+                    return val
+            return None
+        if isinstance(variants, list):
+            for vid in preferred_ids:
+                for item in variants:
+                    if isinstance(item, dict) and (item.get("id") == vid or item.get("method") == vid):
+                        return item
+            for item in variants:
+                if isinstance(item, dict):
+                    return item
+        return None
+
+    @staticmethod
+    def _seg_arc_workpiece_dia(seg: Dict[str, Any], tool_diam_mm: float) -> Optional[float]:
+        if seg.get("kind") != "arc" or not isinstance(seg.get("arc"), dict):
+            return None
+        arc = seg["arc"]
+        r_center = 0.0
+        raw_r = arc.get("radius_mm")
+        if raw_r is not None and math.isfinite(float(raw_r)) and float(raw_r) > 0.05:
+            r_center = float(raw_r)
+        elif isinstance(arc.get("center"), list) and isinstance(seg.get("start"), list) and len(arc["center"]) >= 2 and len(seg["start"]) >= 2:
+            r_center = math.hypot(float(seg["start"][0]) - float(arc["center"][0]), float(seg["start"][1]) - float(arc["center"][1]))
+        if r_center <= 0.05:
+            return None
+        r_tool = max(0.0, 0.5 * float(tool_diam_mm or (2.0 * float(seg.get("tool_radius_mm") or 0.0))))
+        return 2.0 * (r_center + r_tool)
+
+    @classmethod
+    def _evaluate_variant_physics(
+        cls,
+        *,
+        case_doc: Dict[str, Any],
+        variant_doc: Optional[Dict[str, Any]],
+        is_naive: bool,
+        machine: Any,
+        kienzle_stock_id: str,
+        tool_mat_id: str,
+        optimization_goal: str,
+        native_mode: str,
+        aggressiveness: float,
+        rpm_override: Optional[float],
+    ) -> Dict[str, Any]:
+        plan = (variant_doc.get("plan") if isinstance(variant_doc, dict) else None) or variant_doc or {}
+        segs = plan.get("segments") if isinstance(plan, dict) and isinstance(plan.get("segments"), list) else []
+        tools_by_num = cls._resolve_tools_lookup(case_doc)
+        default_tool_dict = case_doc.get("tool") if isinstance(case_doc.get("tool"), dict) else {}
+        nom_doc = max(0.25, float(case_doc.get("nominal_doc_mm") or 3.0))
+        nom_woc = max(0.08, float(case_doc.get("nominal_woc_mm") or 1.75))
+        rapid_xy = max(10.0, float(case_doc.get("rapid_mm_s") or getattr(machine, "rapid_xy_mm_s", 120.0) or 120.0))
+        mach_max_feed = max(5.0, float(getattr(machine, "max_feed_mm_s", 50.0) or 50.0))
+        explicit_goal = optimization_goal if optimization_goal in ALL_GOALS else None
+        locked_rpm = float(rpm_override) if (rpm_override is not None and rpm_override > 0.0) else None
+
+        ops_meta: Dict[str, Dict[str, Any]] = {}
+        ops_by_idx: Dict[int, Dict[str, Any]] = {}
+        for row in (case_doc.get("operations_table") or []):
+            if not isinstance(row, dict):
+                continue
+            if row.get("op_id"):
+                ops_meta[str(row["op_id"])] = row
+            if row.get("op_index") is not None:
+                ops_by_idx[int(row["op_index"])] = row
+
+        hole_types = {"drill", "spot drill", "center drill", "reamer", "tap right hand"}
+        probe_kinds = {"wips_probe", "ots_tool_set"}
+
+        obs_ap_ae: Dict[str, Tuple[List[float], List[float], int, Optional[int], str]] = {}
+        for s in segs:
+            if not isinstance(s, dict):
+                continue
+            ok = str(s.get("op_id") or "").strip() or f"s{int(s.get('setup_index') or 1)}_t{int(s.get('tool_number') or 1)}"
+            if ok not in obs_ap_ae:
+                obs_ap_ae[ok] = ([], [], int(s.get("tool_number") or 1), s.get("op_index"), str(s.get("op_kind") or ""))
+            if s.get("kind") != "rapid" and s.get("engaged"):
+                ap_v = float(s.get("ap_mm") or 0.0)
+                ae_v = float(s.get("ae_mm") or 0.0)
+                if ap_v > 0.05:
+                    obs_ap_ae[ok][0].append(ap_v)
+                if ae_v > 0.05:
+                    obs_ap_ae[ok][1].append(ae_v)
+
+        op_specs: Dict[str, Dict[str, Any]] = {}
+        env_cache: Dict[Tuple[Any, ...], Any] = {}
+        pt_cache: Dict[Tuple[Any, ...], Any] = {}
+
+        def get_op_spec(ok: str, fallback_t: int, fallback_kind: str, fallback_idx: Optional[int]) -> Dict[str, Any]:
+            if ok in op_specs:
+                return op_specs[ok]
+            obs = obs_ap_ae.get(ok)
+            t_num = int((obs[2] if obs else fallback_t) or 1)
+            meta = ops_meta.get(ok) or (ops_by_idx.get(int(fallback_idx)) if fallback_idx is not None else None) or (ops_by_idx.get(int(obs[3])) if (obs and obs[3] is not None) else None) or {}
+            t_dict = tools_by_num.get(t_num) or default_tool_dict
+            cutter, etype = cls._cutter_from_tool_dict(t_dict)
+            op_kind = str(meta.get("op_kind") or (obs[4] if obs else "") or fallback_kind or "milling").lower()
+            is_metro = (op_kind in probe_kinds) or (etype == "probe") or (t_num >= 90)
+            is_hole = etype in hole_types
+            if is_metro or is_hole:
+                spec = {
+                    "op_key": ok, "op_kind": op_kind, "cutter": cutter, "entity_type": etype,
+                    "is_non_milling": True, "strategy": "drilling", "goal": "balanced",
+                    "doc_mm": nom_doc, "woc_mm": cutter.diameter_mm,
+                    "rpm": float(meta.get("spindle_rpm") or 0.0),
+                    "nom_feed": max(1.0, float(meta.get("base_feed_mm_s") or 10.0)),
+                    "safe_native_feed": None,
+                }
+                op_specs[ok] = spec
+                return spec
+
+            raw_doc = meta.get("doc_mm")
+            raw_woc = meta.get("woc_mm")
+            if raw_doc is not None and float(raw_doc) > 0.05 and raw_woc is not None and float(raw_woc) > 0.05:
+                op_doc, op_woc = float(raw_doc), float(raw_woc)
+            elif obs and obs[0] and obs[1]:
+                aps_s = sorted(obs[0])
+                aes_s = sorted(obs[1])
+                op_doc = max(0.25, aps_s[min(len(aps_s) - 1, int(0.75 * (len(aps_s) - 1)))])
+                op_woc = max(0.08, min(cutter.diameter_mm, aes_s[len(aes_s) // 2]))
+            else:
+                op_doc = max(0.25, min(nom_doc, 0.7 * cutter.diameter_mm))
+                op_woc = max(0.08, min(nom_woc, 0.38 * cutter.diameter_mm))
+
+            strat, goal = strategy_and_goal_for_op_kind(op_kind, aggressiveness, explicit_goal)
+            if meta.get("strategy"):
+                strat = str(meta["strategy"])
+            if explicit_goal is None and meta.get("goal") in ALL_GOALS:
+                goal = str(meta["goal"])
+            fc_sol = solve_fixed_cut_milling(
+                stock_material_id=kienzle_stock_id, tool_material_id=tool_mat_id, cutter=cutter, machine=machine,
+                doc_mm=op_doc, woc_mm=op_woc, entity_type=etype, strategy=strat, goal=goal,
+                locked_rpm=locked_rpm, high_res_final=False,
+            )
+            env_nom = solve_segment_feed_band(
+                stock_material_id=kienzle_stock_id, tool_material_id=tool_mat_id, cutter=cutter, machine=machine,
+                spindle_rpm=fc_sol.rpm, doc_mm=op_doc, woc_mm=op_woc, entity_type=etype,
+                strategy=strat, goal=goal, aggressiveness=aggressiveness,
+            )
+            spec = {
+                "op_key": ok, "op_kind": op_kind, "cutter": cutter, "entity_type": etype,
+                "is_non_milling": False, "strategy": strat, "goal": goal,
+                "doc_mm": op_doc, "woc_mm": op_woc, "rpm": float(fc_sol.rpm),
+                "nom_feed": min(mach_max_feed, max(0.05, float(env_nom.v_opt_mm_s))),
+                "safe_native_feed": None,
+            }
+            op_specs[ok] = spec
+            return spec
+
+        def get_env(spec: Dict[str, Any], ap_v: float, ae_v: float, arc_v: Optional[float]) -> Any:
+            ck = (spec["op_key"], round(ap_v, 4), round(ae_v, 4), round(arc_v, 3) if arc_v else 0.0)
+            if ck not in env_cache:
+                env_cache[ck] = solve_segment_feed_band(
+                    stock_material_id=kienzle_stock_id, tool_material_id=tool_mat_id,
+                    cutter=spec["cutter"], machine=machine, spindle_rpm=spec["rpm"],
+                    doc_mm=ap_v, woc_mm=ae_v, entity_type=spec["entity_type"],
+                    strategy=spec["strategy"], goal=spec["goal"], aggressiveness=aggressiveness,
+                    arc_dia_mm=arc_v, is_external_arc=False,
+                )
+            return env_cache[ck]
+
+        if is_naive and native_mode == "safe_optimal":
+            vmax_by_op: Dict[str, List[float]] = {}
+            for s in segs:
+                if not isinstance(s, dict) or s.get("kind") == "rapid" or not s.get("engaged"):
+                    continue
+                ok = str(s.get("op_id") or "").strip() or f"s{int(s.get('setup_index') or 1)}_t{int(s.get('tool_number') or 1)}"
+                sp = get_op_spec(ok, int(s.get("tool_number") or 1), str(s.get("op_kind") or ""), s.get("op_index"))
+                if sp["is_non_milling"]:
+                    continue
+                ap_v = max(0.10, float(s.get("ap_mm") or sp["doc_mm"]))
+                ae_v = max(0.05, float(s.get("ae_mm") or sp["woc_mm"]))
+                arc_v = cls._seg_arc_workpiece_dia(s, sp["cutter"].diameter_mm)
+                env = get_env(sp, ap_v, ae_v, arc_v)
+                vmax_by_op.setdefault(ok, []).append(float(env.v_max_mm_s))
+            for ok, vals in vmax_by_op.items():
+                sp = op_specs[ok]
+                if vals:
+                    sp["safe_native_feed"] = max(0.05, min(sp["nom_feed"], mach_max_feed, min(vals)))
+                else:
+                    sp["safe_native_feed"] = sp["nom_feed"]
+
+        total_t = 0.0
+        eng_t = 0.0
+        air_t = 0.0
+        rapid_t = 0.0
+        mill_eng_t = 0.0
+        over_limit_t = 0.0
+        rubbing_t = 0.0
+        peak_p_pct = 0.0
+        peak_st_pct = 0.0
+        peak_tt_pct = 0.0
+        peak_d_pct = 0.0
+        peak_f_pct = 0.0
+        life_weighted = 0.0
+        limit_t_map: Dict[str, float] = {}
+        min_chip_cache = minimum_chip_thickness_mm(tool_mat_id, kienzle_stock_id)
+
+        for s in segs:
+            if not isinstance(s, dict):
+                continue
+            length_mm = max(0.0, float(s.get("length_mm") or 0.0))
+            orig_dur = max(0.0, float(s.get("duration_s") or 0.0))
+            if s.get("kind") == "rapid":
+                is_atc = length_mm <= 1e-6 and orig_dur >= 0.35
+                dur = orig_dur if is_atc else (length_mm / rapid_xy if length_mm > 1e-6 else orig_dur)
+                total_t += dur
+                rapid_t += dur
+                continue
+
+            ok = str(s.get("op_id") or "").strip() or f"s{int(s.get('setup_index') or 1)}_t{int(s.get('tool_number') or 1)}"
+            sp = get_op_spec(ok, int(s.get("tool_number") or 1), str(s.get("op_kind") or ""), s.get("op_index"))
+            if sp["is_non_milling"]:
+                dur = orig_dur
+                total_t += dur
+                if s.get("engaged"):
+                    eng_t += dur
+                else:
+                    air_t += dur
+                continue
+
+            orig_feed = max(0.05, float(s.get("feed_mm_s") or sp["nom_feed"]))
+            engaged = bool(s.get("engaged"))
+            if is_naive:
+                if native_mode == "as_programmed":
+                    spd = orig_feed
+                elif native_mode == "nominal_cut":
+                    spd = sp["nom_feed"]
+                else:
+                    spd = float(sp["safe_native_feed"] if sp["safe_native_feed"] is not None else sp["nom_feed"])
+            else:
+                if not engaged:
+                    spd = min(mach_max_feed, max(sp["nom_feed"] * 2.4, min(35.0, rapid_xy * 0.72, mach_max_feed)))
+                else:
+                    ap_v = max(0.10, float(s.get("ap_mm") or sp["doc_mm"]))
+                    ae_v = max(0.05, float(s.get("ae_mm") or sp["woc_mm"]))
+                    arc_v = cls._seg_arc_workpiece_dia(s, sp["cutter"].diameter_mm)
+                    env = get_env(sp, ap_v, ae_v, arc_v)
+                    target_f = env.v_max_mm_s if sp["goal"] == "max_mrr" else env.v_opt_mm_s
+                    spd = max(float(env.v_min_mm_s), min(float(env.v_max_mm_s), float(target_f)))
+
+            dur = (length_mm / spd) if length_mm > 1e-6 else orig_dur
+            e_frac = max(0.0, min(1.0, float(s.get("engaged_fraction") if s.get("engaged_fraction") is not None else (1.0 if engaged else 0.0))))
+            total_t += dur
+            seg_eng = dur * e_frac
+            seg_air = dur * (1.0 - e_frac)
+            eng_t += seg_eng
+            air_t += seg_air
+
+            if not engaged or seg_eng <= 1e-7:
+                continue
+
+            ap_v = max(0.10, float(s.get("ap_mm") or sp["doc_mm"]))
+            ae_v = max(0.05, float(s.get("ae_mm") or sp["woc_mm"]))
+            arc_v = cls._seg_arc_workpiece_dia(s, sp["cutter"].diameter_mm)
+            seg_rpm = float(s.get("spindle_rpm") or sp["rpm"]) if (is_naive and native_mode == "as_programmed") else sp["rpm"]
+            seg_rpm = max(100.0, seg_rpm)
+            fz_act = max(1e-4, spd / max(1.0, (seg_rpm * sp["cutter"].flutes) / 60.0))
+
+            pk = (ok, round(ap_v, 4), round(ae_v, 4), round(arc_v, 3) if arc_v else 0.0, round(fz_act, 5), round(seg_rpm))
+            if pk not in pt_cache:
+                pt_cache[pk] = evaluate_milling_point(
+                    stock_material_id=kienzle_stock_id, tool_material_id=tool_mat_id,
+                    cutter=sp["cutter"], machine=machine, rpm=seg_rpm, fz_mm=fz_act,
+                    doc_mm=ap_v, woc_mm=ae_v, entity_type=sp["entity_type"],
+                    strategy=sp["strategy"], goal=sp["goal"],
+                    arc_dia_mm=arc_v, is_external_arc=False, high_res=False, check_rubbing=True,
+                )
+            sol = pt_cache[pk]
+            mill_eng_t += seg_eng
+            peak_p_pct = max(peak_p_pct, sol.power_utilization_pct)
+            peak_st_pct = max(peak_st_pct, sol.spindle_torque_utilization_pct)
+            peak_tt_pct = max(peak_tt_pct, sol.tool_torque_utilization_pct)
+            peak_d_pct = max(peak_d_pct, sol.deflection_utilization_pct)
+            peak_f_pct = max(peak_f_pct, sol.force_utilization_pct)
+            life_weighted += sol.tool_life_min * seg_eng
+            limit_t_map[sol.binding_constraint] = limit_t_map.get(sol.binding_constraint, 0.0) + seg_eng
+            if sol.max_chip_thickness_mm < min_chip_cache * 0.98:
+                rubbing_t += seg_eng
+            if (
+                sol.deflection_utilization_pct > 100.5
+                or sol.power_utilization_pct > 100.5
+                or sol.spindle_torque_utilization_pct > 100.5
+                or sol.tool_torque_utilization_pct > 100.5
+                or sol.force_utilization_pct > 100.5
+            ):
+                over_limit_t += seg_eng
+
+        dom_limit = max(limit_t_map.items(), key=lambda kv: kv[1])[0] if limit_t_map else "Optimal Chipload"
+        return {
+            "total_time_s": round(total_t, 4),
+            "engaged_time_s": round(eng_t, 4),
+            "air_cut_time_s": round(air_t, 4),
+            "rapid_time_s": round(rapid_t, 4),
+            "over_limit_time_pct": round((100.0 * over_limit_t / mill_eng_t) if mill_eng_t > 1e-6 else 0.0, 3),
+            "local_rubbing_pct": round((100.0 * rubbing_t / mill_eng_t) if mill_eng_t > 1e-6 else 0.0, 3),
+            "peak_power_pct": round(peak_p_pct, 2),
+            "peak_spindle_torque_pct": round(peak_st_pct, 2),
+            "peak_tool_torque_pct": round(peak_tt_pct, 2),
+            "peak_deflection_pct": round(peak_d_pct, 2),
+            "peak_force_pct": round(peak_f_pct, 2),
+            "mean_tool_life_min": round((life_weighted / mill_eng_t) if mill_eng_t > 1e-6 else 0.0, 1),
+            "dominant_limit": dom_limit,
+        }
+
+    def _handle_evaluate_physics_post(self) -> None:
+        srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
+        req_data = self._read_authenticated_json_post(
+            srv,
+            max_body_bytes=MAX_PHYSICS_BODY_BYTES,
+            rate_limiter=srv.rate_limiter,
+            rate_limit_msg="Rate limit exceeded; please wait a moment.",
+            too_large_msg="Request payload exceeds 64 KiB limit.",
+        )
+        if req_data is None:
+            return
+
+        case_id = str(req_data.get("case_id") or "").strip()
+        if not SAFE_ID_RE.fullmatch(case_id):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid case_id."})
+            return
+
+        try:
+            case_path = safe_resolve_under(srv.sim_data_root, f"cases/{case_id}.json")
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid case_id path."})
+            return
+        if not case_path.is_file() or case_path.is_symlink():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Case JSON not found."})
+            return
+
+        try:
+            case_doc = json.loads(case_path.read_text(encoding="utf-8"))
+        except Exception:
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Unable to parse case JSON."})
+            return
+        if not isinstance(case_doc, dict):
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Malformed case JSON."})
+            return
+
+        default_stock = str(
+            case_doc.get("stock_material_id")
+            or (case_doc.get("setup_sheet") or {}).get("stock_material_id")
+            or "al_6061_t6"
+        )
+        stock_mat_id = str(req_data.get("stock_material_id") or default_stock).strip().lower()
+        if stock_mat_id not in STOCK_MATERIALS:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported stock_material_id."})
+            return
+
+        default_tool_mat = str((case_doc.get("tool") or {}).get("tool_material_id") or "carbide_coated")
+        tool_mat_id = str(req_data.get("tool_material_id") or default_tool_mat).strip().lower()
+        if tool_mat_id not in TOOL_MATERIALS:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported tool_material_id."})
+            return
+
+        opt_goal = str(req_data.get("optimization_goal") or "auto").strip().lower()
+        if opt_goal not in {"auto", *ALL_GOALS}:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported optimization_goal."})
+            return
+
+        native_mode = str(req_data.get("native_mode") or "safe_optimal").strip().lower()
+        if native_mode not in {"safe_optimal", "nominal_cut", "as_programmed"}:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported native_mode."})
+            return
+
+        try:
+            aggressiveness = float(req_data.get("aggressiveness", 1.0))
+        except (TypeError, ValueError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "aggressiveness must be numeric."})
+            return
+        if not math.isfinite(aggressiveness) or aggressiveness < 0.25 or aggressiveness > 2.0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "aggressiveness must be between 0.25 and 2.0."})
+            return
+
+        raw_rpm_override = req_data.get("rpm_override")
+        rpm_override: Optional[float] = None
+        if raw_rpm_override is not None:
+            try:
+                rpm_val = float(raw_rpm_override)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "rpm_override must be numeric."})
+                return
+            if not math.isfinite(rpm_val) or rpm_val < 0.0 or rpm_val > 60000.0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "rpm_override must be in [0, 60000]."})
+                return
+            rpm_override = rpm_val if rpm_val > 0.0 else None
+
+        case_mach = (
+            case_doc.get("machine_config")
+            or (case_doc.get("setup_sheet") or {}).get("machine")
+            or (case_doc.get("cad_metadata") or {}).get("machine_config")
+        )
+        raw_mach_id = req_data.get("machine_profile_id")
+        if raw_mach_id is not None:
+            mach_id_clean = str(raw_mach_id).strip().lower()
+            if mach_id_clean not in MACHINE_PRESETS and mach_id_clean != "custom":
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported machine_profile_id."})
+                return
+        elif isinstance(case_mach, dict) and str(case_mach.get("id") or "").strip().lower() in MACHINE_PRESETS:
+            mach_id_clean = str(case_mach["id"]).strip().lower()
+        else:
+            mach_id_clean = DEFAULT_MACHINE_PROFILE_ID
+
+        raw_mach_cfg = req_data.get("machine_config")
+        if raw_mach_cfg is None and isinstance(case_mach, dict):
+            raw_mach_cfg = case_mach
+        if raw_mach_cfg is not None and not isinstance(raw_mach_cfg, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "machine_config must be a JSON object."})
+            return
+        try:
+            resolved_machine = resolve_machine_profile(mach_id_clean, raw_mach_cfg)
+        except ValueError as mach_err:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(mach_err)})
+            return
+
+        kienzle_stock_id = stock_mat_id if stock_mat_id in KIENZLE_MATERIALS else "al_6061_t6"
+        naive_doc = self._extract_variant_doc(case_doc, ("nominal_cam", "naive", "baseline"))
+        diffcam_doc = self._extract_variant_doc(case_doc, ("chipload_ste", "ste_adam", "diffcam"))
+
+        native_res = self._evaluate_variant_physics(
+            case_doc=case_doc,
+            variant_doc=naive_doc,
+            is_naive=True,
+            machine=resolved_machine,
+            kienzle_stock_id=kienzle_stock_id,
+            tool_mat_id=tool_mat_id,
+            optimization_goal=opt_goal,
+            native_mode=native_mode,
+            aggressiveness=aggressiveness,
+            rpm_override=rpm_override,
+        )
+        diffcam_res = self._evaluate_variant_physics(
+            case_doc=case_doc,
+            variant_doc=diffcam_doc,
+            is_naive=False,
+            machine=resolved_machine,
+            kienzle_stock_id=kienzle_stock_id,
+            tool_mat_id=tool_mat_id,
+            optimization_goal=opt_goal,
+            native_mode=native_mode,
+            aggressiveness=aggressiveness,
+            rpm_override=rpm_override,
+        )
+        saved_s = native_res["total_time_s"] - diffcam_res["total_time_s"]
+        saved_pct = (100.0 * saved_s / native_res["total_time_s"]) if native_res["total_time_s"] > 1e-6 else 0.0
+        speedup_x = (native_res["total_time_s"] / diffcam_res["total_time_s"]) if diffcam_res["total_time_s"] > 1e-6 else 1.0
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "case_id": case_id,
+                "settings": {
+                    "stock_material_id": stock_mat_id,
+                    "kienzle_material_id": kienzle_stock_id,
+                    "tool_material_id": tool_mat_id,
+                    "machine_profile_id": resolved_machine.id,
+                    "optimization_goal": opt_goal,
+                    "native_mode": native_mode,
+                    "aggressiveness": aggressiveness,
+                    "rpm_override": rpm_override,
+                },
+                "native": native_res,
+                "diffcam": diffcam_res,
+                "delta": {
+                    "time_saved_s": round(saved_s, 4),
+                    "time_saved_pct": round(saved_pct, 2),
+                    "speedup_factor": round(speedup_x, 3),
+                },
+            },
+        )
+
     def _handle_read_request(self, send_body: bool) -> None:
         srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
         client_ip = str(self.client_address[0]) if self.client_address else "local"
@@ -1478,7 +2005,7 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
         if segments == ["api", "session"]:
             self._handle_api_session()
             return
-        if segments in (["api", "machine-part"], ["api", "delete-part"]):
+        if segments in (["api", "machine-part"], ["api", "delete-part"], ["api", "evaluate-physics"]):
             self._send_plain_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.", allow_methods="POST")
             return
 
@@ -1519,7 +2046,12 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
 
     def _allowed_methods_for_current_path(self) -> str:
         segments, err = self._clean_path_segments(self.path)
-        if err is None and segments in (["api", "machine-part"], ["api", "preview-part"], ["api", "delete-part"]):
+        if err is None and segments in (
+            ["api", "machine-part"],
+            ["api", "preview-part"],
+            ["api", "delete-part"],
+            ["api", "evaluate-physics"],
+        ):
             return "POST"
         return "GET, HEAD"
 
@@ -1542,6 +2074,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             return
         if segments == ["api", "delete-part"]:
             self._handle_delete_part_post()
+            return
+        if segments == ["api", "evaluate-physics"]:
+            self._handle_evaluate_physics_post()
             return
         self._send_plain_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.", allow_methods="GET, HEAD")
 

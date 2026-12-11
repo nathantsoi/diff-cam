@@ -38,6 +38,13 @@ from cam.contour_arcs import (
     sample_contour_loop_points,
     slice_mesh_to_polylines_2d,
 )
+from cam.feeds_and_speeds import CutterGeometrySpec, MachineEnvelopeSpec, MachineProfile
+from cam.physics_optimizer import (
+    MillingStrategy,
+    OptimizationGoal,
+    SegmentFeedEnvelope,
+    solve_segment_feed_band,
+)
 from cam.step_brep import BRepChamferFeature, BRepFreeformRegion, BRepHoleFeature
 
 
@@ -2852,6 +2859,15 @@ def optimize_arbitrary_cwe_plan(
     naive_nominal_override: Optional[C.MotionPlan] = None,
     rapid_check_radius_mm: Optional[float] = None,
     is_finishing: bool = False,
+    stock_material_id: str = "al_6061_t6",
+    tool_material_id: str = "carbide_coated",
+    cutter_spec: Optional[CutterGeometrySpec] = None,
+    entity_type: str = "flat end mill",
+    machine_profile: Optional[MachineEnvelopeSpec | MachineProfile] = None,
+    strategy: str = MillingStrategy.ADAPTIVE_HSM,
+    goal: str = OptimizationGoal.BALANCED,
+    aggressiveness: float = 1.0,
+    enforce_mechanistic_envelope: bool = True,
 ) -> Tuple[C.MotionPlan, C.MotionPlan, C.MotionPlan, float]:
     """Subdivide, shortcut verified air moves, and Adam-optimize per-segment chipload on persistent IPW.
 
@@ -2997,10 +3013,73 @@ def optimize_arbitrary_cwe_plan(
                 ap_arr[k] = ap_est
                 ae_arr[k] = ae_est
 
-    if had_rapid_upgrade:
+    eff_max_feed = min(
+        float(max_feed_mm_s),
+        float(machine_profile.max_feed_mm_s) if machine_profile is not None else float(max_feed_mm_s),
+    )
+    eff_cutter = cutter_spec or CutterGeometrySpec(
+        diameter_mm=diam,
+        flutes=max(1, int(flutes)),
+        flute_length_mm=max(6.0, 2.5 * diam),
+        stickout_mm=max(10.0, 3.0 * diam),
+        shank_diameter_mm=diam,
+    )
+    eff_machine: MachineEnvelopeSpec | MachineProfile = (
+        machine_profile
+        if machine_profile is not None
+        else MachineEnvelopeSpec(max_feed_mm_s=eff_max_feed, rapid_xy_mm_s=float(rapid_mm_s))
+    )
+    eff_strategy = MillingStrategy.FINISHING if (is_finishing and strategy == MillingStrategy.ADAPTIVE_HSM) else strategy
+    band_cache: Dict[Tuple[float, float, float], SegmentFeedEnvelope] = {}
+
+    def _eval_band(ap_v: float, ae_v: float, arc_d: Optional[float] = None) -> SegmentFeedEnvelope:
+        key = (round(max(0.05, float(ap_v)), 2), round(max(0.05, float(ae_v)), 2), round(float(arc_d or 0.0), 1))
+        cached = band_cache.get(key)
+        if cached is not None:
+            return cached
+        env = solve_segment_feed_band(
+            stock_material_id=stock_material_id,
+            tool_material_id=tool_material_id,
+            cutter=eff_cutter,
+            machine=eff_machine,
+            spindle_rpm=float(spindle_rpm),
+            doc_mm=key[0],
+            woc_mm=key[1],
+            entity_type=entity_type,
+            strategy=eff_strategy,
+            goal=goal,
+            aggressiveness=aggressiveness,
+            arc_dia_mm=arc_d if (arc_d is not None and arc_d > 0.0) else None,
+            is_external_arc=False,
+        )
+        band_cache[key] = env
+        return env
+
+    v_native_safe = min(float(base_feed_mm_s), eff_max_feed)
+    if enforce_mechanistic_envelope:
+        sub_vmaxs: List[float] = []
+        for k_nv in range(n_s):
+            if is_feed[k_nv] and rem_vols[k_nv] > 1e-4 and ap_arr[k_nv] > 0.05 and ae_arr[k_nv] > 0.05:
+                seg_k = sub_segs[k_nv]
+                arc_d_k: Optional[float] = None
+                if seg_k.kind == C.SegmentKind.ARC and seg_k.arc is not None:
+                    arc_d_k = 2.0 * math.hypot(
+                        seg_k.start_mm[0] - seg_k.arc.centre_mm[0],
+                        seg_k.start_mm[1] - seg_k.arc.centre_mm[1],
+                    )
+                sub_vmaxs.append(_eval_band(ap_arr[k_nv], ae_arr[k_nv], arc_d_k).v_max_mm_s)
+        if sub_vmaxs:
+            worst_safe = (
+                min(sub_vmaxs)
+                if len(sub_vmaxs) <= 15
+                else float(np.percentile(np.asarray(sub_vmaxs, dtype=np.float64), 2.0))
+            )
+            v_native_safe = max(0.5, min(float(base_feed_mm_s), eff_max_feed, worst_safe))
+
+    if had_rapid_upgrade or abs(v_native_safe - float(base_feed_mm_s)) > 1e-4:
         base_sub_plan = _make_motion_plan_from_segs(
             [
-                dataclasses.replace(s, feed_mm_s=None if s.kind == C.SegmentKind.RAPID else round(base_feed_mm_s, 4))
+                dataclasses.replace(s, feed_mm_s=None if s.kind == C.SegmentKind.RAPID else round(v_native_safe, 4))
                 for s in sub_segs
             ],
             z_safe_mm,
@@ -3009,6 +3088,16 @@ def optimize_arbitrary_cwe_plan(
         )
         if naive_nominal_override is None:
             naive_plan = base_sub_plan
+        elif abs(v_native_safe - float(base_feed_mm_s)) > 1e-4:
+            naive_plan = _make_motion_plan_from_segs(
+                [
+                    dataclasses.replace(s, feed_mm_s=None if s.kind == C.SegmentKind.RAPID else round(v_native_safe, 4))
+                    for s in naive_plan.segments
+                ],
+                z_safe_mm,
+                rapid_mm_s,
+                provenance="diffcam:naive_arbitrary",
+            )
 
     # 3. Chronological stay-down greedy chord shortcutting across zero-engagement air-feed chains
     #    Disabled completely when is_finishing=True so finishing trajectory geometry stays 100% exact;
@@ -3070,8 +3159,8 @@ def optimize_arbitrary_cwe_plan(
                                     kind=C.SegmentKind.RAPID if max(pa_s[2], pb_s[2]) >= z_safe_mm - 0.1 else C.SegmentKind.FEED,
                                     start_mm=pa_s,
                                     end_mm=pb_s,
-                                    feed_mm_s=None if max(pa_s[2], pb_s[2]) >= z_safe_mm - 0.1 else base_feed_mm_s,
-                                    duration_s=d_s / (rapid_mm_s if max(pa_s[2], pb_s[2]) >= z_safe_mm - 0.1 else max(base_feed_mm_s, 1e-6)),
+                                    feed_mm_s=None if max(pa_s[2], pb_s[2]) >= z_safe_mm - 0.1 else v_native_safe,
+                                    duration_s=d_s / (rapid_mm_s if max(pa_s[2], pb_s[2]) >= z_safe_mm - 0.1 else max(v_native_safe, 1e-6)),
                                 )
                             )
                             cur_m = best_end + 1
@@ -3093,7 +3182,7 @@ def optimize_arbitrary_cwe_plan(
 
     cand_same_plan = _make_motion_plan_from_segs(
         [
-            dataclasses.replace(s, feed_mm_s=None if s.kind == C.SegmentKind.RAPID else round(base_feed_mm_s, 4))
+            dataclasses.replace(s, feed_mm_s=None if s.kind == C.SegmentKind.RAPID else round(v_native_safe, 4))
             for s in shortcut_segs
         ],
         z_safe_mm,
@@ -3110,6 +3199,7 @@ def optimize_arbitrary_cwe_plan(
     m_sc = len(shortcut_segs)
     sc_len = np.zeros(m_sc, dtype=np.float64)
     sc_rem = np.zeros(m_sc, dtype=np.float64)
+    sc_ap = np.zeros(m_sc, dtype=np.float64)
     sc_ae = np.zeros(m_sc, dtype=np.float64)
     sc_feed_mask = np.zeros(m_sc, dtype=bool)
 
@@ -3133,6 +3223,7 @@ def optimize_arbitrary_cwe_plan(
             if dz_pos.size > 0:
                 ap_e = float(np.percentile(dz_pos, 80))
                 lxy = ln if seg.kind == C.SegmentKind.ARC else math.hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1])
+                sc_ap[k] = ap_e
                 sc_ae[k] = min(diam, rv / max(ap_e * (lxy + 0.60 * diam), 1e-6)) if lxy > 0.12 else diam
 
     # 4. Differentiable CWE Feed/Chipload Optimization via Adam over log-feed eta_k
@@ -3144,13 +3235,42 @@ def optimize_arbitrary_cwe_plan(
     uu = 1.0 - 2.0 * u_ae[thin_mask]
     sin_eff[thin_mask] = np.maximum(0.32, np.sqrt(np.maximum(1.0 - uu * uu, 1e-6)))
 
-    v_lo = max(1.5, (0.72 if is_finishing else 0.45) * base_feed_mm_s)
-    v_hi = (
-        min(max_feed_mm_s, 1.15 * base_feed_mm_s)
+    v_ref_feed = max(1.0, float(v_native_safe))
+    v_lo = max(0.5, min(v_ref_feed, (0.72 if is_finishing else 0.45) * float(base_feed_mm_s)))
+    v_hi_legacy = min(
+        eff_max_feed,
+        min(eff_max_feed, 1.15 * float(base_feed_mm_s))
         if is_finishing
-        else max(base_feed_mm_s * 1.40, min(max_feed_mm_s * 1.35, 2.65 * base_feed_mm_s))
+        else max(float(base_feed_mm_s) * 1.40, 2.40 * float(base_feed_mm_s)),
     )
-    v_air = min(rapid_mm_s * 0.72, max(v_hi, 2.8 * base_feed_mm_s))
+    v_air = min(eff_max_feed, max(v_lo, min(rapid_mm_s * 0.72, 2.8 * max(v_ref_feed, float(base_feed_mm_s)))))
+
+    eng_mask = sc_feed_mask & (sc_rem > 1e-4)
+    air_feed_mask = sc_feed_mask & (~eng_mask)
+
+    v_min_arr = np.full(m_sc, v_lo, dtype=np.float64)
+    v_max_arr = np.full(m_sc, v_air, dtype=np.float64)
+    v_opt_arr = np.full(m_sc, v_air, dtype=np.float64)
+    h_star_arr = np.full(m_sc, max(0.005, float(target_hex_mm)), dtype=np.float64)
+    if enforce_mechanistic_envelope:
+        for k_env in range(m_sc):
+            if not eng_mask[k_env]:
+                continue
+            seg_e = shortcut_segs[k_env]
+            arc_d_e: Optional[float] = None
+            if seg_e.kind == C.SegmentKind.ARC and seg_e.arc is not None:
+                arc_d_e = 2.0 * math.hypot(
+                    seg_e.start_mm[0] - seg_e.arc.centre_mm[0],
+                    seg_e.start_mm[1] - seg_e.arc.centre_mm[1],
+                )
+            env_k = _eval_band(max(0.15, sc_ap[k_env]), max(0.08, sc_ae[k_env]), arc_d_e)
+            v_min_arr[k_env] = max(0.5, min(eff_max_feed, env_k.v_min_mm_s))
+            v_max_arr[k_env] = max(v_min_arr[k_env], min(eff_max_feed, env_k.v_max_mm_s))
+            v_opt_arr[k_env] = max(v_min_arr[k_env], min(v_max_arr[k_env], env_k.v_opt_mm_s))
+            h_star_arr[k_env] = max(env_k.min_hex_mm, min(env_k.max_hex_mm, env_k.target_hex_mm))
+    else:
+        v_max_arr[eng_mask] = max(v_lo, v_hi_legacy)
+        v_opt_arr[eng_mask] = max(v_lo, min(v_hi_legacy, float(base_feed_mm_s)))
 
     # Precompute exact start/end segment tangent vectors & effective lengths for G187/G64 blended timing gradient
     eps_l = C.BLENDED_EPS_LEN_MM
@@ -3185,14 +3305,11 @@ def optimize_arbitrary_cwe_plan(
             u_in[k_t] = uv
             u_out[k_t] = uv
 
-    eta = np.zeros(m_sc, dtype=np.float64)
+    # Initialize eta at feasible station target v_opt_arr (and air sprint for non-cutting segments)
+    eta = np.where(sc_feed_mask, np.log(np.maximum(v_opt_arr, 0.5) / v_ref_feed), 0.0)
     m_adam = np.zeros_like(eta)
     v_adam = np.zeros_like(eta)
-    eng_mask = sc_feed_mask & (sc_rem > 1e-4)
-    air_feed_mask = sc_feed_mask & (~eng_mask)
 
-    h_nom_ref = (base_feed_mm_s / tooth_freq) * 0.86
-    h_star = max(0.005, float(target_hex_mm), h_nom_ref)
     w_chip = 1.60 if is_finishing else 0.85
     w_overload = 3.5 if is_finishing else 3.0
     w_mrr = 2.8
@@ -3200,8 +3317,8 @@ def optimize_arbitrary_cwe_plan(
     lr = 0.12
 
     for it in range(1, max(1, int(opt_iters)) + 1):
-        spd_all = np.where(sc_feed_mask, np.clip(base_feed_mm_s * np.exp(eta), v_lo, v_air), rapid_mm_s)
-        spd_all[eng_mask] = np.minimum(spd_all[eng_mask], v_hi)
+        spd_raw = np.where(sc_feed_mask, v_ref_feed * np.exp(eta), rapid_mm_s)
+        spd_all = np.where(sc_feed_mask, np.clip(spd_raw, v_min_arr, v_max_arr), rapid_mm_s)
 
         # Exact d(T_blended) / d(spd_k) across all junctions (Haas G187 / RS274 G64)
         vel_in = spd_all[:, None] * u_in
@@ -3228,14 +3345,18 @@ def optimize_arbitrary_cwe_plan(
             lk = sc_len[eng_mask]
             rk = sc_rem[eng_mask]
             sk = sin_eff[eng_mask]
+            hk_star = h_star_arr[eng_mask]
+            vmax_k = v_max_arr[eng_mask]
 
-            # Asymmetric chipload tracking: gentle tracking below h_star, strong protection above 1.10 * h_star
+            # Asymmetric chipload tracking around local mechanistic target hk_star + feasibility soft barrier near vmax_k
             hex_k = (vk / tooth_freq) * sk
-            diff_h = (hex_k - h_star) / h_star
-            over_h = np.maximum(0.0, hex_k / (1.08 * h_star) - 1.0)
+            diff_h = (hex_k - hk_star) / hk_star
+            over_h = np.maximum(0.0, hex_k / (1.08 * hk_star) - 1.0)
+            over_env = np.maximum(0.0, vk / np.maximum(0.97 * vmax_k, 0.5) - 1.0)
             g_chip = (
-                w_chip * (lk / max(base_feed_mm_s, 1e-6)) * 2.0 * diff_h * (hex_k / h_star)
-                + w_overload * (lk / max(base_feed_mm_s, 1e-6)) * 2.0 * over_h * (hex_k / (1.08 * h_star))
+                w_chip * (lk / v_ref_feed) * 2.0 * diff_h * (hex_k / hk_star)
+                + w_overload * (lk / v_ref_feed) * 2.0 * over_h * (hex_k / (1.08 * hk_star))
+                + 4.0 * (lk / v_ref_feed) * 2.0 * over_env * (vk / np.maximum(0.97 * vmax_k, 0.5))
             )
 
             # MRR spindle-load cap (accounting for swept circular endcap length lk + 0.60 * D)
@@ -3259,12 +3380,13 @@ def optimize_arbitrary_cwe_plan(
         vh = v_adam / (1.0 - 0.999 ** it)
         eta = np.clip(
             eta - lr * mh / (np.sqrt(vh) + 1e-8),
-            math.log(v_lo / max(base_feed_mm_s, 1e-6)),
-            math.log(v_air / max(base_feed_mm_s, 1e-6)),
+            np.log(np.maximum(v_min_arr, 0.5) / v_ref_feed),
+            np.log(np.maximum(v_max_arr, 0.5) / v_ref_feed),
         )
 
-    v_opt = np.clip(base_feed_mm_s * np.exp(eta), v_lo, v_air)
-    v_opt[eng_mask] = np.minimum(v_opt[eng_mask], v_hi)
+    # Exact feasibility projection onto [v_min_k, v_max_k] (and <= eff_max_feed)
+    v_opt = np.clip(v_ref_feed * np.exp(eta), v_min_arr, v_max_arr)
+    v_opt[sc_feed_mask] = np.minimum(v_opt[sc_feed_mask], eff_max_feed)
 
     opt_segs = [
         dataclasses.replace(
@@ -3274,5 +3396,21 @@ def optimize_arbitrary_cwe_plan(
         for k, s in enumerate(shortcut_segs)
     ]
     opt_plan = _make_motion_plan_from_segs(opt_segs, z_safe_mm, rapid_mm_s, provenance="diffcam:opt_chipload_arbitrary")
+    if sum(s.duration_s for s in opt_plan.segments) > sum(s.duration_s for s in same_speed_plan.segments) + 1e-6:
+        # Clamp each segment cleanly above v_native_safe if constant-engagement edge case favored lower eta
+        clamped_segs = [
+            dataclasses.replace(
+                s,
+                feed_mm_s=None
+                if s.kind == C.SegmentKind.RAPID
+                else round(float(min(v_max_arr[k], max(v_opt[k], min(v_native_safe, v_max_arr[k])))), 4),
+            )
+            for k, s in enumerate(shortcut_segs)
+        ]
+        cand_opt = _make_motion_plan_from_segs(clamped_segs, z_safe_mm, rapid_mm_s, provenance="diffcam:opt_chipload_arbitrary")
+        if sum(s.duration_s for s in cand_opt.segments) <= sum(s.duration_s for s in same_speed_plan.segments) + 1e-6:
+            opt_plan = cand_opt
+        else:
+            opt_plan = dataclasses.replace(same_speed_plan, provenance="diffcam:opt_chipload_arbitrary")
     _ = z_target_safe
     return naive_plan, same_speed_plan, opt_plan, 0.0

@@ -3,6 +3,12 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
 import pytest
 
 from cam.feeds_and_speeds import (
@@ -13,12 +19,21 @@ from cam.feeds_and_speeds import (
     TOOL_MATERIALS,
     CutterGeometrySpec,
     MachineEnvelopeSpec,
+    available_spindle_power_kw,
+    available_spindle_torque_nm,
     compute_feeds_and_speeds,
     compute_nominal_base_ipt_in,
     export_feeds_speeds_catalog_json,
     lookup_endmill_reference_ipt_in,
     radial_chip_thinning_multiplier,
     resolve_machine_profile,
+)
+from cam.physics_optimizer import (
+    MillingStrategy,
+    OptimizationGoal,
+    evaluate_milling_point,
+    optimize_milling_engagement,
+    solve_segment_feed_band,
 )
 from cam.probing import make_probing_config, recommend_standard_parallel
 
@@ -318,4 +333,137 @@ def test_machine_profile_presets_validation_and_5000rpm_parity() -> None:
         assert js_5k["spindle_rpm"] == pytest.approx(5000.0, abs=1e-4)
         assert js_5k["spindle_rpm"] == pytest.approx(py_5k.spindle_rpm, abs=1e-4)
         assert js_5k["feed_mm_s"] == pytest.approx(py_5k.feed_mm_s, abs=1e-4)
+
+
+def test_mechanistic_kienzle_power_curve_rubbing_and_engagement_optimizer() -> None:
+    """Verify piecewise spindle curve, Kienzle monotonicity, deflection, rubbing floor, and engagement optimizer."""
+    vf2 = resolve_machine_profile("haas_vf2_8100")
+    p_low = available_spindle_power_kw(vf2, 500.0)
+    p_knee = available_spindle_power_kw(vf2, 1800.0)
+    t_low = available_spindle_torque_nm(vf2, 500.0)
+    t_high = available_spindle_torque_nm(vf2, 8100.0)
+    assert 0.0 < p_low < p_knee
+    assert t_low > t_high
+
+    cutter_short = CutterGeometrySpec(diameter_mm=12.7, flutes=3, flute_length_mm=22.0, stickout_mm=30.0, shank_diameter_mm=12.7)
+    cutter_long = CutterGeometrySpec(diameter_mm=12.7, flutes=3, flute_length_mm=22.0, stickout_mm=60.0, shank_diameter_mm=12.7)
+
+    sol_al = evaluate_milling_point(
+        stock_material_id="al_6061_t6", tool_material_id="carbide_coated", cutter=cutter_short,
+        machine=vf2, rpm=6000.0, fz_mm=0.06, doc_mm=4.0, woc_mm=3.0,
+    )
+    sol_al_hi_fz = evaluate_milling_point(
+        stock_material_id="al_6061_t6", tool_material_id="carbide_coated", cutter=cutter_short,
+        machine=vf2, rpm=6000.0, fz_mm=0.12, doc_mm=4.0, woc_mm=3.0,
+    )
+    sol_ti = evaluate_milling_point(
+        stock_material_id="ti_6al4v", tool_material_id="carbide_coated", cutter=cutter_short,
+        machine=vf2, rpm=1500.0, fz_mm=0.06, doc_mm=4.0, woc_mm=3.0,
+    )
+    sol_long = evaluate_milling_point(
+        stock_material_id="al_6061_t6", tool_material_id="carbide_coated", cutter=cutter_long,
+        machine=vf2, rpm=6000.0, fz_mm=0.06, doc_mm=4.0, woc_mm=3.0,
+    )
+    assert sol_al_hi_fz.power_kw > sol_al.power_kw
+    assert sol_al_hi_fz.peak_force_n > sol_al.peak_force_n
+    assert sol_ti.peak_force_n > sol_al.peak_force_n
+    assert sol_long.deflection_mm > 3.0 * sol_al.deflection_mm
+
+    rub_sol = evaluate_milling_point(
+        stock_material_id="steel_1018", tool_material_id="carbide_coated", cutter=cutter_short,
+        machine=vf2, rpm=3000.0, fz_mm=0.001, doc_mm=3.0, woc_mm=2.0, check_rubbing=True,
+    )
+    assert not rub_sol.is_feasible
+    assert "Rubbing" in rub_sol.binding_constraint
+
+    for stock_id in ("al_6061_t6", "steel_1018", "ti_6al4v"):
+        for strat, goal in (
+            (MillingStrategy.ADAPTIVE_HSM, OptimizationGoal.BALANCED),
+            (MillingStrategy.FINISHING, OptimizationGoal.SURFACE_FINISH),
+        ):
+            opt = optimize_milling_engagement(
+                stock_material_id=stock_id, tool_material_id="carbide_coated",
+                cutter=cutter_short, machine=vf2, strategy=strat, goal=goal,
+                max_doc_mm=12.0, max_woc_mm=16.0,
+            )
+            assert opt.solution.is_feasible
+            assert opt.doc_mm > 0.0 and opt.woc_mm > 0.0 and opt.feed_mm_s > 0.0
+
+
+def test_mechanistic_python_and_js_parity() -> None:
+    """Assert numerical parity between Python physics_optimizer and viewer/app.js mechanistic solver."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+    app_js = Path(__file__).resolve().parents[1] / "viewer" / "app.js"
+    haas5k = resolve_machine_profile("haas_mini_mill_5000")
+
+    cases = [
+        {
+            "stock_material_id": "al_6061_t6", "tool_material_id": "carbide_coated",
+            "cutter": CutterGeometrySpec(diameter_mm=12.7, flutes=2, flute_length_mm=25.4, stickout_mm=36.0, shank_diameter_mm=12.7, corner_radius_mm=0.0),
+            "entity_type": "flat end mill", "strategy": "adaptive_hsm", "goal": "balanced",
+            "rpm": 5000.0, "fz_mm": 0.075, "doc_mm": 6.0, "woc_mm": 3.2, "arc_dia_mm": None,
+        },
+        {
+            "stock_material_id": "al_6061_t6", "tool_material_id": "carbide_coated",
+            "cutter": CutterGeometrySpec(diameter_mm=6.35, flutes=2, flute_length_mm=14.287, stickout_mm=18.7, shank_diameter_mm=6.35, corner_radius_mm=0.0),
+            "entity_type": "flat end mill", "strategy": "finishing", "goal": "surface_finish",
+            "rpm": 5000.0, "fz_mm": 0.0022, "doc_mm": 5.0, "woc_mm": 1.9234, "arc_dia_mm": 7.3418,
+        },
+        {
+            "stock_material_id": "steel_1018", "tool_material_id": "carbide_coated",
+            "cutter": CutterGeometrySpec(diameter_mm=10.0, flutes=4, flute_length_mm=20.0, stickout_mm=28.0, shank_diameter_mm=10.0, corner_radius_mm=1.0),
+            "entity_type": "bull nose end mill", "strategy": "adaptive_hsm", "goal": "gentle",
+            "rpm": 3200.0, "fz_mm": 0.045, "doc_mm": 4.0, "woc_mm": 2.0, "arc_dia_mm": 16.0,
+        },
+        {
+            "stock_material_id": "ti_6al4v", "tool_material_id": "carbide_coated",
+            "cutter": CutterGeometrySpec(diameter_mm=8.0, flutes=4, flute_length_mm=16.0, stickout_mm=24.0, shank_diameter_mm=8.0, corner_radius_mm=0.5),
+            "entity_type": "bull nose end mill", "strategy": "adaptive_hsm", "goal": "balanced",
+            "rpm": 2200.0, "fz_mm": 0.032, "doc_mm": 2.5, "woc_mm": 1.2, "arc_dia_mm": None,
+        },
+    ]
+
+    js_script = """
+    const fsMod = require(process.argv[1]);
+    const payload = JSON.parse(process.argv[2]);
+    const mach = payload.machine;
+    const out = payload.cases.map((c) => {
+      const pt = fsMod.evaluateMillingPointJs(Object.assign({}, c, { machine: mach, high_res: false, check_rubbing: true }));
+      const env = fsMod.solveSegmentFeedEnvelopeJs(Object.assign({}, c, { machine: mach, spindle_rpm: c.rpm }));
+      return { pt, env };
+    });
+    console.log(JSON.stringify(out));
+    """
+    proc = subprocess.run(
+        ["node", "-e", js_script, str(app_js), json.dumps({"machine": asdict(haas5k.to_envelope()), "cases": [{**c, "cutter": asdict(c["cutter"])} for c in cases]})],
+        check=True, capture_output=True, text=True,
+    )
+    js_results = json.loads(proc.stdout)
+
+    for c, js_res in zip(cases, js_results):
+        py_pt = evaluate_milling_point(
+            stock_material_id=c["stock_material_id"], tool_material_id=c["tool_material_id"],
+            cutter=c["cutter"], machine=haas5k, rpm=c["rpm"], fz_mm=c["fz_mm"],
+            doc_mm=c["doc_mm"], woc_mm=c["woc_mm"], entity_type=c["entity_type"],
+            strategy=c["strategy"], goal=c["goal"], arc_dia_mm=c["arc_dia_mm"],
+            high_res=False, check_rubbing=True,
+        )
+        py_env = solve_segment_feed_band(
+            stock_material_id=c["stock_material_id"], tool_material_id=c["tool_material_id"],
+            cutter=c["cutter"], machine=haas5k, spindle_rpm=c["rpm"],
+            doc_mm=c["doc_mm"], woc_mm=c["woc_mm"], entity_type=c["entity_type"],
+            strategy=c["strategy"], goal=c["goal"], arc_dia_mm=c["arc_dia_mm"],
+        )
+        js_pt = js_res["pt"]
+        js_env = js_res["env"]
+        assert js_pt["power_kw"] == pytest.approx(py_pt.power_kw, abs=1e-3)
+        assert js_pt["torque_nm"] == pytest.approx(py_pt.torque_nm, abs=1e-3)
+        assert js_pt["peak_force_n"] == pytest.approx(py_pt.peak_force_n, abs=1e-3)
+        assert js_pt["deflection_mm"] == pytest.approx(py_pt.deflection_mm, abs=1e-3)
+        assert js_pt["tool_life_min"] == pytest.approx(py_pt.tool_life_min, abs=1e-3)
+        assert js_env["v_min_mm_s"] == pytest.approx(py_env.v_min_mm_s, abs=1e-3)
+        assert js_env["v_opt_mm_s"] == pytest.approx(py_env.v_opt_mm_s, abs=1e-3)
+        assert js_env["v_max_mm_s"] == pytest.approx(py_env.v_max_mm_s, abs=1e-3)
+
 

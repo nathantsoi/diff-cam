@@ -1610,6 +1610,12 @@ def optimize_chipload_trajectory(
     initial_stock_z: Optional[np.ndarray] = None,
     initial_theta: Optional[np.ndarray] = None,
     lock_trajectory_geometry: bool = False,
+    enforce_physics_envelope: bool = False,
+    machine_profile: Optional[Any] = None,
+    cutter_spec: Optional[CutterGeometrySpec] = None,
+    entity_type: str = "flat end mill",
+    strategy: str = "adaptive_hsm",
+    goal: str = "balanced",
 ) -> ChiploadOptResult:
     """Run ``DiffCAM-Chipload`` 1st-order STE-Adam joint CWE + Chipload trajectory optimization."""
     t0 = time.perf_counter()
@@ -1771,6 +1777,92 @@ def optimize_chipload_trajectory(
     telemetry = analyze_plan_engagement(
         bundle, chosen_plan, model.spec, initial_stock_z=initial_stock_z
     )
+    if enforce_physics_envelope:
+        from cam.feeds_and_speeds import MachineEnvelopeSpec as _MachEnv
+        from cam.physics_optimizer import solve_segment_feed_band
+
+        eff_mach = (
+            machine_profile
+            if machine_profile is not None
+            else _MachEnv(
+                max_rpm=max(8000.0, float(model.spec.spindle_rpm)),
+                max_feed_mm_s=float(bundle.task.limits.max_feed_mm_s),
+                rapid_xy_mm_s=float(bundle.task.limits.rapid_mm_s),
+            )
+        )
+        eff_cutter = cutter_spec or CutterGeometrySpec(
+            diameter_mm=float(model.spec.cutter_diameter_mm),
+            flutes=int(model.spec.flutes),
+            flute_length_mm=float(bundle.task.tool.flute_length_mm),
+            stickout_mm=float(bundle.task.tool.holder_bottom_mm),
+            shank_diameter_mm=2.0 * float(bundle.task.tool.shank_radius_mm),
+        )
+        band_cache: Dict[Tuple[float, float], Any] = {}
+
+        def _get_band(ap_v: float, ae_v: float):
+            key = (round(max(0.10, float(ap_v)), 2), round(max(0.08, float(ae_v)), 2))
+            if key not in band_cache:
+                band_cache[key] = solve_segment_feed_band(
+                    stock_material_id=model.spec.stock_material_id,
+                    tool_material_id=model.spec.tool_material_id,
+                    cutter=eff_cutter,
+                    machine=eff_mach,
+                    spindle_rpm=float(model.spec.spindle_rpm),
+                    doc_mm=key[0],
+                    woc_mm=key[1],
+                    entity_type=entity_type,
+                    strategy=strategy,
+                    goal=goal,
+                    aggressiveness=float(model.spec.aggressiveness),
+                )
+            return band_cache[key]
+
+        base_eng = analyze_plan_engagement(
+            bundle, model.base_motion, model.spec, initial_stock_z=initial_stock_z
+        )
+        nv_vmaxs = [
+            _get_band(se["ap_mm"], se["ae_mm"]).v_max_mm_s
+            for se in base_eng["segments"]
+            if se.get("engaged") and float(se.get("ap_mm", 0.0)) > 0.05 and float(se.get("ae_mm", 0.0)) > 0.05
+        ]
+        max_mach_feed = float(eff_mach.max_feed_mm_s)
+        v_native_safe = min(float(model.spec.base_feed_mm_s), max_mach_feed)
+        if nv_vmaxs:
+            worst_nv = (
+                min(nv_vmaxs)
+                if len(nv_vmaxs) <= 15
+                else float(np.percentile(np.asarray(nv_vmaxs, dtype=np.float64), 2.0))
+            )
+            v_native_safe = max(0.5, min(float(model.spec.base_feed_mm_s), max_mach_feed, worst_nv))
+
+        clamped_segs: List[C.Segment] = []
+        changed_f = False
+        for seg, se in zip(chosen_plan.segments, telemetry["segments"]):
+            if seg.kind == C.SegmentKind.RAPID:
+                clamped_segs.append(seg)
+                continue
+            cur_f = float(seg.feed_mm_s or model.spec.base_feed_mm_s)
+            if se.get("engaged") and float(se.get("ap_mm", 0.0)) > 0.05 and float(se.get("ae_mm", 0.0)) > 0.05:
+                env_s = _get_band(se["ap_mm"], se["ae_mm"])
+                new_f = max(env_s.v_min_mm_s, min(env_s.v_max_mm_s, max_mach_feed, cur_f))
+            else:
+                new_f = min(max_mach_feed, cur_f)
+            if abs(new_f - cur_f) > 1e-4:
+                changed_f = True
+            clamped_segs.append(dataclasses.replace(seg, feed_mm_s=round(float(new_f), 4)))
+
+        if changed_f:
+            new_durs = C.blended_segment_durations(
+                clamped_segs,
+                float(bundle.task.limits.rapid_mm_s),
+                float(bundle.task.limits.max_accel_mm_s2),
+            )
+            clamped_segs = [dataclasses.replace(s, duration_s=float(d)) for s, d in zip(clamped_segs, new_durs)]
+            chosen_plan = dataclasses.replace(chosen_plan, segments=tuple(clamped_segs))
+            telemetry = analyze_plan_engagement(
+                bundle, chosen_plan, model.spec, initial_stock_z=initial_stock_z
+            )
+        telemetry["summary"]["safe_native_feed_mm_s"] = round(float(v_native_safe), 4)
     wall_s = time.perf_counter() - t0
     return ChiploadOptResult(
         plan=chosen_plan,

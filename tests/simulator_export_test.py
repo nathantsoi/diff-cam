@@ -913,6 +913,179 @@ try {
 } finally {
   delete global.document;
 }
+
+// 18. DiffCAM vs Naive / Native CAM (Optimization Mode) URL helpers, comparison engine, SVG charts, and standalone page
+assert.strictEqual(app.parseViewModeFromSearch("", "/compare"), "compare");
+assert.strictEqual(app.parseViewModeFromSearch("?part=titan-m1", "/compare/"), "compare");
+assert.strictEqual(app.parseViewModeFromSearch("?view=compare&part=titan-m1", "/"), "compare");
+assert.strictEqual(app.parseSafeCatalogIdFromSearch("?stock=al_6061_t6&tool=carbide_coated", "stock"), "al_6061_t6");
+assert.strictEqual(app.parseSafeCatalogIdFromSearch("?stock=../bad", "stock"), "");
+assert.strictEqual(
+  app.buildCompareUrl("/compare", "titan-m1__softjaws", {
+    units: "inch",
+    fixture: "soft_jaws",
+    aggr: 1.25,
+    stock: "al_6061_t6",
+    tool: "carbide_coated",
+  }),
+  "/compare?part=titan-m1&units=inch&fixture=soft_jaws&aggr=1.25&stock=al_6061_t6&tool=carbide_coated"
+);
+assert.strictEqual(app.buildCompareUrl("/compare", "../etc/passwd", { units: "mm" }), "/compare");
+
+const cmpCase = {
+  case_id: "unit-cmp-pocket",
+  part_title: "Unit Compare Pocket",
+  family: "pocket_test",
+  stock_material_id: "al_6061_t6",
+  nominal_doc_mm: 3.0,
+  nominal_woc_mm: 1.75,
+  rapid_mm_s: 120.0,
+  max_accel_mm_s2: 1500.0,
+  tools_table: {
+    "1": {
+      tool_number: 1,
+      diameter_mm: 6.35,
+      flutes: 3,
+      flute_length_mm: 16.0,
+      stickout_mm: 24.0,
+      shank_diameter_mm: 6.35,
+      entity_type: "flat end mill",
+      nominal_label: "1/4 in 3FL Flat End Mill",
+    },
+  },
+  variants: [
+    {
+      id: "nominal_cam",
+      label: "Naive CAM (@2)",
+      metrics: { posted_geometry_pass: true, posted_safety_pass: true, orig_gouge_mm3: 0.0, residual_mm3: 12.0 },
+      plan: {
+        mean_cut_feed_mm_s: 15.0,
+        max_xy_shift_mm: 0.0,
+        segments: [
+          { id: 1, kind: "feed", op_index: 1, op_id: "op1_rough", op_kind: "pocket_rough", setup_index: 1, work_offset: "G54", tool_number: 1, start: [0, 0, -3], end: [15, 0, -3], length_mm: 15, duration_s: 1.0, engaged: true, engaged_fraction: 1.0, ap_mm: 3.0, ae_mm: 5.5, ae_pct: 86.6, phi_eng_deg: 138.0, removed_mm3: 247.5, feed_mm_s: 15.0 },
+          { id: 2, kind: "feed", op_index: 1, op_id: "op1_rough", op_kind: "pocket_rough", setup_index: 1, work_offset: "G54", tool_number: 1, start: [15, 0, -3], end: [135, 0, -3], length_mm: 120, duration_s: 8.0, engaged: true, engaged_fraction: 1.0, ap_mm: 3.0, ae_mm: 0.5, ae_pct: 7.9, phi_eng_deg: 32.0, removed_mm3: 180.0, feed_mm_s: 15.0 },
+          { id: 3, kind: "feed", op_index: 1, op_id: "op1_rough", op_kind: "pocket_rough", setup_index: 1, work_offset: "G54", tool_number: 1, start: [135, 0, -3], end: [225, 0, -3], length_mm: 90, duration_s: 6.0, engaged: false, engaged_fraction: 0.0, ap_mm: 3.0, ae_mm: 0.0, ae_pct: 0.0, removed_mm3: 0.0, feed_mm_s: 15.0 },
+        ],
+      },
+    },
+    {
+      id: "chipload_ste",
+      label: "Direct DiffCAM (CWE)",
+      metrics: { posted_geometry_pass: true, posted_safety_pass: true, orig_gouge_mm3: 0.0, residual_mm3: 10.0 },
+      plan: {
+        mean_cut_feed_mm_s: 22.0,
+        max_xy_shift_mm: 1.25,
+        segments: [
+          { id: 1, kind: "feed", op_index: 1, op_id: "op1_rough", op_kind: "pocket_rough", setup_index: 1, work_offset: "G54", tool_number: 1, start: [0, 0, -3], end: [15, 0, -3], length_mm: 15, duration_s: 1.0, engaged: true, engaged_fraction: 1.0, ap_mm: 3.0, ae_mm: 5.5, ae_pct: 86.6, phi_eng_deg: 138.0, removed_mm3: 247.5, feed_mm_s: 15.0 },
+          { id: 2, kind: "feed", op_index: 1, op_id: "op1_rough", op_kind: "pocket_rough", setup_index: 1, work_offset: "G54", tool_number: 1, start: [15, 0, -3], end: [135, 0, -3], length_mm: 120, duration_s: 3.0, engaged: true, engaged_fraction: 1.0, ap_mm: 3.0, ae_mm: 0.5, ae_pct: 7.9, phi_eng_deg: 32.0, removed_mm3: 180.0, feed_mm_s: 40.0 },
+          { id: 3, kind: "feed", op_index: 1, op_id: "op1_rough", op_kind: "pocket_rough", setup_index: 1, work_offset: "G54", tool_number: 1, start: [135, 0, -3], end: [225, 0, -3], length_mm: 90, duration_s: 2.0, engaged: false, engaged_fraction: 0.0, ap_mm: 3.0, ae_mm: 0.0, ae_pct: 0.0, removed_mm3: 0.0, feed_mm_s: 45.0 },
+        ],
+      },
+    },
+  ],
+};
+
+const cmpRes = app.computeDiffcamVsNaiveComparison(cmpCase, {
+  stockMaterialId: "al_6061_t6",
+  toolMaterialId: "carbide_coated",
+  aggressiveness: 1.0,
+  machineConfig: { max_rpm: 6000, max_feed_mm_s: 50.0, spindle_power_kw: 5.6, max_machine_torque_nm: 45.0, max_cutting_force_n: 1200.0 },
+});
+assert(Number.isFinite(cmpRes.naive.totalTimeS) && Number.isFinite(cmpRes.diffcam.totalTimeS));
+assert(cmpRes.diffcam.totalTimeS < cmpRes.naive.totalTimeS, "DiffCAM should reduce machine time in Optimization Mode");
+assert(cmpRes.diffcam.localOptFeedPct > cmpRes.naive.localOptFeedPct, "DiffCAM must have higher local feed optimality");
+assert(cmpRes.diffcam.feedMapePct < cmpRes.naive.feedMapePct, "DiffCAM must have lower feed MAPE");
+assert(cmpRes.diffcam.overLimitTimePct === 0.0, "DiffCAM must stay within mechanical limits");
+assert(cmpRes.naive.overLimitTimePct === 0.0, "Safe-optimal Native baseline must stay within mechanical limits");
+const cmpNomBaseline = app.computeDiffcamVsNaiveComparison(cmpCase, {
+  stockMaterialId: "al_6061_t6",
+  toolMaterialId: "carbide_coated",
+  aggressiveness: 1.0,
+  nativeBaselineMode: "nominal_cut",
+  machineConfig: { max_rpm: 6000, max_feed_mm_s: 50.0, spindle_power_kw: 5.6, max_machine_torque_nm: 45.0, max_cutting_force_n: 1200.0 },
+});
+assert(cmpNomBaseline.naive.overLimitTimePct > 0.0 || cmpNomBaseline.naive.peakDeflPct > cmpNomBaseline.diffcam.peakDeflPct, "Nominal-cut Native should exceed or stress deflection on heavy slot");
+assert.strictEqual(cmpRes.operations.length, 1);
+assert.strictEqual(cmpRes.tools.length, 1);
+assert.strictEqual(cmpRes.series.byProgress.diffcam.length, 120);
+assert.strictEqual(cmpRes.series.byTime.diffcam.length, 120);
+assert(cmpRes.diffcam.score.total > cmpRes.naive.score.total, "DiffCAM composite score must beat Naive");
+const mdReport = app.formatCompareReportMarkdown(cmpRes, "mm");
+assert(mdReport.includes("DiffCAM vs Naive / Native CAM") && mdReport.includes("unit-cmp-pocket"));
+
+const compareRoot = makeMockEl("main");
+compareRoot.classList.add("hidden");
+const cmpMockBody = makeMockEl("body");
+const cmpMockDocEl = makeMockEl("html");
+global.document = {
+  body: cmpMockBody,
+  documentElement: cmpMockDocEl,
+  title: "",
+  createElement: (tag) => makeMockEl(tag),
+  createElementNS: (_ns, tag) => makeMockEl(tag),
+  createTextNode: (t) => ({ text: String(t), children: [] }),
+  getElementById: (id) => (id === "standalone-compare-page" ? compareRoot : null),
+};
+try {
+  const suiteSvg = app.buildCompareSuiteBarSvg([
+    { case_id: "unit-cmp-pocket", nominal_cycle_time_s: cmpRes.naive.totalTimeS, chipload_cycle_time_s: cmpRes.diffcam.totalTimeS },
+  ]);
+  assert.strictEqual(suiteSvg.tagName, "SVG");
+  app.renderStandaloneComparePage(cmpCase, {
+    ownerPartId: "unit-cmp-pocket",
+    units: "inch",
+    aggr: 1.0,
+    stockMaterialId: "al_6061_t6",
+    toolMaterialId: "carbide_coated",
+  });
+  assert.strictEqual(cmpMockDocEl.classList.contains("compare-standalone"), true);
+  assert.strictEqual(cmpMockBody.classList.contains("compare-standalone"), true);
+  assert.strictEqual(compareRoot.classList.contains("hidden"), false);
+  const hasSvgCmp = (n) =>
+    Boolean(n && (n.tagName === "SVG" || (Array.isArray(n.children) && n.children.some(hasSvgCmp))));
+  assert.strictEqual(hasSvgCmp(compareRoot), true, "Standalone compare page must render SVG charts");
+  const hasCmpId = (n, id) =>
+    Boolean(n && ((n.attrs && n.attrs.id === id) || (Array.isArray(n.children) && n.children.some((c) => hasCmpId(c, id)))));
+  assert.strictEqual(hasCmpId(compareRoot, "compare-part-select"), true);
+  assert.strictEqual(hasCmpId(compareRoot, "compare-stock-select"), true);
+  assert.strictEqual(hasCmpId(compareRoot, "compare-aggr-slider"), true);
+  const collectCmpText = (n) => {
+    if (!n) return "";
+    let out = String(n.textContent || n.text || "");
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) out += " " + collectCmpText(c);
+    }
+    return out;
+  };
+  const cmpText = collectCmpText(compareRoot);
+  assert(cmpText.includes("Unit Compare Pocket"), cmpText.slice(0, 300));
+  assert(cmpText.includes("Full Physics & Optimality Comparison Matrix"), "Missing matrix card");
+  const tipKeys = Object.keys(app.COMPARE_TOOLTIPS);
+  assert(tipKeys.length >= 45, "Expected >= 45 compare tooltips, got " + tipKeys.length);
+  for (const k of tipKeys) {
+    const t = app.COMPARE_TOOLTIPS[k];
+    assert(t && t.title && t.english && t.latex, "Tooltip incomplete: " + k);
+    const mNode = app.buildLatexMathMl(t.latex);
+    assert.strictEqual(mNode.tagName, "MATH", "Invalid MathML root for " + k);
+  }
+  const hasTag = (n, tag) =>
+    Boolean(n && (n.tagName === tag || (Array.isArray(n.children) && n.children.some((c) => hasTag(c, tag)))));
+  const sampleMath = app.buildLatexMathMl("\\\\frac{T_{\\\\text{naive}} - T_{\\\\text{diffcam}}}{T_{\\\\text{naive}}} \\\\times 100\\\\%");
+  assert.strictEqual(hasTag(sampleMath, "MFRAC"), true, "Expected mfrac in MathML");
+  assert.strictEqual(hasTag(sampleMath, "MSUB"), true, "Expected msub in MathML");
+  const countTips = (n) => {
+    if (!n) return 0;
+    let cnt = typeof n.className === "string" && n.className.includes("cmp-tip-popover") ? 1 : 0;
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) cnt += countTips(c);
+    }
+    return cnt;
+  };
+  assert(countTips(compareRoot) >= 40, "Expected >= 40 rendered tooltips on compare page");
+  assert(cmpText.includes("LaTeX:"), "Expected LaTeX source inside rendered tooltips");
+} finally {
+  delete global.document;
+}
 """
     proc = subprocess.run(
         [node_bin, "-e", js_test, app_js],
@@ -950,6 +1123,9 @@ def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
         "mach-stock-min-note",
         "mach-stock-error",
         "standalone-setup-sheet",
+        "standalone-compare-page",
+        "btn-open-compare-page",
+        "btn-modal-open-compare",
         "example-resume-bar",
         "example-resume-link",
     ):
@@ -958,6 +1134,7 @@ def test_soft_jaw_viewer_html_controls_and_css_security() -> None:
         assert f'id="{removed_id}"' not in html, f"Unexpected {removed_id} in viewer/index.html"
     css = (viewer_dir / "styles.css").read_text(encoding="utf-8").lower()
     assert "html.setup-sheet-standalone" in css
+    assert "html.compare-standalone" in css
     assert ":not(#export-nc-modal)" in css
     assert "expression(" not in css
     assert "javascript:" not in css
@@ -1031,6 +1208,18 @@ def test_loopback_server_security_headers_method_allowlist_and_traversal(
         assert resp.getheader("X-Frame-Options") == "DENY"
         assert resp.getheader("Cache-Control") == "no-store"
 
+        # 1b. Valid GET /compare serves viewer shell with strict CSP and security headers
+        conn.request("GET", "/compare")
+        r_cmp = conn.getresponse()
+        cmp_body = r_cmp.read()
+        assert r_cmp.status == 200
+        assert b"standalone-compare-page" in cmp_body
+        cmp_csp = r_cmp.getheader("Content-Security-Policy") or ""
+        assert "default-src 'self'" in cmp_csp
+        assert "unsafe-inline" not in cmp_csp
+        assert r_cmp.getheader("X-Content-Type-Options") == "nosniff"
+        assert r_cmp.getheader("X-Frame-Options") == "DENY"
+
         # 2. Download .rustcnc sets attachment Content-Disposition
         cid = sample_test_bundle.case.case_id
         conn.request("GET", f"/downloads/rustcnc/{cid}.rustcnc")
@@ -1047,10 +1236,15 @@ def test_loopback_server_security_headers_method_allowlist_and_traversal(
             _ = r_m.read()
             assert r_m.status == 405
             assert r_m.getheader("Allow") == "GET, HEAD"
+        conn.request("POST", "/compare")
+        r_cmp_post = conn.getresponse()
+        _ = r_cmp_post.read()
+        assert r_cmp_post.status == 405
 
         # 4. Path traversal probes rejected
         for probe in (
             "/../../etc/passwd",
+            "/compare/../../etc/passwd",
             "/data/cases/..%2f..%2fexp2_main_benchmark.json",
             "/downloads/rustcnc/..\\secret.rustcnc",
         ):
@@ -1059,6 +1253,171 @@ def test_loopback_server_security_headers_method_allowlist_and_traversal(
             _ = r_p.read()
             assert r_p.status in (400, 403, 404)
 
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_compare_multi_op_safe_optimal_zero_overload() -> None:
+    """Verify JS /compare evaluator delivers 0% mechanical overload in safe_optimal mode and catches nominal_cut overloads."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+    app_js = PROJECT_ROOT / "viewer" / "app.js"
+
+    # Multi-op synthetic case: Op1 light facing + Op2 roughing with one heavy full-slot corner
+    base_segs = [
+        {
+            "id": 0, "kind": "line", "start": [0.0, 0.0, 0.0], "end": [80.0, 0.0, 0.0],
+            "feed_mm_s": 20.0, "duration_s": 4.0, "length_mm": 80.0, "engaged": True, "engaged_fraction": 1.0,
+            "removed_mm3": 100.0, "ap_mm": 1.0, "ae_mm": 8.0, "ae_pct": 63.0, "spindle_rpm": 5000.0,
+            "tool_number": 1, "op_index": 1, "op_id": "s1_op1_facing", "op_kind": "facing",
+        },
+        {
+            "id": 1, "kind": "line", "start": [80.0, 0.0, 0.0], "end": [120.0, 0.0, -5.0],
+            "feed_mm_s": 20.0, "duration_s": 2.0, "length_mm": 40.0, "engaged": True, "engaged_fraction": 1.0,
+            "removed_mm3": 300.0, "ap_mm": 5.0, "ae_mm": 1.5, "ae_pct": 23.6, "spindle_rpm": 5000.0,
+            "tool_number": 2, "op_index": 2, "op_id": "s1_op2_rough", "op_kind": "levelset_rough",
+        },
+        {
+            "id": 2, "kind": "line", "start": [120.0, 0.0, -5.0], "end": [128.0, 0.0, -5.0],
+            "feed_mm_s": 20.0, "duration_s": 0.4, "length_mm": 8.0, "engaged": True, "engaged_fraction": 1.0,
+            "removed_mm3": 254.0, "ap_mm": 5.0, "ae_mm": 6.35, "ae_pct": 100.0, "spindle_rpm": 5000.0,
+            "tool_number": 2, "op_index": 2, "op_id": "s1_op2_rough", "op_kind": "levelset_rough",
+        },
+    ]
+    case_doc = {
+        "case_id": "multi_op_fair_test",
+        "stock_material_id": "al_6061_t6",
+        "nominal_doc_mm": 1.0,
+        "nominal_woc_mm": 8.0,
+        "rapid_mm_s": 150.0,
+        "max_accel_mm_s2": 1500.0,
+        "tool": {"tool_number": 1, "diameter_mm": 12.7, "flutes": 2, "flute_length_mm": 25.4, "stickout_mm": 35.0, "shank_diameter_mm": 12.7, "entity_type": "flat end mill"},
+        "tools_table": {
+            "1": {"tool_number": 1, "diameter_mm": 12.7, "flutes": 2, "flute_length_mm": 25.4, "stickout_mm": 35.0, "shank_diameter_mm": 12.7, "entity_type": "flat end mill", "max_rpm": 24000.0},
+            "2": {"tool_number": 2, "diameter_mm": 6.35, "flutes": 2, "flute_length_mm": 14.3, "stickout_mm": 22.0, "shank_diameter_mm": 6.35, "entity_type": "flat end mill", "max_rpm": 24000.0},
+        },
+        "operations_table": [
+            {"op_index": 1, "op_id": "s1_op1_facing", "op_kind": "facing", "tool_number": 1},
+            {"op_index": 2, "op_id": "s1_op2_rough", "op_kind": "levelset_rough", "tool_number": 2},
+        ],
+        "variants": [
+            {"id": "chipload_ste", "label": "DiffCAM", "plan": {"segments": base_segs}},
+            {"id": "nominal_cam", "label": "Native CAM", "plan": {"segments": base_segs}},
+        ],
+    }
+    js_code = """
+    const m = require(process.argv[1]);
+    const c = JSON.parse(process.argv[2]);
+    const safe = m.computeDiffcamVsNaiveComparison(c, { nativeBaselineMode: "safe_optimal", optimizationGoal: "auto" });
+    const nom = m.computeDiffcamVsNaiveComparison(c, { nativeBaselineMode: "nominal_cut", optimizationGoal: "auto" });
+    console.log(JSON.stringify({ safe, nom }));
+    """
+    proc = subprocess.run(["node", "-e", js_code, str(app_js), json.dumps(case_doc)], check=True, capture_output=True, text=True)
+    res = json.loads(proc.stdout)
+    safe_cmp = res["safe"]
+    nom_cmp = res["nom"]
+    assert safe_cmp["naive"]["overLimitTimePct"] == pytest.approx(0.0, abs=1e-6)
+    assert safe_cmp["diffcam"]["overLimitTimePct"] == pytest.approx(0.0, abs=1e-6)
+    assert safe_cmp["diffcam"]["totalTimeS"] < safe_cmp["naive"]["totalTimeS"]
+    assert nom_cmp["naive"]["peakDeflPct"] > 100.5
+    assert nom_cmp["diffcam"]["overLimitTimePct"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_evaluate_physics_endpoint_security_and_results(tmp_path: Path, sample_test_bundle) -> None:
+    """Verify POST /api/evaluate-physics enforces method allowlist, CSRF, input validation, and 0% overload in safe_optimal mode."""
+    run_dir = tmp_path / "phys_run"
+    run_dir.mkdir()
+    nom_t = float(sum(s.duration_s for s in sample_test_bundle.nominal_motion.segments))
+    fake_exp2 = {
+        "schema": "diffcam-pub-exp2-main/1",
+        "tasks": [
+            {
+                "case_id": sample_test_bundle.case.case_id,
+                "family": sample_test_bundle.case.family,
+                "split": "test",
+                "methods": {
+                    m: [
+                        {
+                            "method": m, "seed": 0, "cycle_time_s": nom_t,
+                            "cycle_time_reduction_pct": 0.0, "peak_mrr_mm3_s": 42.0,
+                            "air_fraction": 0.2, "feasible": True, "wall_time_s": 0.5, "best_theta": None,
+                        }
+                    ]
+                    for m in ("Nominal-CAM", "STE-Continuation-Adam", "DiffPolicy-SHAC")
+                },
+            }
+        ],
+    }
+    (run_dir / "exp2_main_benchmark.json").write_text(json.dumps(fake_exp2), encoding="utf-8")
+    export_all_simulator_bundles(run_dir, use_camotics_docker=False)
+
+    srv = SimulatorHTTPServer(("127.0.0.1", 0), viewer_root=PROJECT_ROOT / "viewer", run_dir=run_dir)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+
+        # 1. GET rejected with 405 Allow: POST
+        conn.request("GET", "/api/evaluate-physics")
+        r_get = conn.getresponse()
+        _ = r_get.read()
+        assert r_get.status == 405
+        assert r_get.getheader("Allow") == "POST"
+
+        # 2. POST without CSRF / session rejected with 403
+        conn.request(
+            "POST",
+            "/api/evaluate-physics",
+            body=json.dumps({"case_id": sample_test_bundle.case.case_id}),
+            headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+        )
+        r_nocsrf = conn.getresponse()
+        _ = r_nocsrf.read()
+        assert r_nocsrf.status == 403
+
+        # Obtain valid session cookie & CSRF token
+        conn.request("GET", "/api/session")
+        r_sess = conn.getresponse()
+        sess_doc = json.loads(r_sess.read())
+        assert r_sess.status == 200
+        cookie_hdr = r_sess.getheader("Set-Cookie") or ""
+        sid_pair = cookie_hdr.split(";", 1)[0]
+        csrf = sess_doc["csrf_token"]
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Origin": f"http://127.0.0.1:{port}",
+            "Cookie": sid_pair,
+            "X-CSRF-Token": csrf,
+        }
+
+        # 3. Invalid case_id rejected with 400
+        conn.request("POST", "/api/evaluate-physics", body=json.dumps({"case_id": "../bad"}), headers=auth_headers)
+        r_bad = conn.getresponse()
+        _ = r_bad.read()
+        assert r_bad.status == 400
+
+        # 4. Valid case_id returns 200, no-store, and 0% overload in safe_optimal mode
+        conn.request(
+            "POST",
+            "/api/evaluate-physics",
+            body=json.dumps({
+                "case_id": sample_test_bundle.case.case_id,
+                "native_mode": "safe_optimal",
+                "optimization_goal": "auto",
+            }),
+            headers=auth_headers,
+        )
+        r_ok = conn.getresponse()
+        ok_doc = json.loads(r_ok.read())
+        assert r_ok.status == 200
+        assert r_ok.getheader("Cache-Control") == "no-store"
+        assert ok_doc["ok"] is True
+        assert ok_doc["native"]["over_limit_time_pct"] == pytest.approx(0.0, abs=1e-6)
+        assert ok_doc["diffcam"]["over_limit_time_pct"] == pytest.approx(0.0, abs=1e-6)
+        assert ok_doc["diffcam"]["total_time_s"] > 0.0
         conn.close()
     finally:
         srv.shutdown()

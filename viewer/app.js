@@ -8,6 +8,7 @@
 
   const MAX_STL_TRIANGLES = 2000000;
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
   const DEXEL_PITCH_MM = 0.35;
   const KEYFRAME_STRIDE = 16;
 
@@ -318,6 +319,9 @@
       spindle_power_kw: 5.6,
       max_machine_torque_nm: 23.0,
       max_cutting_force_n: 1200.0,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.85,
+      power_curve: [],
     },
   };
 
@@ -343,6 +347,9 @@
       tool_changer_capacity: 10,
       tool_change_time_s: 4.2,
       probe_tool_number: 10,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.82,
+      power_curve: [[100.0, 0.47], [1200.0, 5.60], [4000.0, 5.60], [5000.0, 4.90]],
     },
     {
       id: "haas_mini_mill_6000",
@@ -364,6 +371,9 @@
       tool_changer_capacity: 10,
       tool_change_time_s: 4.2,
       probe_tool_number: 10,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.84,
+      power_curve: [[100.0, 0.47], [1200.0, 5.60], [4000.0, 5.60], [6000.0, 4.50]],
     },
     {
       id: "haas_mini_mill_8000",
@@ -385,6 +395,9 @@
       tool_changer_capacity: 10,
       tool_change_time_s: 3.5,
       probe_tool_number: 10,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.84,
+      power_curve: [[100.0, 0.24], [2000.0, 4.82], [3500.0, 5.60], [6000.0, 5.60], [8000.0, 4.60]],
     },
     {
       id: "haas_vf2_8100",
@@ -406,6 +419,9 @@
       tool_changer_capacity: 20,
       tool_change_time_s: 4.2,
       probe_tool_number: 20,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.94,
+      power_curve: [[100.0, 1.28], [1750.0, 22.4], [4500.0, 22.4], [8100.0, 16.5]],
     },
     {
       id: "fanuc_robodrill_24000",
@@ -427,6 +443,9 @@
       tool_changer_capacity: 21,
       tool_change_time_s: 1.6,
       probe_tool_number: 21,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.90,
+      power_curve: [[100.0, 0.37], [3000.0, 11.0], [15000.0, 11.0], [24000.0, 8.8]],
     },
     {
       id: "tormach_1100mx_10000",
@@ -448,6 +467,9 @@
       tool_changer_capacity: 12,
       tool_change_time_s: 6.0,
       probe_tool_number: 99,
+      safety_derating_pct: 85.0,
+      rigidity_factor: 0.68,
+      power_curve: [[100.0, 0.11], [1500.0, 1.50], [6000.0, 1.50], [10000.0, 1.35]],
     },
   ];
 
@@ -787,6 +809,732 @@
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Mechanistic Kienzle, 3-Segment Stepped Beam & Spindle Power-Curve Engine
+  // (Exact mirror of cam/physics_optimizer.py)
+  // ---------------------------------------------------------------------------
+  const KIENZLE_MATERIAL_PARAMS = {
+    al_6061_t6: { id: "al_6061_t6", name: "6061-T6 Aluminum", iso_group: "N", hardness_hb: 95.0, kc11: 700.0, mc: 0.23, kr_ratio: 0.38, ka_ratio: 0.22, ke_edge: 12.0, base_vc_carbide: 300.0, base_vc_hss: 120.0, base_fz_carbide_ref: 0.100, base_fz_hss_ref: 0.080, taylor_n: 0.38, taylor_ref_life_min: 90.0, work_hardening: false, flood_shock_risk_carbide: false },
+    al_7075_t6: { id: "al_7075_t6", name: "7075-T6 Aluminum", iso_group: "N", hardness_hb: 150.0, kc11: 790.0, mc: 0.24, kr_ratio: 0.40, ka_ratio: 0.22, ke_edge: 14.0, base_vc_carbide: 270.0, base_vc_hss: 105.0, base_fz_carbide_ref: 0.095, base_fz_hss_ref: 0.075, taylor_n: 0.36, taylor_ref_life_min: 80.0, work_hardening: false, flood_shock_risk_carbide: false },
+    brass_c360: { id: "brass_c360", name: "C360 Free-Machining Brass", iso_group: "N", hardness_hb: 120.0, kc11: 720.0, mc: 0.22, kr_ratio: 0.35, ka_ratio: 0.20, ke_edge: 10.0, base_vc_carbide: 260.0, base_vc_hss: 100.0, base_fz_carbide_ref: 0.095, base_fz_hss_ref: 0.075, taylor_n: 0.35, taylor_ref_life_min: 90.0, work_hardening: false, flood_shock_risk_carbide: false },
+    delrin_pom: { id: "delrin_pom", name: "Delrin / Acetal (POM)", iso_group: "O", hardness_hb: 20.0, kc11: 260.0, mc: 0.20, kr_ratio: 0.32, ka_ratio: 0.18, ke_edge: 6.0, base_vc_carbide: 280.0, base_vc_hss: 180.0, base_fz_carbide_ref: 0.120, base_fz_hss_ref: 0.100, taylor_n: 0.42, taylor_ref_life_min: 120.0, work_hardening: false, flood_shock_risk_carbide: false },
+    steel_1018: { id: "steel_1018", name: "1018 Low-Carbon Steel", iso_group: "P", hardness_hb: 130.0, kc11: 1550.0, mc: 0.25, kr_ratio: 0.52, ka_ratio: 0.28, ke_edge: 22.0, base_vc_carbide: 135.0, base_vc_hss: 35.0, base_fz_carbide_ref: 0.075, base_fz_hss_ref: 0.050, taylor_n: 0.25, taylor_ref_life_min: 45.0, work_hardening: false, flood_shock_risk_carbide: true },
+    steel_4140: { id: "steel_4140", name: "4140 Alloy Steel (28 HRC)", iso_group: "P", hardness_hb: 295.0, kc11: 2250.0, mc: 0.26, kr_ratio: 0.60, ka_ratio: 0.32, ke_edge: 32.0, base_vc_carbide: 78.0, base_vc_hss: 16.0, base_fz_carbide_ref: 0.055, base_fz_hss_ref: 0.032, taylor_n: 0.20, taylor_ref_life_min: 35.0, work_hardening: false, flood_shock_risk_carbide: true },
+    ss_304: { id: "ss_304", name: "304 Austenitic Stainless", iso_group: "M", hardness_hb: 200.0, kc11: 2150.0, mc: 0.26, kr_ratio: 0.62, ka_ratio: 0.32, ke_edge: 34.0, base_vc_carbide: 72.0, base_vc_hss: 16.0, base_fz_carbide_ref: 0.055, base_fz_hss_ref: 0.034, taylor_n: 0.19, taylor_ref_life_min: 35.0, work_hardening: true, flood_shock_risk_carbide: false },
+    ti_6al4v: { id: "ti_6al4v", name: "Ti-6Al-4V (Grade 5 Titanium)", iso_group: "S", hardness_hb: 330.0, kc11: 1650.0, mc: 0.24, kr_ratio: 0.65, ka_ratio: 0.35, ke_edge: 32.0, base_vc_carbide: 48.0, base_vc_hss: 10.0, base_fz_carbide_ref: 0.052, base_fz_hss_ref: 0.028, taylor_n: 0.16, taylor_ref_life_min: 30.0, work_hardening: true, flood_shock_risk_carbide: false },
+  };
+
+  const TOOL_SUBSTRATE_PHYSICS_JS = {
+    carbide_coated: { modulus_mpa: 600000.0, torsional_allowable_mpa: 1450.0, edge_radius_mm: 0.010, speed_factor: 1.0, feed_factor: 1.0, is_carbide: true, is_coated: true },
+    carbide_uncoated: { modulus_mpa: 600000.0, torsional_allowable_mpa: 1450.0, edge_radius_mm: 0.008, speed_factor: 1.0, feed_factor: 1.0, is_carbide: true, is_coated: false },
+    cobalt_m42: { modulus_mpa: 215000.0, torsional_allowable_mpa: 720.0, edge_radius_mm: 0.014, speed_factor: 1.15, feed_factor: 1.02, is_carbide: false, is_coated: false },
+    hss_m2: { modulus_mpa: 210000.0, torsional_allowable_mpa: 620.0, edge_radius_mm: 0.015, speed_factor: 1.0, feed_factor: 1.0, is_carbide: false, is_coated: false },
+  };
+
+  function clampNumJs(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function normalizeEntityTypeJs(entityType) {
+    const et = String(entityType || "flat end mill").trim().toLowerCase();
+    if (et.includes("ball")) return "ball_nose";
+    if (et.includes("bull") || et.includes("radius")) return "bull_nose";
+    if (et.includes("face")) return "face_mill";
+    if (et.includes("chamfer") || et.includes("countersink")) return "chamfer_mill";
+    if (et.includes("thread")) return "thread_mill";
+    if (et.includes("corner") && et.includes("round")) return "corner_rounding";
+    return "flat_end_mill";
+  }
+
+  function toolTypeParamsJs(entityType, leadAngleDeg) {
+    const norm = normalizeEntityTypeJs(entityType);
+    const hasLead = leadAngleDeg !== undefined && leadAngleDeg !== null;
+    if (norm === "bull_nose") return { norm, speedMult: 1.00, feedMult: 1.05, leadDeg: hasLead ? leadAngleDeg : 90.0 };
+    if (norm === "ball_nose") return { norm, speedMult: 0.90, feedMult: 0.85, leadDeg: hasLead ? leadAngleDeg : 90.0 };
+    if (norm === "face_mill") return { norm, speedMult: 1.10, feedMult: 1.15, leadDeg: hasLead ? leadAngleDeg : 45.0 };
+    if (norm === "chamfer_mill") return { norm, speedMult: 0.95, feedMult: 0.85, leadDeg: hasLead ? leadAngleDeg : 45.0 };
+    if (norm === "thread_mill") return { norm, speedMult: 0.90, feedMult: 0.70, leadDeg: hasLead ? leadAngleDeg : 90.0 };
+    if (norm === "corner_rounding") return { norm, speedMult: 0.95, feedMult: 0.85, leadDeg: hasLead ? leadAngleDeg : 90.0 };
+    return { norm, speedMult: 1.00, feedMult: 1.00, leadDeg: hasLead ? leadAngleDeg : 90.0 };
+  }
+
+  function resolveGoalForAggressivenessJs(aggr, explicitGoal) {
+    const valid = ["max_mrr", "balanced", "gentle", "surface_finish"];
+    if (explicitGoal && valid.includes(explicitGoal)) return explicitGoal;
+    if (aggr <= 0.80) return "gentle";
+    if (aggr >= 1.18) return "max_mrr";
+    return "balanced";
+  }
+
+  function strategyAndGoalForOpKindJs(opKind, aggressiveness, explicitGoal) {
+    const ok = String(opKind || "").trim().toLowerCase();
+    let strat = "adaptive_hsm";
+    let defGoal = resolveGoalForAggressivenessJs(Number(aggressiveness ?? 1.0), null);
+    if (ok.includes("finish") && !ok.includes("rest")) {
+      strat = "finishing";
+      defGoal = "surface_finish";
+    } else if (ok.includes("face") || ok.includes("facing")) {
+      strat = "facing";
+      defGoal = "balanced";
+    } else if (ok.includes("chamfer")) {
+      strat = "chamfering";
+      defGoal = "balanced";
+    } else if (ok.includes("thread")) {
+      strat = "thread_milling";
+      defGoal = "gentle";
+    } else if (ok.includes("helical") || ok.includes("bore")) {
+      strat = "ramp_helical";
+      defGoal = "balanced";
+    } else if (ok.includes("contour")) {
+      strat = "side_contour";
+      defGoal = "balanced";
+    }
+    const valid = ["max_mrr", "balanced", "gentle", "surface_finish"];
+    if (explicitGoal && valid.includes(explicitGoal)) return { strategy: strat, goal: explicitGoal };
+    return { strategy: strat, goal: defGoal };
+  }
+
+  function availableSpindlePowerKwJs(machine, rpm) {
+    const r = Number(rpm || 0);
+    if (!(r > 0.0)) return 0.0;
+    const derate = clampNumJs(Number(machine.safety_derating_pct ?? 85.0) / 100.0, 0.1, 1.0);
+    const maxKw = Number(machine.spindle_power_kw ?? 5.6);
+    const curve = Array.isArray(machine.power_curve) ? machine.power_curve : [];
+    let rawKw = maxKw;
+    if (curve.length > 0) {
+      if (r < Number(curve[0][0])) return 0.0;
+      if (r >= Number(curve[curve.length - 1][0])) {
+        rawKw = Number(curve[curve.length - 1][1]);
+      } else {
+        rawKw = Number(curve[curve.length - 1][1]);
+        for (let i = 0; i < curve.length - 1; i++) {
+          const r0 = Number(curve[i][0]), p0 = Number(curve[i][1]);
+          const r1 = Number(curve[i + 1][0]), p1 = Number(curve[i + 1][1]);
+          if (r >= r0 && r <= r1) {
+            const span = r1 - r0;
+            const t = span <= 1e-9 ? 0.0 : (r - r0) / span;
+            rawKw = p0 + t * (p1 - p0);
+            break;
+          }
+        }
+      }
+      rawKw = Math.min(rawKw, maxKw);
+    } else {
+      const tLimKw = (Number(machine.max_machine_torque_nm ?? 23.0) * r) / 9549.296585513721;
+      rawKw = Math.min(maxKw, tLimKw);
+    }
+    return Math.max(0.0, rawKw * derate);
+  }
+
+  function availableSpindleTorqueNmJs(machine, rpm) {
+    const r = Number(rpm || 0);
+    if (!(r > 0.0)) return 0.0;
+    const pKw = availableSpindlePowerKwJs(machine, r);
+    if (!(pKw > 0.0)) return 0.0;
+    const derate = clampNumJs(Number(machine.safety_derating_pct ?? 85.0) / 100.0, 0.1, 1.0);
+    const pBound = (9549.296585513721 * pKw) / r;
+    return Math.max(0.0, Math.min(Number(machine.max_machine_torque_nm ?? 23.0) * derate, pBound));
+  }
+
+  function effectiveDiameterMmJs(cutter, docMm, entityType, leadAngleDeg) {
+    const tp = toolTypeParamsJs(entityType, leadAngleDeg);
+    const d = Math.max(0.05, Number(cutter.diameter_mm || 5.0));
+    const z = Math.max(0.0, Number(docMm || 0.0));
+    const r = clampNumJs(Number(cutter.corner_radius_mm || 0.0), 0.0, 0.5 * d);
+    if (tp.norm === "corner_rounding") return d + r;
+    if (tp.norm === "chamfer_mill") {
+      const halfRad = (clampNumJs(90.0 - tp.leadDeg, 1.0, 85.0) * Math.PI) / 180.0;
+      return Math.max(0.1, d + 2.0 * z * Math.tan(halfRad));
+    }
+    if (tp.norm === "ball_nose") {
+      const rBall = 0.5 * d;
+      if (z <= 0.0) return 0.1 * d;
+      if (z >= rBall) return d;
+      return Math.max(0.1, 2.0 * Math.sqrt(Math.max(0.0, 2.0 * rBall * z - z * z)));
+    }
+    if (tp.norm === "bull_nose") {
+      if (r > 1e-6 && z < r) {
+        const chord = 2.0 * Math.sqrt(Math.max(0.0, 2.0 * r * z - z * z));
+        return Math.max(0.1, clampNumJs(d - 2.0 * r + chord, 0.1, d));
+      }
+      return d;
+    }
+    if (tp.norm === "face_mill" && tp.leadDeg > 5.0 && tp.leadDeg < 89.0) {
+      const flare = 2.0 * z * Math.tan(((90.0 - tp.leadDeg) * Math.PI) / 180.0);
+      return Math.max(d, d + 0.5 * flare);
+    }
+    return d;
+  }
+
+  function engagementAngleRadJs(dEffMm, wocMm) {
+    if (dEffMm <= 1e-9 || wocMm <= 0.0) return 0.0;
+    if (wocMm >= dEffMm) return Math.PI;
+    return Math.acos(clampNumJs(1.0 - (2.0 * wocMm) / dEffMm, -1.0, 1.0));
+  }
+
+  function radialThinningFactorJs(dEffMm, wocMm) {
+    if (dEffMm <= 1e-9 || wocMm <= 0.0 || 2.0 * wocMm >= dEffMm) return 1.0;
+    const term = 1.0 - (2.0 * wocMm) / dEffMm;
+    const sinPhi = Math.sqrt(Math.max(1e-9, 1.0 - term * term));
+    return clampNumJs(1.0 / sinPhi, 1.0, 3.0);
+  }
+
+  function axialThinningFactorJs(cutter, docMm, entityType, leadAngleDeg) {
+    const tp = toolTypeParamsJs(entityType, leadAngleDeg);
+    if (tp.norm === "corner_rounding") return 1.0;
+    const d = Math.max(0.05, Number(cutter.diameter_mm || 5.0));
+    const z = Math.max(1e-6, Number(docMm || 0.0));
+    const r = tp.norm === "ball_nose" ? 0.5 * d : clampNumJs(Number(cutter.corner_radius_mm || 0.0), 0.0, 0.5 * d);
+    if (r > 1e-6 && z < r) {
+      const term = 1.0 - z / r;
+      const sinK = Math.sqrt(Math.max(1e-9, 1.0 - term * term));
+      return clampNumJs(1.0 / sinK, 1.0, 5.0);
+    }
+    if (tp.leadDeg > 5.0 && tp.leadDeg < 89.5) {
+      const sinL = Math.sin((tp.leadDeg * Math.PI) / 180.0);
+      return clampNumJs(1.0 / Math.max(0.15, sinL), 1.0, 5.0);
+    }
+    return 1.0;
+  }
+
+  function circleCompFactorJs(toolDiaMm, arcDiaMm, isExternal) {
+    if (arcDiaMm === undefined || arcDiaMm === null || !(arcDiaMm > 0.0)) return 1.0;
+    if (isExternal) return clampNumJs(1.0 + toolDiaMm / arcDiaMm, 1.0, 2.5);
+    if (arcDiaMm <= toolDiaMm) return 0.1;
+    return clampNumJs(1.0 - toolDiaMm / arcDiaMm, 0.1, 1.0);
+  }
+
+  function minimumChipThicknessMmJs(toolMaterialId, stockMaterialId) {
+    const sub = TOOL_SUBSTRATE_PHYSICS_JS[toolMaterialId] || TOOL_SUBSTRATE_PHYSICS_JS.carbide_coated;
+    const mat = KIENZLE_MATERIAL_PARAMS[stockMaterialId] || KIENZLE_MATERIAL_PARAMS.al_6061_t6;
+    const wh = mat.work_hardening ? 1.35 : 1.0;
+    return clampNumJs(0.25 * sub.edge_radius_mm * wh, 0.002, 0.030);
+  }
+
+  function baselineVcMPerMinJs(mat, toolMaterialId, entityType, coolant) {
+    const sub = TOOL_SUBSTRATE_PHYSICS_JS[toolMaterialId] || TOOL_SUBSTRATE_PHYSICS_JS.carbide_coated;
+    const tp = toolTypeParamsJs(entityType);
+    const baseVc = sub.is_carbide ? mat.base_vc_carbide : mat.base_vc_hss;
+    const coatMult = !sub.is_coated ? 1.0 : (["P", "K", "H"].includes(mat.iso_group) ? 1.35 : ["M", "S"].includes(mat.iso_group) ? 1.25 : mat.iso_group === "N" ? 1.20 : 1.15);
+    const c = String(coolant || "flood").toLowerCase();
+    let coolMult = 1.0;
+    if (mat.iso_group === "H" && sub.is_carbide && (c === "flood" || c === "through_spindle")) coolMult = 0.85;
+    else if (c === "dry") coolMult = mat.iso_group === "N" ? 0.85 : ["M", "S"].includes(mat.iso_group) ? 0.78 : 0.95;
+    else if (c === "air_blast") coolMult = ["H", "K", "O"].includes(mat.iso_group) ? 1.05 : mat.iso_group === "N" ? 0.98 : ["M", "S"].includes(mat.iso_group) ? 0.85 : 1.02;
+    else coolMult = ["M", "S"].includes(mat.iso_group) ? 1.15 : mat.iso_group === "N" ? 1.12 : mat.iso_group === "P" ? 1.05 : 1.0;
+    return baseVc * tp.speedMult * sub.speed_factor * coatMult * coolMult;
+  }
+
+  function baselineFzMmJs(mat, toolMaterialId, cutter, entityType) {
+    const sub = TOOL_SUBSTRATE_PHYSICS_JS[toolMaterialId] || TOOL_SUBSTRATE_PHYSICS_JS.carbide_coated;
+    const tp = toolTypeParamsJs(entityType);
+    const baseRef = sub.is_carbide ? mat.base_fz_carbide_ref : mat.base_fz_hss_ref;
+    const d = Math.max(0.4, Number(cutter.diameter_mm || 5.0));
+    const diaScale = clampNumJs(Math.pow(d / 12.7, 0.78), 0.06, 2.4);
+    const helixRad = (clampNumJs(Number(cutter.helix_deg ?? 35.0), 0.0, 55.0) * Math.PI) / 180.0;
+    const helixFac = 1.0 + 0.35 * (Math.sin(helixRad) - Math.sin((30.0 * Math.PI) / 180.0));
+    return baseRef * diaScale * helixFac * tp.feedMult * sub.feed_factor;
+  }
+
+  function evaluateKienzleMillingJs(mat, cutter, rpm, fzMm, docMm, wocMm, opts) {
+    const o = opts || {};
+    const entityType = o.entityType || cutter.entity_type || "flat end mill";
+    const circleFactor = Number(o.circleFactor ?? 1.0);
+    const highRes = Boolean(o.highRes);
+    const d = Math.max(0.1, Number(cutter.diameter_mm || 5.0));
+    const flutes = Math.max(1, Math.round(Number(cutter.flutes || 3)));
+    const ap = Math.max(0.0, Number(docMm || 0.0));
+    const ae = Math.max(0.0, Number(wocMm || 0.0));
+    const fzEdge = Math.max(0.0, Number(fzMm || 0.0) / Math.max(0.1, circleFactor));
+
+    const dEff = effectiveDiameterMmJs(cutter, ap, entityType);
+    const radThin = radialThinningFactorJs(dEff, ae);
+    const axThin = axialThinningFactorJs(cutter, ap, entityType);
+    const denomChip = Math.max(1e-9, radThin * axThin * Math.max(0.1, circleFactor));
+    const hMax = Math.max(0.0, Number(fzMm || 0.0) / denomChip);
+    const phi = engagementAngleRadJs(dEff, ae);
+    const hAvg = phi > 1e-9 && dEff > 1e-9 ? Math.max(0.0, (fzEdge * (2.0 * ae) / (dEff * phi)) / Math.max(1.0, axThin)) : 0.0;
+    const refKc = mat.kc11 * Math.pow(Math.max(0.01, hAvg), -mat.mc) * 1.20;
+
+    if (ap <= 1e-6 || ae <= 1e-6 || fzEdge <= 1e-6 || rpm <= 0.0) {
+      return {
+        peakResultantForceN: 0.0, peakRadialXyForceN: 0.0, peakAxialForceN: 0.0,
+        peakTorqueNm: 0.0, avgTorqueNm: 0.0, avgPowerKw: 0.0,
+        specificCuttingForceMpa: refKc, avgChipThicknessMm: hAvg, maxChipThicknessMm: hMax,
+      };
+    }
+
+    const TWO_PI = 2.0 * Math.PI;
+    const tp = toolTypeParamsJs(entityType);
+    const nSlices = highRes ? 16 : 6;
+    const nAngles = highRes ? Math.max(60, Math.round(360 / flutes)) : 20;
+    const dz = ap / nSlices;
+    const rNom = 0.5 * d;
+    const rc = tp.norm === "ball_nose" ? rNom : clampNumJs(Number(cutter.corner_radius_mm || 0.0), 0.0, rNom);
+    const helixRad = (clampNumJs(Number(cutter.helix_deg ?? 35.0), 0.0, 60.0) * Math.PI) / 180.0;
+    const leadRad = (clampNumJs(tp.leadDeg, 5.0, 90.0) * Math.PI) / 180.0;
+    const tanHelix = Math.tan(helixRad);
+    const tanFlare = Math.tan((clampNumJs(90.0 - tp.leadDeg, 0.0, 85.0) * Math.PI) / 180.0);
+
+    const slices = [];
+    for (let m = 0; m < nSlices; m++) {
+      const zm = (m + 0.5) * dz;
+      let rm, sinK;
+      if (tp.norm === "corner_rounding" && rc > 1e-6) {
+        const zc = Math.min(zm, rc);
+        const th = Math.asin(clampNumJs(zc / rc, 0.0, 1.0));
+        rm = rNom + rc * (1.0 - Math.cos(th));
+        sinK = Math.max(0.20, Math.cos(th));
+      } else if (tp.norm === "chamfer_mill") {
+        rm = rNom + zm * tanFlare;
+        sinK = Math.max(0.15, Math.sin(leadRad));
+      } else if (rc > 1e-6 && zm < rc) {
+        const coreR = Math.max(0.0, rNom - rc);
+        const chordHalf = Math.sqrt(Math.max(0.0, 2.0 * rc * zm - zm * zm));
+        rm = coreR + chordHalf;
+        sinK = clampNumJs(chordHalf / rc, 0.15, 1.0);
+      } else if (tp.norm === "face_mill" && tp.leadDeg < 89.0) {
+        rm = rNom + Math.max(0.0, zm - rc) * tanFlare;
+        sinK = Math.max(0.20, Math.sin(leadRad));
+      } else {
+        rm = rNom;
+        sinK = 1.0;
+      }
+      if (rm <= 1e-4) continue;
+      const wm = Math.min(ae, 2.0 * rm);
+      const phiM = Math.acos(clampNumJs(1.0 - wm / rm, -1.0, 1.0));
+      if (phiM <= 1e-6) continue;
+      const lag = (((zm * tanHelix) / rm) % TWO_PI + TWO_PI) % TWO_PI;
+      slices.push([rm, phiM, lag, sinK, dz / sinK]);
+    }
+
+    if (slices.length === 0) {
+      return {
+        peakResultantForceN: 0.0, peakRadialXyForceN: 0.0, peakAxialForceN: 0.0,
+        peakTorqueNm: 0.0, avgTorqueNm: 0.0, avgPowerKw: 0.0,
+        specificCuttingForceMpa: refKc, avgChipThicknessMm: hAvg, maxChipThicknessMm: hMax,
+      };
+    }
+
+    const toothStep = TWO_PI / flutes;
+    const dTheta = toothStep / nAngles;
+    let maxXy2 = 0.0, maxRes2 = 0.0, maxFzAbs = 0.0, maxT = 0.0, sumT = 0.0;
+
+    for (let k = 0; k < nAngles; k++) {
+      const thetaK = k * dTheta;
+      let fx = 0.0, fy = 0.0, fzSum = 0.0, tSum = 0.0;
+      for (let j = 0; j < flutes; j++) {
+        const fluteBase = thetaK + j * toothStep;
+        for (let m = 0; m < slices.length; m++) {
+          const sl = slices[m];
+          const alpha = (((fluteBase - sl[2]) % TWO_PI) + TWO_PI) % TWO_PI;
+          if (alpha > sl[1] || alpha <= 0.0) continue;
+          const sinA = Math.sin(alpha);
+          if (sinA <= 0.0) continue;
+          const cosA = Math.cos(alpha);
+          const hLoc = fzEdge * sinA * sl[3];
+          const kc = mat.kc11 * Math.pow(Math.max(0.004, hLoc), -mat.mc) * 1.20;
+          const db = sl[4];
+          const dFt = kc * hLoc * db + mat.ke_edge * db;
+          const dFr = kc * mat.kr_ratio * hLoc * db + 0.5 * mat.ke_edge * db;
+          const dFa = kc * mat.ka_ratio * hLoc * db;
+          fx += -dFt * cosA - dFr * sinA;
+          fy += dFt * sinA - dFr * cosA;
+          fzSum += dFa;
+          tSum += dFt * sl[0] * 0.001;
+        }
+      }
+      const xy2 = fx * fx + fy * fy;
+      const res2 = xy2 + fzSum * fzSum;
+      if (xy2 > maxXy2) maxXy2 = xy2;
+      if (res2 > maxRes2) maxRes2 = res2;
+      if (Math.abs(fzSum) > maxFzAbs) maxFzAbs = Math.abs(fzSum);
+      if (tSum > maxT) maxT = tSum;
+      sumT += tSum;
+    }
+
+    const avgT = sumT / nAngles;
+    const avgPowerKw = (avgT * TWO_PI * rpm) / 60000.0;
+    return {
+      peakResultantForceN: Math.sqrt(maxRes2),
+      peakRadialXyForceN: Math.sqrt(maxXy2),
+      peakAxialForceN: maxFzAbs,
+      peakTorqueNm: maxT,
+      avgTorqueNm: avgT,
+      avgPowerKw,
+      specificCuttingForceMpa: refKc,
+      avgChipThicknessMm: hAvg,
+      maxChipThicknessMm: hMax,
+    };
+  }
+
+  function evaluateToolMechanicsMillingJs(cutter, toolMaterialId, machine, docMm, radialForceN, opts) {
+    const o = opts || {};
+    const sub = TOOL_SUBSTRATE_PHYSICS_JS[toolMaterialId] || TOOL_SUBSTRATE_PHYSICS_JS.carbide_coated;
+    const d = Math.max(0.1, Number(cutter.diameter_mm || 5.0));
+    const dSh = Math.max(0.1, Number(cutter.shank_diameter_mm || d));
+    const lTotal = Math.max(d, Number(cutter.stickout_mm || 14.0));
+    const lf = clampNumJs(Number(cutter.flute_length_mm || 12.0), 0.1, lTotal);
+    const ls = lf;
+    const lc = Math.max(0.0, lTotal - ls);
+    const ap = clampNumJs(Number(docMm || 1.0), 1e-4, lf);
+    const e = sub.modulus_mpa;
+    const flutes = Math.max(1, Math.round(Number(cutter.flutes || 3)));
+    const coreRatio = clampNumJs(0.52 + 0.045 * flutes, 0.55, 0.78);
+    const iFlute = (Math.PI * Math.pow(coreRatio * d, 4)) / 64.0;
+    const iShank = (Math.PI * Math.pow(dSh, 4)) / 64.0;
+    const f = Math.max(0.0, Number(radialForceN || 0.0));
+    let deltaMm = 0.0;
+    if (f > 0.0) {
+      const rem = lf - ap;
+      const dFl = (f / ap) * (3.0 * Math.pow(lf, 4) - 4.0 * Math.pow(rem, 3) * lf + Math.pow(rem, 4)) / (24.0 * e * iFlute);
+      const dShank = (f * Math.pow(lc, 3)) / (3.0 * e * iShank) + (f * ls * lc * lc) / (2.0 * e * iShank) + (f * lc * lc * ls) / (2.0 * e * iShank) + (f * ls * ls * lc) / (e * iShank);
+      deltaMm = dFl + dShank;
+    }
+    const shaftLim = (dVal) => ((Math.PI / 16.0) * sub.torsional_allowable_mpa * Math.pow(Math.max(0.1, dVal), 3)) / 1000.0;
+    const toolMaxTorqueNm = (Math.min(shaftLim(dSh), shaftLim(d), shaftLim(coreRatio * d)) / 2.5) * (Number(cutter.max_torque_pct ?? 100.0) / 100.0);
+    const rigidity = Number(machine.rigidity_factor ?? 0.85);
+    let maxAllowMm = clampNumJs(0.008 * Math.min(d, dSh) + 0.0005 * lTotal, 0.008, 0.12) * (0.6 + 0.4 * rigidity) * (Number(cutter.max_deflection_pct ?? 100.0) / 100.0);
+    if (o.strategy === "finishing" || o.goal === "surface_finish") {
+      maxAllowMm = Math.min(0.025, 0.65 * maxAllowMm);
+    }
+    const ldRatio = lTotal / Math.min(d, dSh);
+    const stiffScale = Math.sqrt(e / 600000.0);
+    const criticalRpm = clampNumJs((2.4e6 * Math.min(d, dSh) * stiffScale) / (lTotal * lTotal), 3000.0, 120000.0);
+    return { deflectionMm: deltaMm, maxAllowableDeflectionMm: maxAllowMm, toolMaxTorqueNm, criticalRpm, ldRatio };
+  }
+
+  function evaluateMillingPointJs(params) {
+    const p = params || {};
+    const stockId = String(p.stock_material_id || "al_6061_t6");
+    const toolMatId = String(p.tool_material_id || "carbide_coated");
+    const mat = KIENZLE_MATERIAL_PARAMS[stockId] || KIENZLE_MATERIAL_PARAMS.al_6061_t6;
+    const cutter = p.cutter || { diameter_mm: 5.0, flutes: 3, flute_length_mm: 12.0, stickout_mm: 14.0, shank_diameter_mm: 5.0, corner_radius_mm: 0.0, helix_deg: 35.0, max_rpm: 24000.0, entity_type: "flat end mill" };
+    const machine = p.machine || DEFAULT_MACHINE_PRESETS[0];
+    const entityType = String(p.entity_type || cutter.entity_type || "flat end mill");
+    const strategy = String(p.strategy || "adaptive_hsm");
+    const goal = String(p.goal || "balanced");
+    const coolant = String(p.coolant || "flood");
+    const highRes = Boolean(p.high_res);
+    const checkRubbing = p.check_rubbing !== false;
+
+    const docC = clampNumJs(Number(p.doc_mm ?? 3.0), 0.01, Math.max(0.1, Number(cutter.flute_length_mm || 12.0)));
+    const dEff = effectiveDiameterMmJs(cutter, docC, entityType);
+    const wocC = clampNumJs(Number(p.woc_mm ?? 1.5), 0.01, Math.max(0.01, dEff));
+    const rpm = Number(p.rpm || 5000.0);
+    const fzMm = Number(p.fz_mm || 0.03);
+    const cCirc = circleCompFactorJs(Number(cutter.diameter_mm || 5.0), p.arc_dia_mm, Boolean(p.is_external_arc));
+
+    const ftp = evaluateKienzleMillingJs(mat, cutter, rpm, fzMm, docC, wocC, { entityType, circleFactor: cCirc, highRes });
+    const mech = evaluateToolMechanicsMillingJs(cutter, toolMatId, machine, docC, ftp.peakRadialXyForceN, { strategy, goal });
+
+    const flutes = Math.max(1, Math.round(Number(cutter.flutes || 3)));
+    const feedMmMin = rpm * flutes * fzMm;
+    const feedMmS = feedMmMin / 60.0;
+    const vc = (Math.PI * dEff * rpm) / 1000.0;
+    const areaMm2 = docC * Math.min(wocC, dEff);
+    const mrrMm3S = areaMm2 * feedMmS;
+    const mrrCm3Min = (areaMm2 * feedMmMin) / 1000.0;
+    const phiRad = engagementAngleRadJs(dEff, wocC);
+
+    const derate = clampNumJs(Number(machine.safety_derating_pct ?? 85.0) / 100.0, 0.1, 1.0);
+    const availPower = availableSpindlePowerKwJs(machine, rpm);
+    const availTorque = availableSpindleTorqueNmJs(machine, rpm);
+    const availForce = Number(machine.max_cutting_force_n ?? 1200.0) * derate;
+    const minChip = minimumChipThicknessMmJs(toolMatId, stockId);
+    const baseFz = baselineFzMmJs(mat, toolMatId, cutter, entityType);
+    const maxSafeChip = baseFz * 1.85;
+    const baseVc = baselineVcMPerMinJs(mat, toolMatId, entityType, coolant);
+    const hsmBoost = strategy !== "full_slot" && phiRad > 0 && phiRad < 0.5 * Math.PI ? clampNumJs(Math.sqrt(Math.PI / Math.max(0.18, phiRad)), 1.0, 2.2) : 1.0;
+    const vcGoalFac = goal === "surface_finish" ? 1.05 : goal === "gentle" ? 0.85 : goal === "max_mrr" ? 1.18 : 1.0;
+    const maxSafeVc = baseVc * hsmBoost * vcGoalFac * 1.15;
+
+    const tp = toolTypeParamsJs(entityType);
+    const noseR = tp.norm === "ball_nose" ? 0.5 * Number(cutter.diameter_mm || 5.0) : Math.max(0.2, Number(cutter.corner_radius_mm || 0.0) > 0 ? Number(cutter.corner_radius_mm) : 0.15 * Number(cutter.diameter_mm || 5.0));
+    const raUm = clampNumJs(((fzMm * fzMm) / (31.2 * Math.max(0.05, noseR))) * 1000.0, 0.05, 50.0);
+
+    const constraints = [];
+    const addUp = (lbl, act, lim) => {
+      const safeL = lim <= 1e-9 ? 1e-9 : lim;
+      const util = (act / safeL) * 100.0;
+      const viol = lim <= 1e-9 ? act > 0.0 : act > lim * 1.0001;
+      constraints.push([lbl, util, viol]);
+      return util;
+    };
+    const rpmCeil = Math.min(Number(machine.max_rpm ?? 5000.0), Number(cutter.max_rpm ?? 24000.0), mech.criticalRpm);
+    addUp("Spindle / Tool Max RPM", rpm, rpmCeil);
+    if (rpm < Number(machine.min_rpm ?? 100.0) - 1e-3) {
+      constraints.push(["Spindle Min RPM", (Number(machine.min_rpm ?? 100.0) / Math.max(1e-6, rpm)) * 100.0, true]);
+    }
+    addUp("Machine Max Feed", feedMmS, Number(machine.max_feed_mm_s ?? 50.0));
+    addUp("Thermal Speed Ceiling", vc, maxSafeVc);
+    const powerUtil = availPower <= 1e-9 ? (constraints.push(["Spindle Power Curve", 999.0, true]), 999.0) : addUp("Spindle Power", ftp.avgPowerKw, availPower);
+    const torqueUtil = addUp("Spindle Torque", ftp.peakTorqueNm, availTorque);
+    const forceUtil = addUp("Cutting Force", ftp.peakResultantForceN, availForce);
+    const deflUtil = addUp("Tool Deflection", mech.deflectionMm, mech.maxAllowableDeflectionMm);
+    const toolTorqueUtil = addUp("Tool Torque", ftp.peakTorqueNm, mech.toolMaxTorqueNm);
+    addUp("Max Chip Load (Gullet)", ftp.maxChipThicknessMm, maxSafeChip);
+    if (checkRubbing && minChip > 0.0) {
+      const isRub = ftp.maxChipThicknessMm < minChip * 0.999;
+      constraints.push(["Min Chip Thickness (No Rubbing)", (minChip / Math.max(1e-9, ftp.maxChipThicknessMm)) * 100.0, isRub]);
+    }
+    if (p.target_ra_um && Number(p.target_ra_um) > 0.0) {
+      addUp("Surface Roughness (Ra)", raUm, Number(p.target_ra_um));
+    }
+
+    const violated = constraints.filter((c) => c[2]).sort((a, b) => b[1] - a[1]);
+    const isFeasible = violated.length === 0;
+    const sortedAll = constraints.slice().sort((a, b) => b[1] - a[1]);
+    const bindingConstraint = violated.length > 0 ? violated[0][0] : (sortedAll[0] ? sortedAll[0][0] : "Optimal Chipload");
+    const maxViolationPct = violated.length > 0 ? violated[0][1] : 0.0;
+
+    // Extended Taylor life
+    const dutyFac = phiRad > 0.05 ? clampNumJs((0.5 * Math.PI) / phiRad, 0.75, 2.6) : 2.6;
+    const taylorN = clampNumJs(mat.taylor_n, 0.12, 0.50);
+    const speedTerm = Math.pow(baseVc / Math.max(1e-6, vc), 1.0 / taylorN);
+    const chipTerm = clampNumJs(Math.pow(baseFz / Math.max(1e-4, ftp.maxChipThicknessMm), 0.38), 0.45, 2.2);
+    const docTerm = Math.pow(clampNumJs(docC / Math.max(0.5, Number(cutter.diameter_mm || 5.0)), 0.2, 3.0), -0.15);
+    const toolLifeMin = clampNumJs(mat.taylor_ref_life_min * dutyFac * speedTerm * chipTerm * docTerm, 0.5, 999.0);
+
+    return {
+      is_feasible: isFeasible,
+      rpm,
+      vc_m_min: vc,
+      feed_mm_s: feedMmS,
+      feed_mm_min: feedMmMin,
+      fz_mm: fzMm,
+      doc_mm: docC,
+      woc_mm: wocC,
+      max_chip_thickness_mm: ftp.maxChipThicknessMm,
+      avg_chip_thickness_mm: ftp.avgChipThicknessMm,
+      min_chip_thickness_mm: minChip,
+      max_safe_chip_mm: maxSafeChip,
+      mrr_mm3_s: mrrMm3S,
+      mrr_cm3_min: mrrCm3Min,
+      power_kw: ftp.avgPowerKw,
+      available_power_kw: availPower,
+      power_utilization_pct: powerUtil,
+      torque_nm: ftp.peakTorqueNm,
+      available_torque_nm: availTorque,
+      spindle_torque_utilization_pct: torqueUtil,
+      tool_max_torque_nm: mech.toolMaxTorqueNm,
+      tool_torque_utilization_pct: toolTorqueUtil,
+      peak_force_n: ftp.peakResultantForceN,
+      available_force_n: availForce,
+      force_utilization_pct: forceUtil,
+      deflection_mm: mech.deflectionMm,
+      max_deflection_mm: mech.maxAllowableDeflectionMm,
+      deflection_utilization_pct: deflUtil,
+      specific_cutting_force_mpa: ftp.specificCuttingForceMpa,
+      tool_life_min: toolLifeMin,
+      estimated_ra_um: raUm,
+      chatter_risk: mech.ldRatio >= 6.0 ? "High" : mech.ldRatio >= 4.0 ? "Moderate" : "Low",
+      ld_ratio: mech.ldRatio,
+      critical_rpm: mech.criticalRpm,
+      binding_constraint: bindingConstraint,
+      max_violation_pct: maxViolationPct,
+    };
+  }
+
+  function scoreMechanisticSolutionJs(sol, goal) {
+    const mrr = Math.max(1e-6, sol.mrr_cm3_min);
+    const life = clampNumJs(sol.tool_life_min, 0.5, 240.0);
+    if (goal === "max_mrr") return mrr + 1e-4 * life;
+    if (goal === "gentle") return mrr * Math.pow(life / 45.0, 0.72) * (1.15 - 0.35 * clampNumJs(sol.deflection_utilization_pct / 100.0, 0.0, 1.0));
+    if (goal === "surface_finish") return (1.0 / Math.max(0.15, sol.estimated_ra_um)) * (1.0 / Math.max(0.002, sol.deflection_mm + 0.002)) * Math.pow(mrr, 0.22);
+    return mrr * Math.pow(life / 45.0, 0.38);
+  }
+
+  function solveFixedCutMillingJs(params) {
+    const p = params || {};
+    const stockId = String(p.stock_material_id || "al_6061_t6");
+    const toolMatId = String(p.tool_material_id || "carbide_coated");
+    const mat = KIENZLE_MATERIAL_PARAMS[stockId] || KIENZLE_MATERIAL_PARAMS.al_6061_t6;
+    const cutter = p.cutter || {};
+    const machine = p.machine || DEFAULT_MACHINE_PRESETS[0];
+    const entityType = String(p.entity_type || cutter.entity_type || "flat end mill");
+    const strategy = String(p.strategy || "adaptive_hsm");
+    const goal = String(p.goal || "balanced");
+    const docMm = Number(p.doc_mm ?? 3.0);
+    const wocMm = Number(p.woc_mm ?? 1.5);
+    const dEff = effectiveDiameterMmJs(cutter, docMm, entityType);
+    const mechBase = evaluateToolMechanicsMillingJs(cutter, toolMatId, machine, docMm, 0.0, { strategy, goal });
+    const baseVc = baselineVcMPerMinJs(mat, toolMatId, entityType, "flood");
+    const phi = engagementAngleRadJs(dEff, wocMm);
+    const hsmB = strategy !== "full_slot" && phi > 0 && phi < 0.5 * Math.PI ? clampNumJs(Math.sqrt(Math.PI / Math.max(0.18, phi)), 1.0, 2.2) : 1.0;
+    const gFac = goal === "surface_finish" ? 1.05 : goal === "gentle" ? 0.85 : goal === "max_mrr" ? 1.18 : 1.0;
+    const targetVc = baseVc * hsmB * gFac;
+
+    let rpms;
+    if (p.locked_rpm && Number(p.locked_rpm) > 0) {
+      rpms = [clampNumJs(Number(p.locked_rpm), 1.0, 200000.0)];
+    } else {
+      const minR = Math.max(1.0, Number(machine.min_rpm ?? 100.0));
+      const upper = Math.max(minR, Math.min(Number(machine.max_rpm ?? 5000.0), Number(cutter.max_rpm ?? 24000.0), mechBase.criticalRpm));
+      const tgtR = clampNumJs((1000.0 * targetVc) / (Math.PI * Math.max(1e-6, dEff)), minR, upper);
+      const setR = new Set([minR, upper, tgtR]);
+      for (const pt of (machine.power_curve || [])) {
+        if (pt[0] >= minR && pt[0] <= upper) setR.add(Number(pt[0]));
+      }
+      for (let i = 0; i <= 12; i++) setR.add(minR + (i / 12) * (upper - minR));
+      rpms = Array.from(setR).sort((a, b) => a - b);
+    }
+
+    const baseFz = baselineFzMmJs(mat, toolMatId, cutter, entityType);
+    const radAll = radialThinningFactorJs(dEff, wocMm);
+    const axAll = axialThinningFactorJs(cutter, docMm, entityType);
+    const cCirc = circleCompFactorJs(Number(cutter.diameter_mm || 5.0), p.arc_dia_mm, Boolean(p.is_external_arc));
+    const slotPen = wocMm >= dEff * 0.85 ? 0.82 : 1.0;
+    const nomGoalSc = goal === "surface_finish" ? 0.72 : goal === "gentle" ? 0.85 : goal === "max_mrr" ? 1.20 : 1.0;
+    const nomFz = baseFz * radAll * axAll * cCirc * slotPen * nomGoalSc;
+    const minChip = minimumChipThicknessMmJs(toolMatId, stockId);
+    const fzFloor = Math.max(1e-4, minChip * radAll * axAll * cCirc * 1.02);
+    const goalMult = goal === "surface_finish" ? 0.85 : goal === "gentle" ? 0.90 : goal === "max_mrr" ? 1.55 : 1.15;
+    const flutes = Math.max(1, Math.round(Number(cutter.flutes || 3)));
+    const maxFeedMmMin = Number(machine.max_feed_mm_s ?? 50.0) * 60.0;
+    const targetRa = strategy === "finishing" || goal === "surface_finish" ? 1.6 : null;
+
+    let bestFeasible = null, bestScore = -Infinity, leastViolated = null, lowestViol = Infinity;
+    for (const rpm of rpms) {
+      const fzCeil = clampNumJs(Math.min(nomFz * goalMult, maxFeedMmMin / (rpm * flutes)), 1e-4, 2.0);
+      const evalArgs = (fzV, hr) => evaluateMillingPointJs(Object.assign({}, p, { rpm, fz_mm: fzV, target_ra_um: targetRa, high_res: hr }));
+      const loProbe = evalArgs(fzFloor, false);
+      if (!loProbe.is_feasible) {
+        if (loProbe.max_violation_pct < lowestViol) {
+          lowestViol = loProbe.max_violation_pct;
+          leastViolated = loProbe;
+        }
+        continue;
+      }
+      let lo = fzFloor, hi = Math.max(lo, fzCeil), bestAtRpm = loProbe;
+      const hiProbe = evalArgs(hi, false);
+      if (hiProbe.is_feasible) bestAtRpm = hiProbe;
+      else {
+        for (let it = 0; it < 12; it++) {
+          const mid = 0.5 * (lo + hi);
+          const mSol = evalArgs(mid, false);
+          if (mSol.is_feasible) { lo = mid; bestAtRpm = mSol; } else hi = mid;
+        }
+      }
+      let chosenRpm = bestAtRpm, rpmSc = scoreMechanisticSolutionJs(bestAtRpm, goal);
+      if (goal !== "max_mrr" && bestAtRpm.fz_mm > lo * 1.1) {
+        for (const frac of [0.25, 0.55, 0.80]) {
+          const cSol = evalArgs(lo + frac * (bestAtRpm.fz_mm - lo), false);
+          if (cSol.is_feasible) {
+            const sc = scoreMechanisticSolutionJs(cSol, goal);
+            if (sc > rpmSc) { rpmSc = sc; chosenRpm = cSol; }
+          }
+        }
+      }
+      if (rpmSc > bestScore) { bestScore = rpmSc; bestFeasible = chosenRpm; }
+    }
+    const winner = bestFeasible || leastViolated;
+    if (p.high_res_final === false) return winner;
+    const hiSol = evaluateMillingPointJs(Object.assign({}, p, { rpm: winner.rpm, fz_mm: winner.fz_mm, target_ra_um: targetRa, high_res: true }));
+    if (winner.is_feasible && !hiSol.is_feasible) {
+      let lo = fzFloor, hi = winner.fz_mm;
+      const loHi = evaluateMillingPointJs(Object.assign({}, p, { rpm: winner.rpm, fz_mm: lo, target_ra_um: targetRa, high_res: true }));
+      if (loHi.is_feasible) {
+        let pol = loHi;
+        for (let it = 0; it < 8; it++) {
+          const mid = 0.5 * (lo + hi);
+          const mSol = evaluateMillingPointJs(Object.assign({}, p, { rpm: winner.rpm, fz_mm: mid, target_ra_um: targetRa, high_res: true }));
+          if (mSol.is_feasible) { lo = mid; pol = mSol; } else hi = mid;
+        }
+        return pol;
+      }
+    }
+    return hiSol;
+  }
+
+  function solveSegmentFeedEnvelopeJs(params) {
+    const p = params || {};
+    const stockId = String(p.stock_material_id || "al_6061_t6");
+    const toolMatId = String(p.tool_material_id || "carbide_coated");
+    const mat = KIENZLE_MATERIAL_PARAMS[stockId] || KIENZLE_MATERIAL_PARAMS.al_6061_t6;
+    const cutter = p.cutter || {};
+    const machine = p.machine || DEFAULT_MACHINE_PRESETS[0];
+    const entityType = String(p.entity_type || cutter.entity_type || "flat end mill");
+    const strategy = String(p.strategy || "adaptive_hsm");
+    const goal = String(p.goal || "balanced");
+    const docC = clampNumJs(Number(p.doc_mm ?? 3.0), 0.05, Math.max(0.1, Number(cutter.flute_length_mm || 12.0)));
+    const dEff = effectiveDiameterMmJs(cutter, docC, entityType);
+    const wocC = clampNumJs(Number(p.woc_mm ?? 1.5), 0.05, Math.max(0.05, dEff));
+    const rpm = clampNumJs(Number(p.spindle_rpm || 5000.0), Number(machine.min_rpm ?? 100.0), Math.min(Number(machine.max_rpm ?? 5000.0), Number(cutter.max_rpm ?? 24000.0)));
+    const flutes = Math.max(1, Math.round(Number(cutter.flutes || 3)));
+    const toothFreq = (rpm * flutes) / 60.0;
+
+    const radAll = radialThinningFactorJs(dEff, wocC);
+    const axAll = axialThinningFactorJs(cutter, docC, entityType);
+    const cCirc = circleCompFactorJs(Number(cutter.diameter_mm || 5.0), p.arc_dia_mm, Boolean(p.is_external_arc));
+    const minChip = minimumChipThicknessMmJs(toolMatId, stockId);
+    const baseFz = baselineFzMmJs(mat, toolMatId, cutter, entityType);
+    const maxSafeChip = baseFz * 1.85;
+    const fzFloor = Math.max(1e-4, minChip * radAll * axAll * cCirc * 1.02);
+    const slotPen = wocC >= dEff * 0.85 ? 0.82 : 1.0;
+    const nomGoalSc = goal === "surface_finish" ? 0.72 : goal === "gentle" ? 0.85 : goal === "max_mrr" ? 1.20 : 1.0;
+    const nomFz = baseFz * radAll * axAll * cCirc * slotPen * nomGoalSc;
+    const aggr = clampNumJs(Number(p.aggressiveness ?? 1.0), 0.4, 2.0);
+    const maxFeedS = Number(machine.max_feed_mm_s ?? 50.0);
+    const maxFeedFz = (maxFeedS * 60.0) / (rpm * flutes);
+    const fzUpperCap = Math.max(fzFloor, Math.min(maxFeedFz, Math.max(nomFz * Math.max(1.35, 1.55 * aggr), maxSafeChip * radAll * axAll * cCirc)));
+    const targetRa = strategy === "finishing" || goal === "surface_finish" ? 1.6 : null;
+
+    const evalAt = (fzV, chkRub, tRa) => evaluateMillingPointJs(Object.assign({}, p, { doc_mm: docC, woc_mm: wocC, rpm, fz_mm: fzV, check_rubbing: chkRub, target_ra_um: tRa, high_res: false }));
+    const loProbe = evalAt(fzFloor, true, targetRa);
+    if (loProbe.is_feasible) {
+      let lo = fzFloor, hi = fzUpperCap, bestMax = loProbe;
+      const hiProbe = evalAt(hi, true, targetRa);
+      if (hiProbe.is_feasible) bestMax = hiProbe;
+      else {
+        for (let it = 0; it < 12; it++) {
+          const mid = 0.5 * (lo + hi);
+          const mSol = evalAt(mid, true, targetRa);
+          if (mSol.is_feasible) { lo = mid; bestMax = mSol; } else hi = mid;
+        }
+      }
+      const vMin = clampNumJs(fzFloor * toothFreq, 0.05, maxFeedS);
+      const vMax = clampNumJs(bestMax.feed_mm_s, vMin, maxFeedS);
+      const fzGoal = clampNumJs(nomFz * (0.75 + 0.25 * aggr), fzFloor, bestMax.fz_mm);
+      let optSol = evalAt(fzGoal, true, targetRa);
+      if (!optSol.is_feasible) optSol = bestMax;
+      const vOpt = clampNumJs(optSol.feed_mm_s, vMin, vMax);
+      return {
+        v_min_mm_s: Number(vMin.toFixed(4)),
+        v_opt_mm_s: Number(vOpt.toFixed(4)),
+        v_max_mm_s: Number(vMax.toFixed(4)),
+        target_hex_mm: Number(Math.max(minChip, optSol.max_chip_thickness_mm).toFixed(6)),
+        min_hex_mm: Number(minChip.toFixed(6)),
+        max_hex_mm: Number(maxSafeChip.toFixed(6)),
+        is_feasible: true,
+        rubbing_forced: false,
+        binding_constraint: optSol.binding_constraint,
+        solution: optSol,
+      };
+    }
+
+    let loF = 0.0005, hiF = fzFloor, bestSafe = null;
+    for (let it = 0; it < 12; it++) {
+      const mid = 0.5 * (loF + hiF);
+      const mSol = evalAt(mid, false, null);
+      if (mSol.is_feasible) { loF = mid; bestSafe = mSol; } else hiF = mid;
+    }
+    if (!bestSafe) bestSafe = evalAt(0.0005, false, null);
+    const vSafe = clampNumJs(bestSafe.feed_mm_s, 0.05, maxFeedS);
+    return {
+      v_min_mm_s: Number((vSafe > 1.0 ? 0.5 * vSafe : vSafe).toFixed(4)),
+      v_opt_mm_s: Number(vSafe.toFixed(4)),
+      v_max_mm_s: Number(vSafe.toFixed(4)),
+      target_hex_mm: Number(Math.max(minChip, bestSafe.max_chip_thickness_mm).toFixed(6)),
+      min_hex_mm: Number(minChip.toFixed(6)),
+      max_hex_mm: Number(maxSafeChip.toFixed(6)),
+      is_feasible: bestSafe.is_feasible,
+      rubbing_forced: true,
+      binding_constraint: loProbe.binding_constraint,
+      solution: bestSafe,
+    };
+  }
+
   function evalArcPointAt(seg, alpha) {
     const arc = seg && seg.arc;
     const t = Math.max(0.0, Math.min(1.0, Number(alpha || 0)));
@@ -938,64 +1686,206 @@
     return Number(seg.tool_number || 0) >= 90;
   }
 
+  function extractSegArcDiameterMm(seg, cutterRadiusMm) {
+    if (!seg || seg.kind !== "arc" || !seg.arc) return null;
+    const rTool = Math.max(0.0, Number(cutterRadiusMm || seg.tool_radius_mm || 0.0));
+    let rCenter = 0.0;
+    if (Number.isFinite(Number(seg.arc.radius_mm)) && Number(seg.arc.radius_mm) > 0.05) {
+      rCenter = Number(seg.arc.radius_mm);
+    } else if (Array.isArray(seg.arc.center) && Array.isArray(seg.start)) {
+      rCenter = Math.hypot(Number(seg.start[0]) - Number(seg.arc.center[0]), Number(seg.start[1]) - Number(seg.arc.center[1]));
+    }
+    return rCenter > 0.05 ? 2.0 * (rCenter + rTool) : null;
+  }
+
+  function resolvePerOpSpecs(segs, caseData, settings, catalog) {
+    const toolsTable = (caseData && caseData.tools_table) || {};
+    const opsTable = (caseData && Array.isArray(caseData.operations_table) && caseData.operations_table) || [];
+    const primaryCutter = buildCutterSpecFromCase(caseData || {});
+    const nomDoc = Math.max(0.25, Number((caseData && caseData.nominal_doc_mm) || 3.0));
+    const nomWoc = Math.max(0.08, Number((caseData && caseData.nominal_woc_mm) || 1.75));
+    const machineCfg = Object.assign({}, DEFAULT_MACHINE_PRESETS[0], (settings && settings.machineConfig) || getActiveMachineEnvelope());
+    const stockId = String((settings && settings.stockMaterialId) || (caseData && caseData.stock_material_id) || "al_6061_t6");
+    const toolMatId = String((settings && settings.toolMaterialId) || "carbide_coated");
+    const aggr = clampNumJs(Number((settings && settings.aggressiveness) ?? 1.0), 0.4, 1.8);
+    const goalPref = String((settings && settings.optimizationGoal) || "auto");
+    const explicitGoal = ["max_mrr", "balanced", "gentle", "surface_finish"].includes(goalPref) ? goalPref : null;
+    const mat = KIENZLE_MATERIAL_PARAMS[stockId] || KIENZLE_MATERIAL_PARAMS.al_6061_t6;
+
+    const opMetaById = new Map();
+    const opMetaByIdx = new Map();
+    for (const row of opsTable) {
+      if (!row) continue;
+      if (row.op_id) opMetaById.set(String(row.op_id), row);
+      if (row.op_index !== undefined) opMetaByIdx.set(Number(row.op_index), row);
+    }
+
+    const obsMap = new Map();
+    for (const s of (segs || [])) {
+      const ok = resolveSegmentOpKey(s);
+      let obs = obsMap.get(ok);
+      if (!obs) {
+        obs = { toolNumber: Number(s.tool_number || 1), opIndex: s.op_index, opKind: s.op_kind || "", aps: [], aes: [] };
+        obsMap.set(ok, obs);
+      }
+      if (s.kind !== "rapid" && !isMetrologySegment(s) && s.engaged) {
+        if (Number(s.ap_mm || 0) > 0.05) obs.aps.push(Number(s.ap_mm));
+        if (Number(s.ae_mm || 0) > 0.05) obs.aes.push(Number(s.ae_mm));
+      }
+    }
+
+    const opSpecMap = new Map();
+    const envCache = new Map();
+    function getSpecForOp(opKey, fallbackToolNum, fallbackOpKind, fallbackOpIndex) {
+      const kStr = String(opKey || "op_default");
+      if (opSpecMap.has(kStr)) return opSpecMap.get(kStr);
+      const obs = obsMap.get(kStr);
+      const tNum = Number((obs && obs.toolNumber) || fallbackToolNum || 1);
+      const meta = opMetaById.get(kStr) || (fallbackOpIndex !== undefined ? opMetaByIdx.get(Number(fallbackOpIndex)) : null) || (obs && obs.opIndex !== undefined ? opMetaByIdx.get(Number(obs.opIndex)) : null) || null;
+      const tRec = toolsTable[String(tNum)] || toolsTable[tNum] || null;
+      const cutter = tRec ? buildCutterSpecFromToolRecord(tRec) : primaryCutter;
+      const isHole = isAxialHolemakingToolType(cutter.entity_type);
+      const opKind = String((meta && meta.op_kind) || (obs && obs.opKind) || fallbackOpKind || (caseData && caseData.family) || "milling");
+
+      if (isHole) {
+        const legRes = computeFeedsAndSpeeds({ stock_material_id: stockId, tool_material_id: toolMatId, cutter, machine: machineCfg, doc_mm: nomDoc, woc_mm: Math.min(nomWoc, cutter.diameter_mm), aggressiveness: aggr }, catalog);
+        const holeSpec = {
+          opKey: kStr, toolNumber: tNum, rec: tRec || (caseData && caseData.tool) || {}, cutter, isHole: true, opKind,
+          strategy: "drilling", goal: explicitGoal || "balanced",
+          docMm: nomDoc, wocMm: cutter.diameter_mm,
+          rpm: Number((meta && meta.spindle_rpm) || legRes.spindle_rpm || 2500),
+          nomFeedMmS: Number((meta && meta.base_feed_mm_s) || legRes.feed_mm_s || 4.0),
+          safeNativeFeedMmS: null,
+          targetHexMm: Number(legRes.chip_thickness_mm || 0.03),
+          targetSfm: Number(legRes.surface_speed_sfm || 150),
+          unconstrainedSfm: Number(legRes.surface_speed_sfm || 150),
+          sol: null,
+        };
+        opSpecMap.set(kStr, holeSpec);
+        return holeSpec;
+      }
+
+      let opDoc, opWoc;
+      if (meta && Number(meta.doc_mm || 0) > 0.05 && Number(meta.woc_mm || 0) > 0.05) {
+        opDoc = Number(meta.doc_mm);
+        opWoc = Number(meta.woc_mm);
+      } else if (obs && obs.aps.length > 0 && obs.aes.length > 0) {
+        const sortedAps = obs.aps.slice().sort((a, b) => a - b);
+        const sortedAes = obs.aes.slice().sort((a, b) => a - b);
+        opDoc = Math.max(0.25, percentileSorted(sortedAps, 0.75));
+        opWoc = Math.max(0.08, Math.min(cutter.diameter_mm, percentileSorted(sortedAes, 0.50)));
+      } else {
+        opDoc = Math.max(0.25, Math.min(nomDoc, 0.7 * cutter.diameter_mm));
+        opWoc = Math.max(0.08, Math.min(nomWoc, 0.38 * cutter.diameter_mm));
+      }
+
+      const sg = strategyAndGoalForOpKindJs(opKind, aggr, explicitGoal);
+      const strategy = String((meta && meta.strategy) || sg.strategy);
+      const goal = explicitGoal || String((meta && meta.goal) || sg.goal);
+      const sol = solveFixedCutMillingJs({
+        stock_material_id: stockId, tool_material_id: toolMatId, cutter, machine: machineCfg,
+        doc_mm: opDoc, woc_mm: opWoc, entity_type: cutter.entity_type, strategy, goal, high_res_final: false,
+      });
+      const envNom = solveSegmentFeedEnvelopeJs({
+        stock_material_id: stockId, tool_material_id: toolMatId, cutter, machine: machineCfg,
+        spindle_rpm: sol.rpm, doc_mm: opDoc, woc_mm: opWoc, entity_type: cutter.entity_type, strategy, goal, aggressiveness: aggr,
+      });
+
+      const dEff = effectiveDiameterMmJs(cutter, opDoc, cutter.entity_type);
+      const phi = engagementAngleRadJs(dEff, opWoc);
+      const baseVc = baselineVcMPerMinJs(mat, toolMatId, cutter.entity_type, "flood");
+      const hsmB = strategy !== "full_slot" && phi > 0 && phi < 0.5 * Math.PI ? clampNumJs(Math.sqrt(Math.PI / Math.max(0.18, phi)), 1.0, 2.2) : 1.0;
+      const gFac = goal === "surface_finish" ? 1.05 : goal === "gentle" ? 0.85 : goal === "max_mrr" ? 1.18 : 1.0;
+      const targetSfm = baseVc * hsmB * gFac * 3.280839895;
+
+      const entry = {
+        opKey: kStr, toolNumber: tNum, rec: tRec || (caseData && caseData.tool) || {}, cutter, isHole: false, opKind,
+        strategy, goal, docMm: opDoc, wocMm: opWoc,
+        rpm: sol.rpm,
+        nomFeedMmS: Math.min(Number(machineCfg.max_feed_mm_s || 50.0), Math.max(0.05, envNom.v_opt_mm_s)),
+        safeNativeFeedMmS: null,
+        targetHexMm: Math.max(0.004, envNom.target_hex_mm || sol.max_chip_thickness_mm),
+        targetSfm,
+        unconstrainedSfm: targetSfm,
+        sol,
+      };
+      opSpecMap.set(kStr, entry);
+      return entry;
+    }
+
+    function getStationEnv(opSpec, apMm, aeMm, arcDiaMm) {
+      const apVal = Math.max(0.05, Number(apMm || opSpec.docMm));
+      const aeVal = Math.max(0.05, Number(aeMm || opSpec.wocMm));
+      const arcVal = arcDiaMm && arcDiaMm > 0 ? Number(arcDiaMm) : null;
+      const ck = opSpec.opKey + "|" + apVal.toFixed(4) + "|" + aeVal.toFixed(4) + "|" + (arcVal ? arcVal.toFixed(3) : "0");
+      let env = envCache.get(ck);
+      if (!env) {
+        env = solveSegmentFeedEnvelopeJs({
+          stock_material_id: stockId, tool_material_id: toolMatId, cutter: opSpec.cutter, machine: machineCfg,
+          spindle_rpm: opSpec.rpm, doc_mm: apVal, woc_mm: aeVal,
+          entity_type: opSpec.cutter.entity_type, strategy: opSpec.strategy, goal: opSpec.goal,
+          aggressiveness: aggr, arc_dia_mm: arcVal, is_external_arc: false,
+        });
+        envCache.set(ck, env);
+      }
+      return env;
+    }
+
+    return { machineCfg, stockId, toolMatId, aggr, nomDoc, nomWoc, getSpecForOp, getStationEnv };
+  }
+
   // Re-evaluate a variant's segment speeds, durations, and chipload under current Fair / Optimal Chipload policy
   function evaluateVariantUnderPolicy(variant, caseData, settings, baseRes, catalog) {
+    if (!variant.metrics || typeof variant.metrics !== "object") {
+      variant.metrics = {};
+    }
     const origPlan = variant.origPlan || variant.plan;
     if (!variant.origPlan) {
       variant.origPlan = JSON.parse(JSON.stringify(variant.plan));
     }
     const srcSegs = variant.origPlan.segments || [];
-    const primaryCutter = buildCutterSpecFromCase(caseData);
-    const toolsTable = (caseData && caseData.tools_table) || null;
     const rapidSpeed = Number(caseData.rapid_mm_s || 120.0);
     const maxAccel = Number(caseData.max_accel_mm_s2 || 1500.0);
-    const nomDoc = Number(caseData.nominal_doc_mm || 3.0);
-    const nomWoc = Number(caseData.nominal_woc_mm || 1.75);
+    const nativeMode = String((settings && settings.nativeBaselineMode) || "safe_optimal");
+    const opCtx = resolvePerOpSpecs(srcSegs, caseData || {}, settings || {}, catalog);
+    const machMaxFeed = Math.max(5.0, Number(opCtx.machineCfg.max_feed_mm_s || 50.0));
 
-    // Precompute per-tool baseline feeds/speeds so multi-tool cases respect each tool's physical diameter & flutes
-    const toolBaselineCache = new Map();
-    function getToolBaseline(tNum) {
-      const key = Number(tNum || 1);
-      if (toolBaselineCache.has(key)) return toolBaselineCache.get(key);
-      const tRec = toolsTable && (toolsTable[String(key)] || toolsTable[key]);
-      if (!tRec) {
-        const fallback = {
-          cutter: primaryCutter,
-          res: baseRes,
-          isHole: false,
-          rec: (caseData && caseData.tool) || {},
-        };
-        toolBaselineCache.set(key, fallback);
-        return fallback;
+    // Precompute safe constant native feed per milling op (zero corner overload in safe_optimal mode)
+    const isNaive = variant.id === "nominal_cam";
+    const isRl = variant.id === "shac_chipload" || variant.id === "shac_policy";
+    const origMeanCut = Math.max(1.0, Number(origPlan.mean_cut_feed_mm_s || 10.0));
+
+    if (isNaive && nativeMode === "safe_optimal") {
+      const vmaxByOp = new Map();
+      for (let i = 0; i < srcSegs.length; i++) {
+        const s = srcSegs[i];
+        if (s.kind === "rapid" || isMetrologySegment(s) || !s.engaged) continue;
+        const ok = resolveSegmentOpKey(s);
+        const opSpec = opCtx.getSpecForOp(ok, s.tool_number, s.op_kind, s.op_index);
+        if (opSpec.isHole) continue;
+        const apL = Math.max(0.10, Number(s.ap_mm || opSpec.docMm));
+        const aeL = Math.max(0.05, Number(s.ae_mm || opSpec.wocMm));
+        const arcD = extractSegArcDiameterMm(s, opSpec.cutter.diameter_mm * 0.5);
+        const env = opCtx.getStationEnv(opSpec, apL, aeL, arcD);
+        let arr = vmaxByOp.get(ok);
+        if (!arr) { arr = []; vmaxByOp.set(ok, arr); }
+        arr.push(env.v_max_mm_s);
       }
-      const cSpec = buildCutterSpecFromToolRecord(tRec);
-      const isHole = isAxialHolemakingToolType(cSpec.entity_type);
-      const tDoc = Math.min(nomDoc, 0.7 * cSpec.diameter_mm);
-      const tWoc = Math.min(nomWoc, 0.38 * cSpec.diameter_mm);
-      const tRes = computeFeedsAndSpeeds(
-        {
-          stock_material_id: settings.stockMaterialId,
-          tool_material_id: settings.toolMaterialId,
-          cutter: cSpec,
-          machine: settings.machineConfig || undefined,
-          doc_mm: Math.max(0.25, tDoc),
-          woc_mm: Math.max(0.10, tWoc),
-          aggressiveness: settings.aggressiveness,
-        },
-        catalog
-      );
-      const entry = { cutter: cSpec, res: tRes, isHole, rec: tRec };
-      toolBaselineCache.set(key, entry);
-      return entry;
+      for (const [ok, arr] of vmaxByOp.entries()) {
+        const opSpec = opCtx.getSpecForOp(ok);
+        if (arr.length > 0) {
+          const sorted = arr.slice().sort((a, b) => a - b);
+          const worstSafe = sorted[0];
+          opSpec.safeNativeFeedMmS = Math.max(0.05, Math.min(opSpec.nomFeedMmS, machMaxFeed, worstSafe));
+        } else {
+          opSpec.safeNativeFeedMmS = opSpec.nomFeedMmS;
+        }
+      }
     }
 
     const baseFeedPrimary = Math.max(1.0, Number(baseRes.feed_mm_s));
     const spindleRpmPrimary = Math.max(100.0, Number(baseRes.spindle_rpm));
     const hOptPrimary = Math.max(0.004, Number(baseRes.chip_thickness_mm));
-
-    const isNaive = variant.id === "nominal_cam";
-    const isRl = variant.id === "shac_chipload" || variant.id === "shac_policy";
-    const origMeanCut = Math.max(1.0, Number(origPlan.mean_cut_feed_mm_s || 10.0));
 
     const speeds = new Float64Array(srcSegs.length);
     for (let i = 0; i < srcSegs.length; i++) {
@@ -1005,65 +1895,46 @@
         continue;
       }
       if (isMetrologySegment(s)) {
-        // Protected OMP40-2 spindle probe & Renishaw OTS calibration touches keep fixed metrology feedrates
         speeds[i] = Math.max(1.0, Number(s.feed_mm_s || 15.0));
         continue;
       }
-      const tb = getToolBaseline(s.tool_number || 1);
-      if (tb.isHole) {
-        // Axial drills / spot drills / taps scale cleanly around their recorded plunge feedrate
+      const ok = resolveSegmentOpKey(s);
+      const opSpec = opCtx.getSpecForOp(ok, s.tool_number, s.op_kind, s.op_index);
+      if (opSpec.isHole) {
         const origPlunge = Math.max(0.5, Number(s.feed_mm_s || 4.0));
-        speeds[i] = Math.max(0.5, Math.min(25.0, origPlunge * settings.aggressiveness));
+        speeds[i] = Math.max(0.5, Math.min(25.0, origPlunge * opCtx.aggr));
         continue;
       }
-      const baseFeedS = Math.max(1.0, Number(tb.res.feed_mm_s));
-      const spindleRpm = Math.max(100.0, Number(tb.res.spindle_rpm));
+      const opBaseFeed = opSpec.safeNativeFeedMmS !== null ? opSpec.safeNativeFeedMmS : opSpec.nomFeedMmS;
 
       if (settings.speedPolicy === "matched" || isNaive) {
-        // Fair Same-Speed baseline OR Naive constant-feed CAM in Optimization Mode
-        speeds[i] = baseFeedS;
+        speeds[i] = isNaive && nativeMode === "nominal_cut" ? opSpec.nomFeedMmS : opBaseFeed;
         continue;
       }
       if (!s.engaged) {
-        // Unengaged air G1 station in Optimization Mode: sprint within machine/RL envelope
-        const airMaxFeed = Math.max(
-          10.0,
-          Number((settings.machineConfig && settings.machineConfig.max_feed_mm_s) || 48.0)
-        );
+        const airSprint = Math.min(machMaxFeed, Math.max(opSpec.nomFeedMmS * 2.4, Math.min(35.0, rapidSpeed * 0.72, machMaxFeed)));
         if (isRl) {
           const rlMult = Math.max(0.55, Math.min(2.1, Number(s.feed_mm_s || origMeanCut) / origMeanCut));
-          speeds[i] = Math.min(airMaxFeed, baseFeedS * Math.max(1.15, rlMult));
+          speeds[i] = Math.min(machMaxFeed, opSpec.nomFeedMmS * Math.max(1.15, rlMult));
         } else {
-          speeds[i] = Math.min(airMaxFeed, Math.max(baseFeedS * 2.6, Math.min(30.0, airMaxFeed)));
+          speeds[i] = airSprint;
         }
         continue;
       }
 
-      const apLocal = Math.max(0.25, Number(s.ap_mm || nomDoc));
-      const aeLocal = Math.max(0.08, Number(s.ae_mm || nomWoc));
-      const localRes = computeFeedsAndSpeeds(
-        {
-          stock_material_id: settings.stockMaterialId,
-          tool_material_id: settings.toolMaterialId,
-          cutter: tb.cutter,
-          machine: settings.machineConfig || undefined,
-          doc_mm: apLocal,
-          woc_mm: aeLocal,
-          aggressiveness: settings.aggressiveness,
-          fixed_spindle_rpm: spindleRpm,
-        },
-        catalog
-      );
+      const apLocal = Math.max(0.10, Number(s.ap_mm || opSpec.docMm));
+      const aeLocal = Math.max(0.05, Number(s.ae_mm || opSpec.wocMm));
+      const arcD = extractSegArcDiameterMm(s, opSpec.cutter.diameter_mm * 0.5);
+      const env = opCtx.getStationEnv(opSpec, apLocal, aeLocal, arcD);
 
       if (isRl) {
-        // RL neural policy modulates around baseline feed, bounded by local physics ceiling
         const rlRatio = Math.max(0.45, Math.min(1.95, Number(s.feed_mm_s || origMeanCut) / origMeanCut));
-        const rlFeed = baseFeedS * rlRatio;
-        const rlCap = Math.max(10.0, Number((settings.machineConfig && settings.machineConfig.max_feed_mm_s) || 48.0));
-        speeds[i] = Math.max(1.5, Math.min(rlFeed, localRes.feed_mm_s * 1.18, rlCap));
+        const rlFeed = opSpec.nomFeedMmS * rlRatio;
+        speeds[i] = clampNumJs(rlFeed, env.v_min_mm_s, env.v_max_mm_s);
       } else {
-        // Direct DiffCAM: exact station-level optimal chipload feed from local (a_p, a_e)
-        speeds[i] = Math.max(1.5, Number(localRes.feed_mm_s));
+        // Direct DiffCAM: station-optimal mechanistic feed bounded strictly inside [v_min, v_max]
+        const targetF = opSpec.goal === "max_mrr" ? env.v_max_mm_s : env.v_opt_mm_s;
+        speeds[i] = clampNumJs(targetF, env.v_min_mm_s, env.v_max_mm_s);
       }
     }
 
@@ -1093,13 +1964,14 @@
       const spd = Number(speeds[i]);
       const isRapid = src.kind === "rapid";
       const isMetro = !isAtcDwell && isMetrologySegment(src);
-      const tb = getToolBaseline(src.tool_number || 1);
-      const tCutter = tb.cutter;
-      const tRpm = Math.max(100.0, Number(tb.res.spindle_rpm || spindleRpmPrimary));
+      const ok = resolveSegmentOpKey(src);
+      const opSpec = opCtx.getSpecForOp(ok, src.tool_number, src.op_kind, src.op_index);
+      const tCutter = opSpec.cutter;
+      const tRpm = Math.max(100.0, Number(opSpec.rpm || spindleRpmPrimary));
       const toothFreqHz = (tRpm * Math.max(1, tCutter.flutes)) / 60.0;
-      const hOptTarget = Math.max(0.004, Number(tb.res.chip_thickness_mm || hOptPrimary));
-      const hBandMin = 0.65 * hOptTarget;
-      const hBandMax = 1.28 * hOptTarget;
+      const hOptTarget = Math.max(0.004, Number(opSpec.targetHexMm || hOptPrimary));
+      const hBandMin = 0.70 * hOptTarget;
+      const hBandMax = 1.25 * hOptTarget;
 
       let engT = 0.0;
       let airT = 0.0;
@@ -1125,9 +1997,13 @@
 
         fzMm = spd / Math.max(toothFreqHz, 1e-6);
         if (src.engaged && engT > 1e-7) {
-          const uAe = Math.max(0.0, Math.min(1.0, Number(src.ae_mm || 0.0) / Math.max(tCutter.diameter_mm, 1e-6)));
-          const psi = tb.isHole ? 1.0 : radialChipThinningPsi(uAe);
-          hexMm = fzMm * psi;
+          const apLocal = Math.max(0.10, Number(src.ap_mm || opSpec.docMm));
+          const aeLocal = Math.max(0.05, Number(src.ae_mm || opSpec.wocMm));
+          const dEff = effectiveDiameterMmJs(tCutter, apLocal, tCutter.entity_type);
+          const radThin = radialThinningFactorJs(dEff, aeLocal);
+          const axThin = axialThinningFactorJs(tCutter, apLocal, tCutter.entity_type);
+          const cCirc = circleCompFactorJs(tCutter.diameter_mm, extractSegArcDiameterMm(src, tCutter.diameter_mm * 0.5), false);
+          hexMm = opSpec.isHole ? fzMm : fzMm / Math.max(1e-9, radThin * axThin * cCirc);
           weightedHex += hexMm * engT;
           const diffH = hexMm - hOptTarget;
           weightedHexSq += diffH * diffH * engT;
@@ -1158,7 +2034,7 @@
         removed_mm3: Number(src.removed_mm3 || 0.0),
         cum_removed_mm3: Number(src.cum_removed_mm3 || 0.0),
         mrr_mm3_s: Number(mrr.toFixed(3)),
-        ap_mm: Number(src.ap_mm || nomDoc),
+        ap_mm: Number(src.ap_mm || opSpec.docMm),
         ae_mm: Number(src.ae_mm || 0.0),
         ae_pct: Number(src.ae_pct || 0.0),
         phi_eng_deg: Number(src.phi_eng_deg || 0.0),
@@ -1166,7 +2042,7 @@
         hex_mm: Number(hexMm.toFixed(5)),
         spindle_rpm: isMetro || isRapid ? Number(src.spindle_rpm || 0) : Math.round(tRpm),
         tool_number: Number(src.tool_number || 1),
-        tool_id: src.tool_id || (tb.rec && tb.rec.tool_id) || "",
+        tool_id: src.tool_id || (opSpec.rec && opSpec.rec.tool_id) || "",
         tool_radius_mm: Number(src.tool_radius_mm || (tCutter.diameter_mm * 0.5)),
         entity_type: src.entity_type || tCutter.entity_type || "flat end mill",
         corner_radius_mm: Number(
@@ -1175,7 +2051,7 @@
         tip_angle_deg: Number(
           src.tip_angle_deg !== undefined
             ? src.tip_angle_deg
-            : (tb.rec && tb.rec.tip_angle_deg) || 180.0
+            : (opSpec.rec && opSpec.rec.tip_angle_deg) || 180.0
         ),
         setup_index: Number(src.setup_index || 1),
         work_offset: src.work_offset || (Number(src.setup_index || 1) === 2 ? "G55" : "G54"),
@@ -6266,6 +7142,10 @@
     machineProfileId: DEFAULT_MACHINE_PROFILE_ID,
     machineConfig: Object.assign({}, DEFAULT_MACHINE_PRESETS[0]),
     baselinePhysics: null,
+    compareAxisMode: "progress", // "progress" | "time"
+    compareSuiteFilter: "all", // "all" | "example_cad" | "tamp" | "test" | "custom_cad"
+    optimizationGoal: "auto", // "auto" | "balanced" | "max_mrr" | "gentle" | "surface_finish"
+    nativeBaselineMode: "safe_optimal", // "safe_optimal" | "nominal_cut"
 
     // Appearance & Thick Ribbon Colorization State
     stockMode: "live_alloy",
@@ -6754,6 +7634,7 @@
     renderKpiStrip();
     renderInspectorTab();
     syncDownloadLinksForUnits();
+    syncComparePageLinks();
   }
 
   function getOrUploadToolGpuMesh(spec) {
@@ -7562,6 +8443,7 @@
     state.gcodeProgramCache = null;
     syncVariantButtonsLabels();
     refreshActivePaneAssignments(preserveTimeFrac);
+    syncComparePageLinks();
   }
 
   // --- Client + Server Multi-Dialect G-Code Synthesizer & Line Mapper ---
@@ -9728,6 +10610,7 @@
     }
     syncFixtureModeUi();
     syncDeleteButtonUi();
+    syncComparePageLinks();
     renderUploadedPartsList();
 
     // Auto-switch Path Color to Tool Number when loading a multi-tool TAMP / STEP part if user was on default
@@ -9786,13 +10669,27 @@
     }
   }
 
-  function parseViewModeFromSearch(searchStr) {
+  function parseViewModeFromSearch(searchStr, pathname) {
     try {
+      const cleanPath = String(pathname || "").trim().toLowerCase().replace(/\/+$/, "");
+      if (cleanPath === "/compare") return "compare";
       const params = new URLSearchParams(String(searchStr || ""));
       const raw = String(params.get("view") || "").trim().toLowerCase();
-      return raw === "setup-sheet" ? "setup-sheet" : "simulator";
+      if (raw === "setup-sheet") return "setup-sheet";
+      if (raw === "compare") return "compare";
+      return "simulator";
     } catch (_err) {
       return "simulator";
+    }
+  }
+
+  function parseSafeCatalogIdFromSearch(searchStr, paramName) {
+    try {
+      const params = new URLSearchParams(String(searchStr || ""));
+      const raw = String(params.get(String(paramName || "")) || "").trim();
+      return raw && /^[A-Za-z0-9_-]{1,48}$/.test(raw) ? raw : "";
+    } catch (_err) {
+      return "";
     }
   }
 
@@ -9940,6 +10837,75 @@
     }
   }
 
+  function buildCompareUrl(pathname, partId, opts) {
+    const basePath = String(pathname || "/compare") || "/compare";
+    const cleaned = String(partId || "").trim();
+    const normId = cleaned.endsWith("__softjaws") ? cleaned.slice(0, -10) : cleaned;
+    if (normId && (normId.length > 96 || !SAFE_PART_ID_RE.test(normId))) {
+      return basePath;
+    }
+    try {
+      const params = new URLSearchParams();
+      if (basePath === "/" || basePath === "/index.html") {
+        params.set("view", "compare");
+      }
+      if (normId) {
+        params.set("part", normId);
+      }
+      const o = opts || {};
+      if (o.units === "inch" || o.units === "mm") {
+        params.set("units", o.units);
+      }
+      if (o.fixture === "soft_jaws") {
+        params.set("fixture", "soft_jaws");
+      }
+      if (o.aggr !== undefined && o.aggr !== null && Number.isFinite(Number(o.aggr))) {
+        const clamped = Math.max(0.4, Math.min(1.8, Number(o.aggr)));
+        if (Math.abs(clamped - 1.0) >= 0.005) {
+          params.set("aggr", clamped.toFixed(2));
+        }
+      }
+      if (o.stock && /^[A-Za-z0-9_-]{1,48}$/.test(String(o.stock))) {
+        params.set("stock", String(o.stock));
+      }
+      if (o.tool && /^[A-Za-z0-9_-]{1,48}$/.test(String(o.tool))) {
+        params.set("tool", String(o.tool));
+      }
+      const qs = params.toString();
+      return qs ? basePath + "?" + qs : basePath;
+    } catch (_err) {
+      return basePath;
+    }
+  }
+
+  function syncComparePageLinks() {
+    if (typeof document === "undefined") return;
+    const ownerCase = getActiveOwnerPartCase() || state.currentCase;
+    const ownerCid = ownerCase && ownerCase.case_id ? String(ownerCase.case_id) : "";
+    const isSoftJaw = Boolean(state.currentCase && state.currentCase.is_soft_jaw_fixture);
+    const href = buildCompareUrl("/compare", ownerCid, {
+      units: normalizeDisplayUnits(state.displayUnits),
+      fixture: isSoftJaw ? "soft_jaws" : "part",
+      aggr: state.aggressiveness,
+      stock: state.stockMaterialId,
+      tool: state.toolMaterialId,
+    });
+    const topBtn = document.getElementById("btn-open-compare-page");
+    if (topBtn) topBtn.setAttribute("href", href);
+    const modalBtn = document.getElementById("btn-modal-open-compare");
+    if (modalBtn) {
+      modalBtn.setAttribute(
+        "href",
+        buildCompareUrl("/compare", ownerCid, {
+          units: normalizeDisplayUnits(state.displayUnits),
+          aggr: state.aggressiveness,
+          stock: state.stockMaterialId,
+          tool: state.toolMaterialId,
+        })
+      );
+    }
+  }
+
   function findLatestToolpathedCaseForExample(exampleId, manifestCases, uploadedCases) {
     const normEx = String(exampleId || "").trim().toLowerCase();
     if (!normEx) return null;
@@ -10027,6 +10993,7 @@
     state.uploadPreview = null;
     syncUrlForPart("", Boolean(pushHistory));
     setPartSelectedUi(false);
+    syncComparePageLinks();
     openUploadModal();
   }
 
@@ -11218,11 +12185,27 @@
             (state.baselinePhysics ? formatFeedShort(state.baselinePhysics.feed_mm_s, u) : "—") +
             ")"
           : "Optimal Chipload (" + Math.round(state.aggressiveness * 100) + "% Aggr)";
+      const cmpOwner = getActiveOwnerPartCase() || state.currentCase;
+      const cmpCid = cmpOwner && cmpOwner.case_id ? String(cmpOwner.case_id) : "";
+      const cmpHref = buildCompareUrl("/compare", cmpCid, {
+        units: u,
+        fixture: state.currentCase && state.currentCase.is_soft_jaw_fixture ? "soft_jaws" : "part",
+        aggr: state.aggressiveness,
+        stock: state.stockMaterialId,
+        tool: state.toolMaterialId,
+      });
       container.appendChild(
-        el("div", {
-          className: "section-heading",
-          text: state.currentCase.case_id + " — Live Comparison: " + policyLabel,
-        })
+        el("div", { className: "section-heading cmp-tab-head-row" }, [
+          el("span", { text: state.currentCase.case_id + " — Live Comparison: " + policyLabel }),
+          el("a", {
+            href: cmpHref,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            className: "btn btn-tiny btn-accent",
+            text: "Full DiffCAM vs Naive Report \u2197",
+            title: "Open dedicated Optimization Mode comparison page (machine time, feeds, speeds, engagement, safety)",
+          }),
+        ])
       );
 
       const sbsSpec = findSideBySideVariants(state.currentCase);
@@ -16576,11 +17559,2798 @@
     root.replaceChildren(...cards);
   }
 
+  // --- DiffCAM vs Naive / Native CAM (Optimization Mode) Comparison Engine & Standalone Page ---
+  function cloneVariantForComparison(srcVar) {
+    if (!srcVar || typeof srcVar !== "object") return null;
+    const clone = JSON.parse(JSON.stringify(srcVar));
+    if (clone.origPlan) {
+      clone.plan = clone.origPlan;
+      delete clone.origPlan;
+    }
+    if (clone.origMetrics) {
+      clone.metrics = clone.origMetrics;
+      delete clone.origMetrics;
+    }
+    return clone;
+  }
+
+  function percentileSorted(sortedArr, frac) {
+    if (!Array.isArray(sortedArr) || sortedArr.length === 0) return 0.0;
+    const idx = Math.max(0, Math.min(sortedArr.length - 1, Math.floor(frac * (sortedArr.length - 1))));
+    return Number(sortedArr[idx] || 0.0);
+  }
+
+  function auditVariantOptimization(variant, caseData, settings, baseRes, catalog, bucketCount) {
+    const plan = (variant && variant.plan) || {};
+    const segs = Array.isArray(plan.segments) ? plan.segments : [];
+    const engSum = plan.engagement_summary || {};
+    const metrics = (variant && variant.metrics) || {};
+    const opsTable = (caseData && Array.isArray(caseData.operations_table) && caseData.operations_table) || [];
+    const opCtx = resolvePerOpSpecs(segs, caseData || {}, settings || {}, catalog);
+    const nomDoc = opCtx.nomDoc;
+    const machineCfg = opCtx.machineCfg;
+    const nBuckets = Math.max(24, Math.min(240, Math.round(Number(bucketCount || 120))));
+
+    const opMetaMap = new Map();
+    for (const row of opsTable) {
+      if (row && row.op_id) opMetaMap.set(String(row.op_id), row);
+    }
+    const pointCache = new Map();
+
+    let totalTimeS = 0.0;
+    let engagedTimeS = 0.0;
+    let airCutTimeS = 0.0;
+    let rapidTimeS = 0.0;
+    let probingTimeS = 0.0;
+    let engagedDistMm = 0.0;
+    let airCutDistMm = 0.0;
+    let rapidDistMm = 0.0;
+    let removedVolumeMm3 = 0.0;
+    let peakMrrMm3S = 0.0;
+
+    // Milling-specific segment accumulation (excludes rapids, probing, axial holemaking)
+    let millEngT = 0.0;
+    let localOptFeedT = 0.0;
+    let underFedT = 0.0;
+    let overFedT = 0.0;
+    let feedRatioWeighted = 0.0;
+    let feedMapeWeighted = 0.0;
+    let cutFeedWeighted = 0.0;
+    let minCutFeedMmS = Infinity;
+    let maxCutFeedMmS = 0.0;
+    let airFeedWeighted = 0.0;
+    let airMillT = 0.0;
+
+    let rpmWeighted = 0.0;
+    let sfmWeighted = 0.0;
+    let targetSfmWeighted = 0.0;
+
+    let hexWeighted = 0.0;
+    let hexSqWeighted = 0.0;
+    let localHexRatioWeighted = 0.0;
+    let localHexErrSqWeighted = 0.0;
+    let localOptHexT = 0.0;
+    let localRubbingT = 0.0;
+    let localOverChipT = 0.0;
+    let rThinWeighted = 0.0;
+
+    let aePctWeighted = 0.0;
+    let peakAePct = 0.0;
+    let heavySlotT = 0.0;
+    let phiDegWeighted = 0.0;
+    let peakPhiDeg = 0.0;
+    let apMmWeighted = 0.0;
+    let peakApMm = 0.0;
+
+    let powerKwWeighted = 0.0;
+    let peakPowerKw = 0.0;
+    let peakPowerPct = 0.0;
+    let peakTorqueNm = 0.0;
+    let peakSpindleTorquePct = 0.0;
+    let peakToolTorquePct = 0.0;
+    let peakForceN = 0.0;
+    let peakForcePct = 0.0;
+    let peakDeflMm = 0.0;
+    let peakDeflPct = 0.0;
+    let toolLifeWeighted = 0.0;
+    let overLimitT = 0.0;
+    const limitTimeMap = new Map();
+
+    const cutFeedSamples = [];
+    const aeSamples = [];
+    const hexSamples = [];
+    const millingTrace = [];
+    const segTimeline = [];
+    const opMap = new Map();
+    const toolMap = new Map();
+
+    let tCursor = 0.0;
+    let engCursor = 0.0;
+
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const dur = Math.max(0.0, Number(s.duration_s || 0.0));
+      const t0 = Number(s.t0_s !== undefined ? s.t0_s : tCursor);
+      const t1 = Number(s.t1_s !== undefined ? s.t1_s : t0 + dur);
+      tCursor = Math.max(tCursor + dur, t1);
+      totalTimeS += dur;
+
+      const isRapid = s.kind === "rapid";
+      const isMetro = !isRapid && isMetrologySegment(s);
+      const lenMm = Math.max(0.0, Number(s.length_mm || 0.0));
+      const spd = Math.max(0.0, Number(s.feed_mm_s || 0.0));
+      const remVol = Math.max(0.0, Number(s.removed_mm3 || 0.0));
+      removedVolumeMm3 += remVol;
+
+      const opKey = resolveSegmentOpKey(s);
+      let opEntry = opMap.get(opKey);
+      if (!opEntry) {
+        const meta = opMetaMap.get(opKey) || null;
+        const rawKind = (meta && meta.op_kind) || s.op_kind || (caseData && caseData.family) || "milling";
+        const setupIdx = Number((meta && meta.setup_index) || s.setup_index || 1);
+        opEntry = {
+          opKey,
+          opIndex: Number((meta && meta.op_index) || s.op_index || opMap.size + 1),
+          opKind: String(rawKind),
+          shortKind: formatShortOpKind(rawKind, opKey),
+          setupIndex: setupIdx,
+          workOffset: String((meta && meta.work_offset) || s.work_offset || (setupIdx === 2 ? "G55" : "G54")),
+          toolNumber: Number((meta && meta.tool_number) || s.tool_number || 1),
+          totalTimeS: 0.0,
+          engagedTimeS: 0.0,
+          airCutTimeS: 0.0,
+          millEngT: 0.0,
+          feedWeighted: 0.0,
+          localOptFeedT: 0.0,
+          aePctWeighted: 0.0,
+          hexWeighted: 0.0,
+          peakDeflPct: 0.0,
+          overLimitT: 0.0,
+          limitTimeMap: new Map(),
+        };
+        opMap.set(opKey, opEntry);
+      }
+      opEntry.totalTimeS += dur;
+
+      let tlEntry = null;
+      const opSpec = opCtx.getSpecForOp(opKey, s.tool_number, s.op_kind, s.op_index);
+      const eFrac = isRapid || isMetro ? 0.0 : Math.max(0.0, Math.min(1.0, Number(s.engaged_fraction || (s.engaged ? 1.0 : 0.0))));
+      const segEngT = dur * eFrac;
+      const segAirT = dur * (1.0 - eFrac);
+
+      if (isMetro) {
+        probingTimeS += dur;
+      } else if (isRapid) {
+        rapidTimeS += dur;
+        rapidDistMm += lenMm;
+      } else {
+        engagedTimeS += segEngT;
+        airCutTimeS += segAirT;
+        engagedDistMm += lenMm * eFrac;
+        airCutDistMm += lenMm * (1.0 - eFrac);
+        opEntry.engagedTimeS += segEngT;
+        opEntry.airCutTimeS += segAirT;
+      }
+
+      let sampleRec = {
+        t0,
+        t1,
+        isMillingEngaged: false,
+        feedRatio: null,
+        hexRatio: null,
+        aePct: 0.0,
+        deflPct: 0.0,
+        powerPct: 0.0,
+        mrr: 0.0,
+      };
+
+      if (!isRapid && !isMetro && !opSpec.isHole) {
+        if (!s.engaged || segEngT <= 1e-7) {
+          if (segAirT > 1e-7) {
+            airFeedWeighted += spd * segAirT;
+            airMillT += segAirT;
+          }
+        } else {
+          const apLocal = Math.max(0.10, Number(s.ap_mm || opSpec.docMm));
+          const aeLocal = Math.max(0.05, Number(s.ae_mm || opSpec.wocMm));
+          const segRpm = Math.max(100.0, Number(s.spindle_rpm || opSpec.rpm || 5000.0));
+          const arcD = extractSegArcDiameterMm(s, opSpec.cutter.diameter_mm * 0.5);
+          const env = opCtx.getStationEnv(opSpec, apLocal, aeLocal, arcD);
+          const targetOptFeed = opSpec.goal === "max_mrr" ? env.v_max_mm_s : env.v_opt_mm_s;
+          const optFeed = Math.max(0.05, Number(targetOptFeed || 1.0));
+          const feedRatio = spd / optFeed;
+          const actualFz = Math.max(1e-4, spd / Math.max(1.0, (segRpm * Math.max(1, opSpec.cutter.flutes)) / 60.0));
+
+          const ptKey = opKey + "|" + apLocal.toFixed(4) + "|" + aeLocal.toFixed(4) + "|" + (arcD || 0).toFixed(3) + "|" + actualFz.toFixed(5) + "|" + Math.round(segRpm);
+          let locSol = pointCache.get(ptKey);
+          if (!locSol) {
+            locSol = evaluateMillingPointJs({
+              stock_material_id: opCtx.stockId,
+              tool_material_id: opCtx.toolMatId,
+              cutter: opSpec.cutter,
+              machine: machineCfg,
+              doc_mm: apLocal,
+              woc_mm: aeLocal,
+              rpm: segRpm,
+              fz_mm: actualFz,
+              entity_type: opSpec.cutter.entity_type,
+              strategy: opSpec.strategy,
+              goal: opSpec.goal,
+              arc_dia_mm: arcD,
+              is_external_arc: false,
+              high_res: false,
+              check_rubbing: true,
+            });
+            pointCache.set(ptKey, locSol);
+          }
+
+          const actualDeflPct = Number(locSol.deflection_utilization_pct || 0.0);
+          const actualPowerPct = Number(locSol.power_utilization_pct || 0.0);
+          const actualSpindleTorquePct = Number(locSol.spindle_torque_utilization_pct || 0.0);
+          const actualToolTorquePct = Number(locSol.tool_torque_utilization_pct || 0.0);
+          const actualForcePct = Number(locSol.force_utilization_pct || 0.0);
+          const actualPowerKw = Number(locSol.power_kw || 0.0);
+          const actualTorqueNm = Number(locSol.torque_nm || 0.0);
+          const actualForceN = Number(locSol.peak_force_n || 0.0);
+          const actualDeflMm = Number(locSol.deflection_mm || 0.0);
+          const hOptLocal = Math.max(0.002, Number(env.target_hex_mm || 0.02));
+          const hexMm = Math.max(0.0, Number(locSol.max_chip_thickness_mm || s.hex_mm || 0.0));
+          const hexRatio = hexMm / hOptLocal;
+          const aePct = Number(s.ae_pct !== undefined ? s.ae_pct : (100.0 * aeLocal) / Math.max(opSpec.cutter.diameter_mm, 1e-5));
+          const phiDeg = Number(s.phi_eng_deg || 0.0);
+          const mrr = dur > 1e-6 ? remVol / dur : Number(s.mrr_mm3_s || 0.0);
+          const dIn = Math.max(opSpec.cutter.diameter_mm / INCH_MM, 1e-4);
+          const achievedSfm = (segRpm * Math.PI * dIn) / 12.0;
+          const targetSfm = Math.max(1.0, Number(opSpec.targetSfm || achievedSfm));
+          const rThin = radialChipThinningMultiplier(aeLocal, opSpec.cutter.diameter_mm);
+          const limLabel = String(locSol.binding_constraint || env.binding_constraint || "Optimal Chipload");
+          const isRubBelowFloor = hexMm > 0.0 && hexMm < Number(env.min_hex_mm || 0.002) * 0.98 && !env.rubbing_forced;
+          const overLimit =
+            actualDeflPct > 100.5 ||
+            actualPowerPct > 100.5 ||
+            actualSpindleTorquePct > 100.5 ||
+            actualToolTorquePct > 100.5 ||
+            actualForcePct > 100.5;
+
+          millEngT += segEngT;
+          if (feedRatio >= 0.85 && feedRatio <= 1.15) localOptFeedT += segEngT;
+          else if (feedRatio < 0.85) underFedT += segEngT;
+          else overFedT += segEngT;
+          feedRatioWeighted += feedRatio * segEngT;
+          feedMapeWeighted += Math.abs(feedRatio - 1.0) * 100.0 * segEngT;
+          cutFeedWeighted += spd * segEngT;
+          minCutFeedMmS = Math.min(minCutFeedMmS, spd);
+          maxCutFeedMmS = Math.max(maxCutFeedMmS, spd);
+          cutFeedSamples.push(spd);
+
+          rpmWeighted += segRpm * segEngT;
+          sfmWeighted += achievedSfm * segEngT;
+          targetSfmWeighted += targetSfm * segEngT;
+
+          hexWeighted += hexMm * segEngT;
+          localHexRatioWeighted += hexRatio * segEngT;
+          localHexErrSqWeighted += (hexMm - hOptLocal) * (hexMm - hOptLocal) * segEngT;
+          if (hexRatio >= 0.70 && hexRatio <= 1.25) localOptHexT += segEngT;
+          else if (hexRatio < 0.70) localRubbingT += segEngT;
+          else localOverChipT += segEngT;
+          hexSamples.push({ hexMm, segEngT });
+          rThinWeighted += rThin * segEngT;
+
+          aePctWeighted += aePct * segEngT;
+          peakAePct = Math.max(peakAePct, aePct);
+          if (aePct > 70.0) heavySlotT += segEngT;
+          aeSamples.push({ aePct, segEngT });
+
+          phiDegWeighted += phiDeg * segEngT;
+          peakPhiDeg = Math.max(peakPhiDeg, phiDeg);
+          apMmWeighted += apLocal * segEngT;
+          peakApMm = Math.max(peakApMm, apLocal);
+
+          powerKwWeighted += actualPowerKw * segEngT;
+          peakPowerKw = Math.max(peakPowerKw, actualPowerKw);
+          peakPowerPct = Math.max(peakPowerPct, actualPowerPct);
+          peakTorqueNm = Math.max(peakTorqueNm, actualTorqueNm);
+          peakSpindleTorquePct = Math.max(peakSpindleTorquePct, actualSpindleTorquePct);
+          peakToolTorquePct = Math.max(peakToolTorquePct, actualToolTorquePct);
+          peakForceN = Math.max(peakForceN, actualForceN);
+          peakForcePct = Math.max(peakForcePct, actualForcePct);
+          peakDeflMm = Math.max(peakDeflMm, actualDeflMm);
+          peakDeflPct = Math.max(peakDeflPct, actualDeflPct);
+          toolLifeWeighted += Number(locSol.tool_life_min || 45.0) * segEngT;
+          if (overLimit) overLimitT += segEngT;
+          limitTimeMap.set(limLabel, (limitTimeMap.get(limLabel) || 0.0) + segEngT);
+          if (mrr > peakMrrMm3S) peakMrrMm3S = mrr;
+
+          opEntry.millEngT += segEngT;
+          opEntry.feedWeighted += spd * segEngT;
+          if (feedRatio >= 0.85 && feedRatio <= 1.15) opEntry.localOptFeedT += segEngT;
+          opEntry.aePctWeighted += aePct * segEngT;
+          opEntry.hexWeighted += hexMm * segEngT;
+          opEntry.peakDeflPct = Math.max(opEntry.peakDeflPct, actualDeflPct);
+          if (overLimit) opEntry.overLimitT += segEngT;
+          opEntry.limitTimeMap.set(limLabel, (opEntry.limitTimeMap.get(limLabel) || 0.0) + segEngT);
+
+          tlEntry = toolMap.get(opSpec.toolNumber);
+          if (!tlEntry) {
+            const lbl =
+              String(opSpec.rec.nominal_label || opSpec.rec.label || "") ||
+              ("T" + opSpec.toolNumber + " " + String(opSpec.cutter.entity_type || "endmill"));
+            tlEntry = {
+              toolNumber: opSpec.toolNumber,
+              label: lbl,
+              diameterMm: opSpec.cutter.diameter_mm,
+              flutes: opSpec.cutter.flutes,
+              stickoutMm: opSpec.cutter.stickout_mm,
+              rpm: segRpm,
+              achievedSfm,
+              targetSfm,
+              sfmOptimalityPct: Math.min(100.0, (100.0 * achievedSfm) / Math.max(targetSfm, 1e-5)),
+              rpmLimited: achievedSfm < targetSfm * 0.96,
+              millEngT: 0.0,
+              feedWeighted: 0.0,
+              minFeedMmS: Infinity,
+              maxFeedMmS: 0.0,
+              localOptFeedT: 0.0,
+              hexWeighted: 0.0,
+              targetHexWeighted: 0.0,
+              peakDeflPct: 0.0,
+              limitTimeMap: new Map(),
+            };
+            toolMap.set(opSpec.toolNumber, tlEntry);
+          }
+          tlEntry.millEngT += segEngT;
+          tlEntry.feedWeighted += spd * segEngT;
+          tlEntry.minFeedMmS = Math.min(tlEntry.minFeedMmS, spd);
+          tlEntry.maxFeedMmS = Math.max(tlEntry.maxFeedMmS, spd);
+          if (feedRatio >= 0.85 && feedRatio <= 1.15) tlEntry.localOptFeedT += segEngT;
+          tlEntry.hexWeighted += hexMm * segEngT;
+          tlEntry.targetHexWeighted += hOptLocal * segEngT;
+          tlEntry.peakDeflPct = Math.max(tlEntry.peakDeflPct, actualDeflPct);
+          tlEntry.limitTimeMap.set(limLabel, (tlEntry.limitTimeMap.get(limLabel) || 0.0) + segEngT);
+
+          millingTrace.push({
+            e0: engCursor,
+            e1: engCursor + segEngT,
+            feedRatio,
+            hexRatio,
+            aePct,
+            deflPct: actualDeflPct,
+            powerPct: actualPowerPct,
+            mrr,
+          });
+          engCursor += segEngT;
+
+          sampleRec = {
+            t0,
+            t1,
+            isMillingEngaged: true,
+            feedRatio,
+            hexRatio,
+            aePct,
+            deflPct: actualDeflPct,
+            powerPct: actualPowerPct,
+            mrr,
+          };
+        }
+      }
+      segTimeline.push(sampleRec);
+    }
+
+    const totT = Math.max(totalTimeS, Number(engSum.total_time_s || 0.0), 1e-6);
+    const mEngDenom = Math.max(millEngT, 1e-6);
+    const meanHexMm = millEngT > 1e-6 ? hexWeighted / mEngDenom : Number(engSum.mean_hex_mm || 0.0);
+    const meanAePct = millEngT > 1e-6 ? aePctWeighted / mEngDenom : Number(engSum.mean_ae_pct || 0.0);
+
+    let hexVarSum = 0.0;
+    for (const hs of hexSamples) {
+      hexVarSum += (hs.hexMm - meanHexMm) * (hs.hexMm - meanHexMm) * hs.segEngT;
+    }
+    const hexCvPct = millEngT > 1e-6 && meanHexMm > 1e-7
+      ? (100.0 * Math.sqrt(hexVarSum / mEngDenom)) / meanHexMm
+      : 0.0;
+
+    let aeVarSum = 0.0;
+    for (const as of aeSamples) {
+      aeVarSum += (as.aePct - meanAePct) * (as.aePct - meanAePct) * as.segEngT;
+    }
+    const aeCvPct = millEngT > 1e-6 && meanAePct > 1e-6
+      ? (100.0 * Math.sqrt(aeVarSum / mEngDenom)) / meanAePct
+      : 0.0;
+
+    const sortedCutFeeds = cutFeedSamples.slice().sort((a, b) => a - b);
+    const sortedAe = aeSamples.map((x) => x.aePct).sort((a, b) => a - b);
+
+    const meanCutFeed = millEngT > 1e-6 ? cutFeedWeighted / mEngDenom : Number(plan.mean_cut_feed_mm_s || 0.0);
+    const minCutFeed = Number.isFinite(minCutFeedMmS) ? minCutFeedMmS : Number(plan.min_cut_feed_mm_s || 0.0);
+    const maxCutFeed = maxCutFeedMmS > 0 ? maxCutFeedMmS : Number(plan.max_cut_feed_mm_s || 0.0);
+    const p95CutFeed = percentileSorted(sortedCutFeeds, 0.95) || maxCutFeed;
+    const feedDynamicRange = minCutFeed > 1e-5 ? maxCutFeed / minCutFeed : 1.0;
+
+    const meanSfm = millEngT > 1e-6 ? sfmWeighted / mEngDenom : Number(baseRes.surface_speed_sfm || 0.0);
+    const targetSfm = millEngT > 1e-6 ? targetSfmWeighted / mEngDenom : meanSfm;
+    const sfmOptimalityPct = targetSfm > 1e-5 ? Math.min(100.0, (100.0 * meanSfm) / targetSfm) : 100.0;
+
+    let rpmLimitedToolCount = 0;
+    const toolEntries = Array.from(toolMap.values()).sort((a, b) => a.toolNumber - b.toolNumber);
+    for (const tl of toolEntries) {
+      if (tl.rpmLimited) rpmLimitedToolCount++;
+    }
+
+    const dominantLimit = (() => {
+      let bestK = "Optimal Chipload";
+      let bestV = -1;
+      for (const [k, v] of limitTimeMap.entries()) {
+        if (v > bestV) {
+          bestV = v;
+          bestK = k;
+        }
+      }
+      return bestK;
+    })();
+
+    const limitShareList = Array.from(limitTimeMap.entries())
+      .map(([limit, t]) => ({ limit, pct: millEngT > 1e-6 ? (100.0 * t) / mEngDenom : 0.0 }))
+      .sort((a, b) => b.pct - a.pct);
+
+    const surfaceFinish = analyzePlanSurfaceFinish(plan);
+    const engagedTotal = engagedTimeS > 1e-6 ? engagedTimeS : Number(engSum.engaged_time_s || 0.0);
+    const airTotal = airCutTimeS > 1e-6 ? airCutTimeS : Number(engSum.air_cut_time_s || 0.0);
+    const rapidTotal = rapidTimeS > 1e-6 ? rapidTimeS : Number(engSum.rapid_time_s || 0.0);
+    const probeTotal = probingTimeS > 1e-6 ? probingTimeS : Number(engSum.probing_time_s || 0.0);
+    const cutWindow = Math.max(engagedTotal + airTotal, 1e-6);
+
+    // Downsample engaged milling trace by normalized cut progress [0..100%]
+    const byProgress = new Array(nBuckets);
+    let pPtr = 0;
+    for (let b = 0; b < nBuckets; b++) {
+      if (millingTrace.length === 0 || millEngT <= 1e-7) {
+        byProgress[b] = { xPct: (100.0 * (b + 0.5)) / nBuckets, feedRatio: null, hexRatio: null, aePct: 0, deflPct: 0, powerPct: 0, mrr: 0 };
+        continue;
+      }
+      const targetE = ((b + 0.5) / nBuckets) * millEngT;
+      while (pPtr + 1 < millingTrace.length && millingTrace[pPtr].e1 < targetE) {
+        pPtr++;
+      }
+      const tr = millingTrace[pPtr];
+      byProgress[b] = {
+        xPct: (100.0 * (b + 0.5)) / nBuckets,
+        feedRatio: tr.feedRatio,
+        hexRatio: tr.hexRatio,
+        aePct: tr.aePct,
+        deflPct: tr.deflPct,
+        powerPct: tr.powerPct,
+        mrr: tr.mrr,
+      };
+    }
+
+    return {
+      variantId: String(variant.id || ""),
+      label: String(variant.label || variant.id || ""),
+      totalTimeS: totT,
+      engagedTimeS: engagedTotal,
+      airCutTimeS: airTotal,
+      rapidTimeS: rapidTotal,
+      probingTimeS: probeTotal,
+      engagedPct: (100.0 * engagedTotal) / totT,
+      airCutPct: (100.0 * airTotal) / totT,
+      rapidPct: (100.0 * rapidTotal) / totT,
+      probingPct: (100.0 * probeTotal) / totT,
+      cuttingDutyPct: (100.0 * engagedTotal) / cutWindow,
+      engagedDistMm,
+      airCutDistMm,
+      rapidDistMm,
+      removedVolumeMm3,
+      avgEffectiveMrrMm3S: removedVolumeMm3 / cutWindow,
+      peakMrrMm3S: Math.max(peakMrrMm3S, Number(engSum.peak_inst_mrr_mm3_s || metrics.peak_mrr_mm3_s || 0.0)),
+
+      millEngT,
+      localOptFeedPct: millEngT > 1e-6 ? (100.0 * localOptFeedT) / mEngDenom : 0.0,
+      underFedPct: millEngT > 1e-6 ? (100.0 * underFedT) / mEngDenom : 0.0,
+      overFedPct: millEngT > 1e-6 ? (100.0 * overFedT) / mEngDenom : 0.0,
+      meanFeedRatio: millEngT > 1e-6 ? feedRatioWeighted / mEngDenom : 1.0,
+      feedMapePct: millEngT > 1e-6 ? feedMapeWeighted / mEngDenom : 0.0,
+      meanCutFeedMmS: meanCutFeed,
+      minCutFeedMmS: minCutFeed,
+      maxCutFeedMmS: maxCutFeed,
+      p95CutFeedMmS: p95CutFeed,
+      feedDynamicRange,
+      meanAirFeedMmS: airMillT > 1e-6 ? airFeedWeighted / airMillT : 0.0,
+
+      meanRpm: millEngT > 1e-6 ? rpmWeighted / mEngDenom : Number(baseRes.spindle_rpm || 0.0),
+      meanSfm,
+      meanSurfaceSpeedMMin: meanSfm * 0.3048,
+      targetSfm,
+      sfmOptimalityPct,
+      rpmLimitedToolCount,
+      totalMillingToolCount: toolEntries.length,
+
+      meanHexMm,
+      nominalTargetHexMm: Number(engSum.target_hex_mm || baseRes.chip_thickness_mm || 0.0),
+      nominalOptHexPct: Number(engSum.optimal_hex_pct || 0.0),
+      meanLocalHexRatio: millEngT > 1e-6 ? localHexRatioWeighted / mEngDenom : 1.0,
+      localHexRmseMm: millEngT > 1e-6 ? Math.sqrt(localHexErrSqWeighted / mEngDenom) : 0.0,
+      localOptHexPct: millEngT > 1e-6 ? (100.0 * localOptHexT) / mEngDenom : 0.0,
+      localRubbingPct: millEngT > 1e-6 ? (100.0 * localRubbingT) / mEngDenom : 0.0,
+      localOverChipPct: millEngT > 1e-6 ? (100.0 * localOverChipT) / mEngDenom : 0.0,
+      hexCvPct,
+      meanRadialThinningFactor: millEngT > 1e-6 ? rThinWeighted / mEngDenom : 1.0,
+
+      meanAePct,
+      p95AePct: percentileSorted(sortedAe, 0.95) || peakAePct,
+      peakAePct,
+      aeCvPct,
+      heavySlotPct: millEngT > 1e-6 ? (100.0 * heavySlotT) / mEngDenom : 0.0,
+      meanPhiDeg: millEngT > 1e-6 ? phiDegWeighted / mEngDenom : 0.0,
+      peakPhiDeg,
+      meanApMm: millEngT > 1e-6 ? apMmWeighted / mEngDenom : nomDoc,
+      peakApMm,
+
+      meanPowerKw: millEngT > 1e-6 ? powerKwWeighted / mEngDenom : 0.0,
+      peakPowerKw,
+      peakPowerPct,
+      peakTorqueNm,
+      peakSpindleTorquePct,
+      peakToolTorquePct,
+      peakForceN,
+      peakForcePct,
+      peakDeflMm,
+      peakDeflPct,
+      meanToolLifeMin: millEngT > 1e-6 ? toolLifeWeighted / mEngDenom : 45.0,
+      physicsFeasible: overLimitT <= 1e-6,
+      overLimitTimePct: millEngT > 1e-6 ? (100.0 * overLimitT) / mEngDenom : 0.0,
+      dominantLimit,
+      limitShareList,
+
+      maxXyShiftMm: Number(plan.max_xy_shift_mm || 0.0),
+      meanXyShiftMm: Number(plan.mean_xy_shift_mm || 0.0),
+      gougeMm3: Number(metrics.orig_gouge_mm3 || 0.0),
+      residualMm3: Number(metrics.residual_mm3 || 0.0),
+      postedGeometryPass: Boolean(metrics.posted_geometry_pass !== false),
+      postedSafetyPass: Boolean(metrics.posted_safety_pass !== false),
+      surfaceFinish,
+
+      byProgress,
+      segTimeline,
+      opMap,
+      toolMap,
+    };
+  }
+
+  function buildTimeAlignedSeries(segTimeline, totalTimeS, maxTotalTimeS, nBuckets) {
+    const out = new Array(nBuckets);
+    const maxT = Math.max(maxTotalTimeS, 1e-6);
+    let ptr = 0;
+    for (let b = 0; b < nBuckets; b++) {
+      const tMid = ((b + 0.5) / nBuckets) * maxT;
+      if (tMid > totalTimeS || segTimeline.length === 0) {
+        out[b] = { tS: tMid, feedRatio: null, hexRatio: null, aePct: null, deflPct: null, powerPct: null, mrr: null };
+        continue;
+      }
+      while (ptr + 1 < segTimeline.length && segTimeline[ptr].t1 < tMid) {
+        ptr++;
+      }
+      const seg = segTimeline[ptr];
+      if (!seg) {
+        out[b] = { tS: tMid, feedRatio: null, hexRatio: null, aePct: null, deflPct: null, powerPct: null, mrr: null };
+      } else if (seg.isMillingEngaged) {
+        out[b] = {
+          tS: tMid,
+          feedRatio: seg.feedRatio,
+          hexRatio: seg.hexRatio,
+          aePct: seg.aePct,
+          deflPct: seg.deflPct,
+          powerPct: seg.powerPct,
+          mrr: seg.mrr,
+        };
+      } else {
+        out[b] = { tS: tMid, feedRatio: null, hexRatio: null, aePct: 0.0, deflPct: 0.0, powerPct: 0.0, mrr: 0.0 };
+      }
+    }
+    return out;
+  }
+
+  function computeCompositeScores(audit, minTotalTimeS) {
+    const clamp0100 = (x) => Math.max(0.0, Math.min(100.0, Number.isFinite(x) ? x : 0.0));
+    const timeScore = clamp0100((100.0 * Math.max(minTotalTimeS, 1e-6)) / Math.max(audit.totalTimeS, 1e-6));
+    const feedOptScore = clamp0100(0.65 * audit.localOptFeedPct + 0.35 * Math.max(0.0, 100.0 - audit.feedMapePct));
+    const chiploadScore = clamp0100(audit.localOptHexPct);
+    const engagementScore = clamp0100(0.60 * audit.cuttingDutyPct + 0.40 * Math.max(0.0, 100.0 - 0.5 * audit.heavySlotPct));
+    const safetyMarginScore = clamp0100(
+      100.0 - 2.5 * audit.overLimitTimePct - Math.max(0.0, audit.peakDeflPct - 100.0) * 0.25
+    );
+    const total = Number(
+      (
+        0.25 * timeScore +
+        0.25 * feedOptScore +
+        0.20 * chiploadScore +
+        0.15 * engagementScore +
+        0.15 * safetyMarginScore
+      ).toFixed(1)
+    );
+    return {
+      total,
+      pillars: [
+        { key: "time", label: "Machine Time", weightPct: 25, score: Number(timeScore.toFixed(1)) },
+        { key: "feed", label: "Feed Optimality", weightPct: 25, score: Number(feedOptScore.toFixed(1)) },
+        { key: "chipload", label: "Chip-Load Tracking", weightPct: 20, score: Number(chiploadScore.toFixed(1)) },
+        { key: "engagement", label: "Engagement & Duty", weightPct: 15, score: Number(engagementScore.toFixed(1)) },
+        { key: "safety", label: "Mechanical Safety", weightPct: 15, score: Number(safetyMarginScore.toFixed(1)) },
+      ],
+    };
+  }
+
+  function computeDiffcamVsNaiveComparison(caseData, opts) {
+    const options = opts || {};
+    const catalog = options.catalog || (typeof state !== "undefined" && state.catalog) || DEFAULT_FS_CATALOG;
+    const stockList = catalog.stock_materials || DEFAULT_FS_CATALOG.stock_materials;
+    const toolList = catalog.tool_materials || DEFAULT_FS_CATALOG.tool_materials;
+
+    const rawStockId = String(
+      options.stockMaterialId || (caseData && caseData.stock_material_id) || "al_6061_t6"
+    );
+    const stockMat = stockList.find((m) => m.id === rawStockId) || stockList[0];
+
+    const rawToolId = String(
+      options.toolMaterialId || (typeof state !== "undefined" && state.toolMaterialId) || "carbide_coated"
+    );
+    const toolMat = toolList.find((t) => t.id === rawToolId) || toolList[0];
+
+    const aggressiveness = Math.max(0.4, Math.min(1.8, Number(options.aggressiveness ?? 1.0)));
+    const optimizationGoal = String(options.optimizationGoal || (typeof state !== "undefined" && state.optimizationGoal) || "auto");
+    const nativeBaselineMode = String(options.nativeBaselineMode || (typeof state !== "undefined" && state.nativeBaselineMode) || "safe_optimal");
+    const rawMach =
+      options.machineConfig ||
+      (caseData && caseData.machine_config) ||
+      (caseData && caseData.setup_sheet && caseData.setup_sheet.machine) ||
+      (caseData && caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      getActiveMachineEnvelope();
+    const machineConfig = Object.assign({}, DEFAULT_MACHINE_PRESETS[0], rawMach || {});
+
+    const variants = (caseData && Array.isArray(caseData.variants)) ? caseData.variants : [];
+    const naiveSrc = variants.find((v) => v && v.id === "nominal_cam") || variants[variants.length - 1] || null;
+    const diffcamSrc =
+      variants.find((v) => v && v.id === "chipload_ste") ||
+      variants.find((v) => v && v.id === "ste_adam") ||
+      variants[0] ||
+      null;
+
+    const naiveClone = cloneVariantForComparison(naiveSrc) || { id: "nominal_cam", label: "Naive CAM", plan: { segments: [] }, metrics: {} };
+    const diffcamClone = cloneVariantForComparison(diffcamSrc) || { id: "chipload_ste", label: "DiffCAM", plan: { segments: [] }, metrics: {} };
+
+    const primaryCutter = buildCutterSpecFromCase(caseData || {});
+    const nomDoc = Math.max(0.25, Number((caseData && caseData.nominal_doc_mm) || 3.0));
+    const nomWoc = Math.max(0.08, Number((caseData && caseData.nominal_woc_mm) || 1.75));
+    const baseRes = computeFeedsAndSpeeds(
+      {
+        stock_material_id: stockMat.id,
+        tool_material_id: toolMat.id,
+        cutter: primaryCutter,
+        machine: machineConfig,
+        doc_mm: nomDoc,
+        woc_mm: nomWoc,
+        aggressiveness,
+      },
+      catalog
+    );
+
+    const policySettings = {
+      speedPolicy: "optimal_chipload",
+      aggressiveness,
+      optimizationGoal,
+      nativeBaselineMode,
+      stockMaterialId: stockMat.id,
+      toolMaterialId: toolMat.id,
+      machineConfig,
+    };
+
+    if (naiveClone.plan && Array.isArray(naiveClone.plan.segments)) {
+      evaluateVariantUnderPolicy(naiveClone, caseData || {}, policySettings, baseRes, catalog);
+    }
+    if (diffcamClone.plan && Array.isArray(diffcamClone.plan.segments)) {
+      evaluateVariantUnderPolicy(diffcamClone, caseData || {}, policySettings, baseRes, catalog);
+    }
+
+    const nBuckets = Math.max(24, Math.min(240, Math.round(Number(options.seriesBuckets || 120))));
+    const naive = auditVariantOptimization(naiveClone, caseData || {}, policySettings, baseRes, catalog, nBuckets);
+    const diffcam = auditVariantOptimization(diffcamClone, caseData || {}, policySettings, baseRes, catalog, nBuckets);
+
+    const maxTotalTimeS = Math.max(naive.totalTimeS, diffcam.totalTimeS, 1e-6);
+    const minTotalTimeS = Math.min(naive.totalTimeS, diffcam.totalTimeS, maxTotalTimeS);
+    naive.byTime = buildTimeAlignedSeries(naive.segTimeline, naive.totalTimeS, maxTotalTimeS, nBuckets);
+    diffcam.byTime = buildTimeAlignedSeries(diffcam.segTimeline, diffcam.totalTimeS, maxTotalTimeS, nBuckets);
+
+    naive.score = computeCompositeScores(naive, minTotalTimeS);
+    diffcam.score = computeCompositeScores(diffcam, minTotalTimeS);
+
+    // Per-operation merged table
+    const opKeys = new Set([...naive.opMap.keys(), ...diffcam.opMap.keys()]);
+    const operations = Array.from(opKeys)
+      .map((ok) => {
+        const nOp = naive.opMap.get(ok) || null;
+        const dOp = diffcam.opMap.get(ok) || null;
+        const ref = dOp || nOp;
+        const nTime = nOp ? nOp.totalTimeS : 0.0;
+        const dTime = dOp ? dOp.totalTimeS : 0.0;
+        const savedS = nTime - dTime;
+        const savedPct = nTime > 1e-5 ? (100.0 * savedS) / nTime : 0.0;
+        const nFeed = nOp && nOp.millEngT > 1e-6 ? nOp.feedWeighted / nOp.millEngT : 0.0;
+        const dFeed = dOp && dOp.millEngT > 1e-6 ? dOp.feedWeighted / dOp.millEngT : 0.0;
+        const nOptPct = nOp && nOp.millEngT > 1e-6 ? (100.0 * nOp.localOptFeedT) / nOp.millEngT : null;
+        const dOptPct = dOp && dOp.millEngT > 1e-6 ? (100.0 * dOp.localOptFeedT) / dOp.millEngT : null;
+        const nAePct = nOp && nOp.millEngT > 1e-6 ? nOp.aePctWeighted / nOp.millEngT : 0.0;
+        const dAePct = dOp && dOp.millEngT > 1e-6 ? dOp.aePctWeighted / dOp.millEngT : 0.0;
+        const nHex = nOp && nOp.millEngT > 1e-6 ? nOp.hexWeighted / nOp.millEngT : 0.0;
+        const dHex = dOp && dOp.millEngT > 1e-6 ? dOp.hexWeighted / dOp.millEngT : 0.0;
+        let topLimit = "—";
+        if (dOp && dOp.limitTimeMap.size > 0) {
+          let bestV = -1;
+          for (const [lk, lv] of dOp.limitTimeMap.entries()) {
+            if (lv > bestV) {
+              bestV = lv;
+              topLimit = lk;
+            }
+          }
+        }
+        return {
+          opKey: ok,
+          opIndex: ref.opIndex,
+          opKind: ref.opKind,
+          shortKind: ref.shortKind,
+          workOffset: ref.workOffset,
+          toolNumber: ref.toolNumber,
+          naiveTimeS: nTime,
+          diffcamTimeS: dTime,
+          timeSavedS: savedS,
+          timeSavedPct: savedPct,
+          naiveFeedMmS: nFeed,
+          diffcamFeedMmS: dFeed,
+          naiveOptFeedPct: nOptPct,
+          diffcamOptFeedPct: dOptPct,
+          naiveAePct: nAePct,
+          diffcamAePct: dAePct,
+          naiveHexMm: nHex,
+          diffcamHexMm: dHex,
+          naivePeakDeflPct: nOp ? nOp.peakDeflPct : 0.0,
+          diffcamPeakDeflPct: dOp ? dOp.peakDeflPct : 0.0,
+          primaryLimit: topLimit,
+        };
+      })
+      .sort((a, b) => a.opIndex - b.opIndex);
+
+    // Per-tool merged table
+    const toolNums = new Set([...naive.toolMap.keys(), ...diffcam.toolMap.keys()]);
+    const tools = Array.from(toolNums)
+      .sort((a, b) => a - b)
+      .map((tn) => {
+        const nt = naive.toolMap.get(tn) || null;
+        const dt = diffcam.toolMap.get(tn) || null;
+        const ref = dt || nt;
+        const dDen = dt ? Math.max(dt.millEngT, 1e-6) : 1.0;
+        const nDen = nt ? Math.max(nt.millEngT, 1e-6) : 1.0;
+        let topLim = "Optimal Chipload";
+        if (dt && dt.limitTimeMap.size > 0) {
+          let bestV = -1;
+          for (const [lk, lv] of dt.limitTimeMap.entries()) {
+            if (lv > bestV) {
+              bestV = lv;
+              topLim = lk;
+            }
+          }
+        }
+        return {
+          toolNumber: tn,
+          label: ref.label,
+          diameterMm: ref.diameterMm,
+          flutes: ref.flutes,
+          stickoutMm: ref.stickoutMm,
+          rpm: ref.rpm,
+          achievedSfm: ref.achievedSfm,
+          targetSfm: ref.targetSfm,
+          sfmOptimalityPct: ref.sfmOptimalityPct,
+          rpmLimited: ref.rpmLimited,
+          naiveMeanFeedMmS: nt ? nt.feedWeighted / nDen : 0.0,
+          diffcamMeanFeedMmS: dt ? dt.feedWeighted / dDen : 0.0,
+          diffcamMinFeedMmS: dt && Number.isFinite(dt.minFeedMmS) ? dt.minFeedMmS : 0.0,
+          diffcamMaxFeedMmS: dt ? dt.maxFeedMmS : 0.0,
+          targetHexMm: dt ? dt.targetHexWeighted / dDen : nt ? nt.targetHexWeighted / nDen : 0.0,
+          naiveMeanHexMm: nt ? nt.hexWeighted / nDen : 0.0,
+          diffcamMeanHexMm: dt ? dt.hexWeighted / dDen : 0.0,
+          naiveOptFeedPct: nt ? (100.0 * nt.localOptFeedT) / nDen : 0.0,
+          diffcamOptFeedPct: dt ? (100.0 * dt.localOptFeedT) / dDen : 0.0,
+          naivePeakDeflPct: nt ? nt.peakDeflPct : 0.0,
+          diffcamPeakDeflPct: dt ? dt.peakDeflPct : 0.0,
+          primaryLimit: topLim,
+        };
+      });
+
+    const timeSavedS = naive.totalTimeS - diffcam.totalTimeS;
+    const timeSavedPct = naive.totalTimeS > 1e-6 ? (100.0 * timeSavedS) / naive.totalTimeS : 0.0;
+    const speedupFactor = diffcam.totalTimeS > 1e-6 ? naive.totalTimeS / diffcam.totalTimeS : 1.0;
+    const airTimeSavedS = naive.airCutTimeS - diffcam.airCutTimeS;
+    const airTimeSavedPct = naive.airCutTimeS > 1e-6 ? (100.0 * airTimeSavedS) / naive.airCutTimeS : 0.0;
+
+    return {
+      caseId: String((caseData && caseData.case_id) || "part"),
+      partTitle: String((caseData && (caseData.part_title || caseData.case_id)) || "Machined Part"),
+      family: String((caseData && caseData.family) || "cad"),
+      settings: {
+        speedPolicy: "optimal_chipload",
+        aggressiveness,
+        optimizationGoal,
+        nativeBaselineMode,
+        stockMaterialId: stockMat.id,
+        stockLabel: stockMat.label,
+        toolMaterialId: toolMat.id,
+        toolLabel: toolMat.label,
+        machineLabel: String(machineConfig.label || "Haas Mini Mill"),
+        machineMaxRpm: Number(machineConfig.max_rpm || 5000),
+        machinePowerKw: Number(machineConfig.spindle_power_kw || 5.6),
+        machineMaxFeedMmS: Number(machineConfig.max_feed_mm_s || 50.0),
+      },
+      baseRes,
+      naive,
+      diffcam,
+      operations,
+      tools,
+      series: {
+        nBuckets,
+        maxTotalTimeS,
+        byProgress: {
+          naive: naive.byProgress,
+          diffcam: diffcam.byProgress,
+        },
+        byTime: {
+          naive: naive.byTime,
+          diffcam: diffcam.byTime,
+        },
+      },
+      deltas: {
+        timeSavedS,
+        timeSavedPct,
+        speedupFactor,
+        airTimeSavedS,
+        airTimeSavedPct,
+        feedOptDeltaPct: diffcam.localOptFeedPct - naive.localOptFeedPct,
+        chiploadOptDeltaPct: diffcam.localOptHexPct - naive.localOptHexPct,
+        overLimitDeltaPct: naive.overLimitTimePct - diffcam.overLimitTimePct,
+        peakDeflDeltaPct: naive.peakDeflPct - diffcam.peakDeflPct,
+        compositeDelta: Number((diffcam.score.total - naive.score.total).toFixed(1)),
+      },
+    };
+  }
+
+  function buildCompareTimeBreakdownSvg(comparison) {
+    const W = 860;
+    const H = 160;
+    const barX = 165;
+    const barW = 545;
+    const barH = 30;
+    const n = comparison.naive;
+    const d = comparison.diffcam;
+    const maxT = Math.max(n.totalTimeS, d.totalTimeS, 1e-6);
+
+    const rows = [
+      { label: "Naive / Native CAM", y: 24, data: n, isDiffcam: false },
+      { label: "DiffCAM (Opt. Mode)", y: 78, data: d, isDiffcam: true },
+    ];
+
+    const children = [
+      svgEl("rect", { x: 0, y: 0, width: W, height: H, rx: 6, class: "cmp-svg-bg" }),
+    ];
+
+    for (const r of rows) {
+      children.push(
+        svgEl("text", { x: 12, y: r.y + 19, class: "cmp-svg-row-lbl" }, [r.label])
+      );
+      const segments = [
+        { val: r.data.engagedTimeS, cls: "cmp-bar-engaged", name: "Engaged" },
+        { val: r.data.airCutTimeS, cls: "cmp-bar-air", name: "Air-Cut" },
+        { val: r.data.rapidTimeS, cls: "cmp-bar-rapid", name: "Rapid/ATC" },
+        { val: r.data.probingTimeS, cls: "cmp-bar-probe", name: "Probe" },
+      ];
+      let xCur = barX;
+      for (const seg of segments) {
+        const w = Math.max(0, (Number(seg.val || 0) / maxT) * barW);
+        if (w >= 0.8) {
+          children.push(
+            svgEl("rect", { x: xCur.toFixed(1), y: r.y, width: w.toFixed(1), height: barH, class: seg.cls })
+          );
+          if (w >= 48) {
+            children.push(
+              svgEl("text", {
+                x: (xCur + w * 0.5).toFixed(1),
+                y: r.y + 19,
+                "text-anchor": "middle",
+                class: "cmp-svg-bar-txt",
+              }, [formatTime(seg.val)])
+            );
+          }
+          xCur += w;
+        }
+      }
+      if (r.isDiffcam && comparison.deltas.timeSavedS > 0.05) {
+        const savedW = Math.max(0, (comparison.deltas.timeSavedS / maxT) * barW);
+        if (savedW >= 4) {
+          children.push(
+            svgEl("rect", {
+              x: xCur.toFixed(1),
+              y: r.y + 3,
+              width: savedW.toFixed(1),
+              height: barH - 6,
+              rx: 3,
+              class: "cmp-bar-saved",
+            })
+          );
+        }
+      }
+      const totalLabel = r.isDiffcam && comparison.deltas.timeSavedS >= 0.05
+        ? formatTime(r.data.totalTimeS) + " (-" + comparison.deltas.timeSavedPct.toFixed(1) + "%)"
+        : formatTime(r.data.totalTimeS);
+      children.push(
+        svgEl("text", {
+          x: barX + barW + 14,
+          y: r.y + 19,
+          class: r.isDiffcam ? "cmp-svg-total-win" : "cmp-svg-total-lbl",
+        }, [totalLabel])
+      );
+    }
+
+    const legendItems = [
+      { cls: "cmp-bar-engaged", text: "Engaged Milling" },
+      { cls: "cmp-bar-air", text: "Air-Cut G1" },
+      { cls: "cmp-bar-rapid", text: "G0 Rapids & ATC" },
+      { cls: "cmp-bar-probe", text: "WIPS Probing" },
+      { cls: "cmp-bar-saved", text: "Machine Time Saved" },
+    ];
+    let lx = barX;
+    for (const li of legendItems) {
+      children.push(svgEl("rect", { x: lx, y: 130, width: 12, height: 12, rx: 2, class: li.cls }));
+      children.push(svgEl("text", { x: lx + 17, y: 140, class: "cmp-svg-legend-txt" }, [li.text]));
+      lx += 135;
+    }
+
+    return svgEl("svg", { viewBox: "0 0 " + W + " " + H, class: "cmp-breakdown-svg", role: "img", "aria-label": "Machine time breakdown comparison" }, children);
+  }
+
+  function buildPolylineSegmentsD(points, xFn, yFn) {
+    let dStr = "";
+    let penDown = false;
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      if (pt === null || pt === undefined || !Number.isFinite(pt.y)) {
+        penDown = false;
+        continue;
+      }
+      const px = xFn(pt.x, i).toFixed(1);
+      const py = yFn(pt.y).toFixed(1);
+      dStr += (penDown ? " L " : " M ") + px + " " + py;
+      penDown = true;
+    }
+    return dStr.trim();
+  }
+
+  function buildCompareDualSeriesSvg(spec) {
+    const W = 540;
+    const H = 205;
+    const padL = 48;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const naivePts = Array.isArray(spec.naivePoints) ? spec.naivePoints : [];
+    const diffPts = Array.isArray(spec.diffcamPoints) ? spec.diffcamPoints : [];
+    const yMin = Number(spec.yMin !== undefined ? spec.yMin : 0);
+    const yMax = Math.max(yMin + 1e-6, Number(spec.yMax !== undefined ? spec.yMax : 100));
+    const xMax = Math.max(1e-6, Number(spec.xMax !== undefined ? spec.xMax : 100));
+
+    const mapX = (xVal) => padL + Math.max(0, Math.min(1, Number(xVal) / xMax)) * plotW;
+    const mapY = (yVal) => {
+      const clamped = Math.max(yMin, Math.min(yMax, Number(yVal)));
+      const frac = (clamped - yMin) / (yMax - yMin);
+      return padT + plotH * (1.0 - frac);
+    };
+
+    const children = [
+      svgEl("rect", { x: 0, y: 0, width: W, height: H, rx: 6, class: "cmp-svg-bg" }),
+    ];
+
+    if (spec.bandMin !== undefined && spec.bandMax !== undefined) {
+      const yTop = mapY(spec.bandMax);
+      const yBot = mapY(spec.bandMin);
+      if (yBot > yTop) {
+        children.push(
+          svgEl("rect", {
+            x: padL,
+            y: yTop.toFixed(1),
+            width: plotW,
+            height: (yBot - yTop).toFixed(1),
+            class: "cmp-band-opt",
+          })
+        );
+      }
+    }
+
+    const nTicks = 4;
+    for (let k = 0; k <= nTicks; k++) {
+      const yVal = yMin + ((yMax - yMin) * k) / nTicks;
+      const py = mapY(yVal);
+      children.push(
+        svgEl("line", { x1: padL, y1: py.toFixed(1), x2: padL + plotW, y2: py.toFixed(1), class: "cmp-svg-grid" })
+      );
+      const lbl = spec.formatY ? spec.formatY(yVal) : yVal.toFixed(1);
+      children.push(
+        svgEl("text", { x: padL - 6, y: (py + 3.5).toFixed(1), "text-anchor": "end", class: "cmp-svg-axis-lbl" }, [lbl])
+      );
+    }
+
+    for (let k = 0; k <= 4; k++) {
+      const xv = (xMax * k) / 4;
+      const px = mapX(xv);
+      children.push(
+        svgEl("line", { x1: px.toFixed(1), y1: padT, x2: px.toFixed(1), y2: padT + plotH, class: "cmp-svg-grid" })
+      );
+      const xLbl = spec.formatX ? spec.formatX(xv) : xv.toFixed(0);
+      children.push(
+        svgEl("text", { x: px.toFixed(1), y: padT + plotH + 15, "text-anchor": "middle", class: "cmp-svg-axis-lbl" }, [xLbl])
+      );
+    }
+
+    if (spec.targetY !== undefined && spec.targetY >= yMin && spec.targetY <= yMax) {
+      const ty = mapY(spec.targetY);
+      children.push(
+        svgEl("line", { x1: padL, y1: ty.toFixed(1), x2: padL + plotW, y2: ty.toFixed(1), class: "cmp-line-target" })
+      );
+    }
+
+    if (spec.limitY !== undefined && spec.limitY >= yMin && spec.limitY <= yMax) {
+      const ly = mapY(spec.limitY);
+      children.push(
+        svgEl("line", { x1: padL, y1: ly.toFixed(1), x2: padL + plotW, y2: ly.toFixed(1), class: "cmp-line-limit" })
+      );
+      if (spec.limitLabel) {
+        children.push(
+          svgEl("text", { x: padL + plotW - 4, y: (ly - 4).toFixed(1), "text-anchor": "end", class: "cmp-svg-limit-lbl" }, [spec.limitLabel])
+        );
+      }
+    }
+
+    const naiveD = buildPolylineSegmentsD(naivePts, mapX, mapY);
+    if (naiveD) {
+      children.push(svgEl("path", { d: naiveD, class: "cmp-line-naive" }));
+    }
+    const diffD = buildPolylineSegmentsD(diffPts, mapX, mapY);
+    if (diffD) {
+      children.push(svgEl("path", { d: diffD, class: "cmp-line-diffcam" }));
+    }
+
+    children.push(
+      svgEl("rect", { x: padL, y: padT, width: plotW, height: plotH, class: "cmp-svg-frame" })
+    );
+    if (spec.xLabel) {
+      children.push(
+        svgEl("text", { x: (padL + plotW * 0.5).toFixed(1), y: H - 5, "text-anchor": "middle", class: "cmp-svg-axis-title" }, [spec.xLabel])
+      );
+    }
+
+    return svgEl("svg", { viewBox: "0 0 " + W + " " + H, class: "cmp-chart-svg", role: "img", "aria-label": String(spec.title || "Comparison chart") }, children);
+  }
+
+  function buildCompareSuiteBarSvg(casesList) {
+    const items = (Array.isArray(casesList) ? casesList : []).slice(0, 24);
+    const rowH = 26;
+    const padT = 28;
+    const padB = 18;
+    const W = 940;
+    const H = Math.max(90, padT + items.length * rowH + padB);
+    const lblW = 200;
+    const barMaxW = 540;
+
+    let maxT = 1.0;
+    for (const c of items) {
+      maxT = Math.max(maxT, Number(c.nominal_cycle_time_s || 0), Number(c.chipload_cycle_time_s || c.ste_cycle_time_s || 0));
+    }
+
+    const children = [
+      svgEl("rect", { x: 0, y: 0, width: W, height: H, rx: 6, class: "cmp-svg-bg" }),
+      svgEl("rect", { x: lblW, y: 8, width: 12, height: 10, rx: 2, class: "cmp-suite-bar-naive" }),
+      svgEl("text", { x: lblW + 17, y: 17, class: "cmp-svg-legend-txt" }, ["Naive / Native CAM"]),
+      svgEl("rect", { x: lblW + 160, y: 8, width: 12, height: 10, rx: 2, class: "cmp-suite-bar-diffcam" }),
+      svgEl("text", { x: lblW + 177, y: 17, class: "cmp-svg-legend-txt" }, ["DiffCAM (Optimization Mode)"]),
+    ];
+
+    items.forEach((c, idx) => {
+      const y = padT + idx * rowH;
+      const nomT = Number(c.nominal_cycle_time_s || 0);
+      const diffT = Number(c.chipload_cycle_time_s !== undefined ? c.chipload_cycle_time_s : c.ste_cycle_time_s || nomT);
+      const gainPct = nomT > 1e-6 ? ((nomT - diffT) / nomT) * 100.0 : 0.0;
+      const wNom = Math.max(2, (nomT / maxT) * barMaxW);
+      const wDiff = Math.max(2, (diffT / maxT) * barMaxW);
+
+      children.push(
+        svgEl("text", { x: 10, y: y + 15, class: "cmp-svg-suite-lbl" }, [String(c.case_id || "").slice(0, 26)])
+      );
+      children.push(
+        svgEl("rect", { x: lblW, y: y + 2, width: wNom.toFixed(1), height: 8, rx: 2, class: "cmp-suite-bar-naive" })
+      );
+      children.push(
+        svgEl("rect", { x: lblW, y: y + 12, width: wDiff.toFixed(1), height: 9, rx: 2, class: "cmp-suite-bar-diffcam" })
+      );
+      children.push(
+        svgEl("text", { x: lblW + Math.max(wNom, wDiff) + 10, y: y + 16, class: gainPct >= 0 ? "cmp-svg-total-win" : "cmp-svg-total-lbl" }, [
+          formatTime(diffT) + " vs " + formatTime(nomT) + " (" + (gainPct >= 0 ? "-" : "+") + Math.abs(gainPct).toFixed(1) + "%)",
+        ])
+      );
+    });
+
+    return svgEl("svg", { viewBox: "0 0 " + W + " " + H, class: "cmp-suite-svg", role: "img", "aria-label": "Multi-part cycle time comparison" }, children);
+  }
+
+  function formatCompareReportMarkdown(comparison, units) {
+    const u = normalizeDisplayUnits(units || "mm");
+    const c = comparison;
+    const n = c.naive;
+    const d = c.diffcam;
+    const fmtSignedS = (v) => (v >= 0 ? "-" : "+") + Math.abs(v).toFixed(2) + " s";
+    const fmtSignedPct = (v) => (v >= 0 ? "-" : "+") + Math.abs(v).toFixed(1) + "%";
+    const fmtDeltaPp = (v) => (v >= 0 ? "+" : "-") + Math.abs(v).toFixed(1) + " pp";
+    const lines = [
+      "# DiffCAM vs Naive / Native CAM — Optimization Mode Report",
+      "",
+      "- **Part**: `" + c.caseId + "` (" + c.partTitle + ")",
+      "- **Mode**: Optimization Mode (Optimal Chipload — Feeds & Speeds)",
+      "- **Stock Material**: " + c.settings.stockLabel,
+      "- **Tool Material**: " + c.settings.toolLabel,
+      "- **Machine**: " + c.settings.machineLabel + " (" + Math.round(c.settings.machineMaxRpm) + " RPM max, " + c.settings.machinePowerKw.toFixed(1) + " kW)",
+      "- **Cut Aggressiveness**: " + Math.round(c.settings.aggressiveness * 100) + "%",
+      "",
+      "## Summary Comparison",
+      "",
+      "| Metric | Naive / Native CAM | DiffCAM (Opt. Mode) | Delta |",
+      "|---|---:|---:|---:|",
+      "| Machine Cycle Time | " + n.totalTimeS.toFixed(2) + " s | " + d.totalTimeS.toFixed(2) + " s | " + fmtSignedS(c.deltas.timeSavedS) + " (" + fmtSignedPct(c.deltas.timeSavedPct) + ") |",
+      "| Engaged Cutting Time | " + n.engagedTimeS.toFixed(2) + " s (" + n.engagedPct.toFixed(1) + "%) | " + d.engagedTimeS.toFixed(2) + " s (" + d.engagedPct.toFixed(1) + "%) | " + (d.engagedTimeS - n.engagedTimeS >= 0 ? "+" : "-") + Math.abs(d.engagedTimeS - n.engagedTimeS).toFixed(2) + " s |",
+      "| Air-Cutting Time (G1) | " + n.airCutTimeS.toFixed(2) + " s (" + n.airCutPct.toFixed(1) + "%) | " + d.airCutTimeS.toFixed(2) + " s (" + d.airCutPct.toFixed(1) + "%) | " + fmtSignedS(c.deltas.airTimeSavedS) + " (" + fmtSignedPct(c.deltas.airTimeSavedPct) + ") |",
+      "| Feed Optimality (+/-15% Local F*) | " + n.localOptFeedPct.toFixed(1) + "% | " + d.localOptFeedPct.toFixed(1) + "% | " + fmtDeltaPp(c.deltas.feedOptDeltaPct) + " |",
+      "| Feed Tracking MAPE | " + n.feedMapePct.toFixed(1) + "% | " + d.feedMapePct.toFixed(1) + "% | " + fmtDeltaPp(d.feedMapePct - n.feedMapePct) + " |",
+      "| Mean Cut Feed | " + formatFeedShort(n.meanCutFeedMmS, u) + " | " + formatFeedShort(d.meanCutFeedMmS, u) + " | " + formatFeedShort(d.meanCutFeedMmS - n.meanCutFeedMmS, u) + " |",
+      "| Chip-Load Optimality (Local Band) | " + n.localOptHexPct.toFixed(1) + "% | " + d.localOptHexPct.toFixed(1) + "% | " + fmtDeltaPp(c.deltas.chiploadOptDeltaPct) + " |",
+      "| Mean Chip Load h_ex | " + formatChipShort(n.meanHexMm, u) + " | " + formatChipShort(d.meanHexMm, u) + " | — |",
+      "| Mean / Peak Engagement a_e %D | " + n.meanAePct.toFixed(1) + "% / " + n.peakAePct.toFixed(1) + "% | " + d.meanAePct.toFixed(1) + "% / " + d.peakAePct.toFixed(1) + "% | — |",
+      "| Peak Tool Deflection (% Limit) | " + n.peakDeflPct.toFixed(1) + "% | " + d.peakDeflPct.toFixed(1) + "% | " + fmtDeltaPp(d.peakDeflPct - n.peakDeflPct) + " |",
+      "| Over-Limit Time (>100% Cap) | " + n.overLimitTimePct.toFixed(1) + "% | " + d.overLimitTimePct.toFixed(1) + "% | " + fmtDeltaPp(-c.deltas.overLimitDeltaPct) + " |",
+      "| Composite Optimality Score | " + n.score.total.toFixed(1) + " / 100 | " + d.score.total.toFixed(1) + " / 100 | " + (c.deltas.compositeDelta >= 0 ? "+" : "-") + Math.abs(c.deltas.compositeDelta).toFixed(1) + " |",
+      "",
+    ];
+    if (c.operations.length > 0) {
+      lines.push("## Per-Operation Breakdown", "", "| Op | WCS | Tool | Naive Time | DiffCAM Time | Delta | Naive Opt% | DiffCAM Opt% | Naive Peak Defl | DiffCAM Peak Defl |", "|---|---|---|---:|---:|---:|---:|---:|---:|---:|");
+      for (const op of c.operations) {
+        lines.push(
+          "| Op" + op.opIndex + " " + op.shortKind +
+            " | " + op.workOffset +
+            " | T" + op.toolNumber +
+            " | " + op.naiveTimeS.toFixed(1) + "s" +
+            " | " + op.diffcamTimeS.toFixed(1) + "s" +
+            " | " + (op.timeSavedPct >= 0 ? "-" : "+") + Math.abs(op.timeSavedPct).toFixed(1) + "%" +
+            " | " + (op.naiveOptFeedPct !== null ? op.naiveOptFeedPct.toFixed(0) + "%" : "—") +
+            " | " + (op.diffcamOptFeedPct !== null ? op.diffcamOptFeedPct.toFixed(0) + "%" : "—") +
+            " | " + op.naivePeakDeflPct.toFixed(0) + "%" +
+            " | " + op.diffcamPeakDeflPct.toFixed(0) + "% |"
+        );
+      }
+      lines.push("");
+    }
+    return lines.join("\n");
+  }
+
+  function mathEl(tag, attrs, children) {
+    const node = document.createElementNS(MATHML_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined) continue;
+        if (k === "className") {
+          node.setAttribute("class", String(v));
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        if (child === null || child === undefined || child === false) continue;
+        if (typeof child === "string" || typeof child === "number") {
+          node.appendChild(document.createTextNode(String(child)));
+        } else {
+          node.appendChild(child);
+        }
+      }
+    }
+    return node;
+  }
+
+  const LATEX_SYMBOL_MAP = {
+    Delta: "\u0394",
+    phi: "\u03c6",
+    Phi: "\u03a6",
+    mu: "\u03bc",
+    sigma: "\u03c3",
+    eta: "\u03b7",
+    psi: "\u03c8",
+    pi: "\u03c0",
+    tau: "\u03c4",
+    delta: "\u03b4",
+    alpha: "\u03b1",
+    beta: "\u03b2",
+    sum: "\u2211",
+    times: "\u00d7",
+    cdot: "\u00b7",
+    pm: "\u00b1",
+    le: "\u2264",
+    leq: "\u2264",
+    ge: "\u2265",
+    geq: "\u2265",
+    neq: "\u2260",
+    to: "\u2192",
+    rightarrow: "\u2192",
+    approx: "\u2248",
+    infty: "\u221e",
+    "%": "%",
+    "|": "\u2016",
+    ",": "\u2009",
+    ";": "\u2005",
+    " ": " ",
+    "{": "{",
+    "}": "}",
+  };
+
+  const LATEX_FUNC_SET = new Set(["max", "min", "sin", "cos", "tan", "arccos", "ln", "log"]);
+
+  function buildLatexMathMl(latexStr) {
+    const src = String(latexStr || "");
+    const len = src.length;
+    let pos = 0;
+
+    function skipWs() {
+      while (pos < len && /\s/.test(src[pos])) pos++;
+    }
+
+    function readBracedText() {
+      skipWs();
+      if (pos < len && src[pos] === "{") {
+        pos++;
+        let depth = 1;
+        let out = "";
+        while (pos < len && depth > 0) {
+          const ch = src[pos++];
+          if (ch === "{") {
+            depth++;
+            out += ch;
+          } else if (ch === "}") {
+            depth--;
+            if (depth > 0) out += ch;
+          } else {
+            out += ch;
+          }
+        }
+        return out;
+      }
+      return pos < len ? src[pos++] : "";
+    }
+
+    function wrapRow(nodes) {
+      if (nodes.length === 0) return mathEl("mrow", null, []);
+      if (nodes.length === 1) return nodes[0];
+      return mathEl("mrow", null, nodes);
+    }
+
+    function parseAtom() {
+      skipWs();
+      if (pos >= len) return null;
+      const ch = src[pos];
+      if (ch === "{") {
+        pos++;
+        const inner = parseSequence("}");
+        if (pos < len && src[pos] === "}") pos++;
+        return wrapRow(inner);
+      }
+      if (ch === "\\") {
+        pos++;
+        if (pos >= len) return mathEl("mo", null, ["\\"]);
+        let cmd = "";
+        if (/[A-Za-z]/.test(src[pos])) {
+          while (pos < len && /[A-Za-z]/.test(src[pos])) cmd += src[pos++];
+        } else {
+          cmd = src[pos++];
+        }
+        if (cmd === "frac") {
+          const num = parseAtom() || mathEl("mrow", null, []);
+          const den = parseAtom() || mathEl("mrow", null, []);
+          return mathEl("mfrac", null, [num, den]);
+        }
+        if (cmd === "sqrt") {
+          const body = parseAtom() || mathEl("mrow", null, []);
+          return mathEl("msqrt", null, [body]);
+        }
+        if (cmd === "text" || cmd === "mathrm" || cmd === "operatorname") {
+          const txt = readBracedText();
+          return mathEl("mtext", null, [txt]);
+        }
+        if (cmd === "left" || cmd === "right") {
+          skipWs();
+          let delim = pos < len ? src[pos++] : "";
+          if (delim === "\\") {
+            let dCmd = "";
+            while (pos < len && /[A-Za-z]/.test(src[pos])) dCmd += src[pos++];
+            if (!dCmd && pos < len) dCmd = src[pos++];
+            delim = LATEX_SYMBOL_MAP[dCmd] || dCmd;
+          }
+          if (delim === ".") return null;
+          return mathEl("mo", { stretchy: "true" }, [delim]);
+        }
+        if (LATEX_FUNC_SET.has(cmd)) {
+          return mathEl("mi", { mathvariant: "normal" }, [cmd]);
+        }
+        if (Object.prototype.hasOwnProperty.call(LATEX_SYMBOL_MAP, cmd)) {
+          return mathEl("mo", null, [LATEX_SYMBOL_MAP[cmd]]);
+        }
+        return mathEl("mtext", null, ["\\" + cmd]);
+      }
+      if (/[0-9.]/.test(ch)) {
+        let num = "";
+        while (pos < len && /[0-9.]/.test(src[pos])) num += src[pos++];
+        return mathEl("mn", null, [num]);
+      }
+      if (/[A-Za-z]/.test(ch)) {
+        pos++;
+        return mathEl("mi", null, [ch]);
+      }
+      pos++;
+      return mathEl("mo", null, [ch]);
+    }
+
+    function parseScripted() {
+      let base = parseAtom();
+      if (!base) return null;
+      let sub = null;
+      let sup = null;
+      for (let pass = 0; pass < 2; pass++) {
+        skipWs();
+        if (pos < len && src[pos] === "_" && sub === null) {
+          pos++;
+          sub = parseAtom() || mathEl("mrow", null, []);
+        } else if (pos < len && src[pos] === "^" && sup === null) {
+          pos++;
+          sup = parseAtom() || mathEl("mrow", null, []);
+        } else {
+          break;
+        }
+      }
+      if (sub && sup) return mathEl("msubsup", null, [base, sub, sup]);
+      if (sub) return mathEl("msub", null, [base, sub]);
+      if (sup) return mathEl("msup", null, [base, sup]);
+      return base;
+    }
+
+    function parseSequence(stopChar) {
+      const items = [];
+      while (pos < len) {
+        skipWs();
+        if (pos >= len) break;
+        if (stopChar && src[pos] === stopChar) break;
+        const node = parseScripted();
+        if (node) items.push(node);
+      }
+      return items;
+    }
+
+    const seq = parseSequence(null);
+    return mathEl("math", { display: "inline", className: "cmp-mathml" }, [wrapRow(seq)]);
+  }
+
+  const COMPARE_TOOLTIPS = {
+    optMode: {
+      title: "Optimization Mode (Optimal Chipload)",
+      english:
+        "Evaluates Naive/Native CAM at a fixed nominal feed per tool, while DiffCAM solves station-level feedrates for each segment's local depth and width of cut subject to machine power, torque, force, and tool deflection caps.",
+      latex: "F_i^* = \\min\\left(F_{\\text{chip}}(a_{p,i}, a_{e,i}),\\; F_{\\max,\\text{mech}}\\right)",
+    },
+    stockMat: {
+      title: "Workpiece Stock Material",
+      english:
+        "Sets specific cutting power K_p, reference surface speed (SFM), reference chip load, and ideal radial/axial engagement fractions for the clean-room physics engine.",
+      latex: "P_i = K_p \\cdot \\text{MRR}_i = K_p \\cdot a_{p,i} \\cdot a_{e,i} \\cdot F_i",
+    },
+    toolMat: {
+      title: "Tool Substrate & Coating",
+      english:
+        "Determines Young's modulus E (tool bending stiffness), torsional yield strength, allowable deflection ratio, and SFM/chipload multipliers.",
+      latex: "\\delta_{\\max} = \\eta_{\\text{dev}} \\cdot L_{\\text{stickout}}",
+    },
+    machineProfile: {
+      title: "Machine Profile Envelope",
+      english:
+        "Supplies spindle RPM bounds, spindle power ceiling P_max, torque limit tau_max, cutting force limit, and maximum axis feedrate.",
+      latex: "P_i \\le P_{\\max},\\; \\tau_i \\le \\tau_{\\max},\\; F_i \\le F_{\\max}",
+    },
+    maxRpm: {
+      title: "Maximum Spindle Speed (RPM)",
+      english:
+        "Caps commanded spindle RPM when desired surface speed SFM exceeds machine spindle capacity, proportionally limiting attainable feedrate at fixed chipload.",
+      latex: "\\text{RPM} = \\min\\left(\\text{RPM}_{\\max},\\; \\frac{12 \\cdot \\text{SFM}}{\\pi \\cdot D}\\right)",
+    },
+    aggressiveness: {
+      title: "Cut Aggressiveness Multiplier",
+      english:
+        "Scales target chip load and speed target proportionally while still strictly enforcing spindle power curve, torque, cutting force, rubbing floor, and 3-segment deflection limits.",
+      latex: "f_{z,\\text{prog}} = \\alpha \\cdot f_{z,\\text{base}} \\cdot c_{\\text{thin}} \\cdot c_{\\text{load}}",
+    },
+    optGoal: {
+      title: "Optimization Objective",
+      english:
+        "Objective balancing material removal rate (MRR), Taylor tool life, deflection margin, and surface roughness Ra. Auto applies Surface Finish to finishing passes and Balanced/Max-MRR to roughing.",
+      latex: "J = \\text{MRR} \\cdot \\left(\\frac{T_{\\text{life}}}{45}\\right)^{\\gamma}",
+    },
+    nativeMode: {
+      title: "Native CAM Baseline Policy",
+      english:
+        "Safe Optimal Constant solves the highest constant feed per operation that keeps every engaged corner within 100% deflection, torque, and power limits; Nominal Cut Constant holds nominal-engagement feed without guarding corners.",
+      latex: "F_{\\text{native},k} = \\min_{i \\in \\text{Op}_k} F_{\\max}(a_{p,i}, a_{e,i}, \\text{RPM}_k)",
+    },
+    heroCycleTime: {
+      title: "Machine Cycle Time & Savings",
+      english:
+        "Total wall-clock cycle time (engaged cutting, air-cut G1, G0 rapids/ATC, and probing) computed with corner-blended acceleration kinematics, plus relative percentage saved vs Naive CAM.",
+      latex: "\\Delta T\\% = \\frac{T_{\\text{naive}} - T_{\\text{diffcam}}}{T_{\\text{naive}}} \\times 100\\%",
+    },
+    heroFeedOpt: {
+      title: "Local Feed Optimality (±15% F*)",
+      english:
+        "Fraction of engaged milling time where commanded feed F_i lies within ±15% of the physics-optimal local feed F*_i for that segment's exact (a_p, a_e).",
+      latex: "\\text{Opt}_{F} = \\frac{1}{T_{\\text{mill}}} \\sum_{0.85 \\le F_i / F_i^* \\le 1.15} \\Delta t_i \\times 100\\%",
+    },
+    heroChipOpt: {
+      title: "Local Chip-Load h_ex Optimality",
+      english:
+        "Fraction of engaged milling time where actual radial-thinned chip thickness h_ex stays inside the healthy cutting band [0.70, 1.25] of the local target h*_i (avoiding rubbing and chip overload).",
+      latex: "h_{\\text{ex},i} = f_{z,i} \\cdot \\psi(a_{e,i}/D),\\; 0.70 \\le \\frac{h_{\\text{ex},i}}{h_i^*} \\le 1.25",
+    },
+    heroEngDuty: {
+      title: "Engagement & Cutting Duty Ratio",
+      english:
+        "Share of non-rapid G1 cutting time actually removing metal (engaged) rather than cutting air, paired with time-weighted mean radial engagement %D and effective MRR.",
+      latex: "\\text{Duty}\\% = \\frac{T_{\\text{eng}}}{T_{\\text{eng}} + T_{\\text{air}}} \\times 100\\%",
+    },
+    heroSafetyComposite: {
+      title: "Safety & Composite Optimality Score",
+      english:
+        "Weighted 0–100 score combining Machine Time (25%), Feed Optimality (25%), Chip-Load Tracking (20%), Engagement & Duty (15%), and Mechanical Safety Margin (15%).",
+      latex: "S = 0.25 S_T + 0.25 S_F + 0.20 S_h + 0.15 S_E + 0.15 S_{\\text{safe}}",
+    },
+    pillar_time: {
+      title: "Pillar 1: Machine Time (25%)",
+      english:
+        "Normalized cycle-time efficiency relative to the faster of the two methods; 100 means shortest total wall-clock cycle time.",
+      latex: "S_T = 100 \\cdot \\frac{\\min(T_{\\text{naive}}, T_{\\text{diffcam}})}{T}",
+    },
+    pillar_feed: {
+      title: "Pillar 2: Feed Optimality (25%)",
+      english:
+        "Combines time spent within ±15% of local optimal feed F*_i (65% weight) and low feed tracking MAPE (35% weight).",
+      latex: "S_F = 0.65 \\cdot \\text{Opt}_F + 0.35 \\cdot \\max(0, 100 - \\text{MAPE}_F)",
+    },
+    pillar_chipload: {
+      title: "Pillar 3: Chip-Load Tracking (20%)",
+      english:
+        "Measures percentage of engaged milling time keeping true chip thickness h_ex within [0.70, 1.25] of the local physics target h*_i.",
+      latex: "S_h = \\text{Opt}_{h,\\text{local}}",
+    },
+    pillar_engagement: {
+      title: "Pillar 4: Engagement & Duty (15%)",
+      english:
+        "Rewards high engaged-vs-air cutting duty (60% weight) while penalizing excessive full/heavy slotting above 70% radial engagement (40% weight).",
+      latex: "S_E = 0.60 \\cdot \\text{Duty}\\% + 0.40 \\cdot \\max(0, 100 - 0.5 \\cdot \\text{Slot}_{>70}\\%)",
+    },
+    pillar_safety: {
+      title: "Pillar 5: Mechanical Safety (15%)",
+      english:
+        "Penalizes any duration spent above 100% deflection or spindle power limits as well as peak deflection overshoot beyond the 100% cap.",
+      latex: "S_{\\text{safe}} = 100 - 2.5 \\cdot \\text{OverLim}\\% - 0.25 \\cdot \\max(0, \\delta_{\\text{pk}}\\% - 100)",
+    },
+    timeDecompCard: {
+      title: "Live Physics-Reevaluated Time Decomposition",
+      english:
+        "Decomposes total cycle time into Engaged Milling, Air-Cut G1, G0 Rapids & ATC dwells, and WIPS Probing. Note: top figures re-evaluate every segment live using the clean-room engine, single nominal (a_p, a_e) baseline, and case rapid_mm_s/max_accel_mm_s2; manifest suite values below reflect the original per-operation TAMP export.",
+      latex: "T_{\\text{total}} = T_{\\text{eng}} + T_{\\text{air}} + T_{\\text{rapid}} + T_{\\text{probe}}",
+    },
+    axisProgress: {
+      title: "Cut Progress X-Axis (0–100%)",
+      english:
+        "Aligns both methods across 0–100% of their respective engaged milling time so local (a_p, a_e) feed, chip-load, and deflection peaks line up feature-by-feature.",
+      latex: "u = \\frac{t_{\\text{eng}}}{T_{\\text{eng}}} \\times 100\\%",
+    },
+    axisTime: {
+      title: "Wall-Clock Time X-Axis (s)",
+      english:
+        "Plots traces against actual elapsed machine time in seconds; DiffCAM's trace terminates earlier when the part finishes ahead of Naive CAM.",
+      latex: "t \\in [0,\\; \\max(T_{\\text{naive}}, T_{\\text{diffcam}})]",
+    },
+    chartFeedRatio: {
+      title: "Feed Optimality Ratio Trace",
+      english:
+        "Ratio of commanded feedrate F_i to the local physics-optimal feed F*_i at each engaged station. Inside [0.85, 1.15] (green band) is near-optimal.",
+      latex: "r_{F,i} = \\frac{F_i}{F_i^*(a_{p,i}, a_{e,i})}",
+    },
+    chartChipRatio: {
+      title: "Chip Load Ratio Trace",
+      english:
+        "Ratio of realized chip thickness h_ex to local physics target h*_i. Below 0.70 indicates rubbing/work-hardening risk; above 1.25 indicates chip overload.",
+      latex: "r_{h,i} = \\frac{h_{\\text{ex},i}}{h_i^*(a_{p,i}, a_{e,i})}",
+    },
+    chartAePct: {
+      title: "Radial Engagement Trace (%D)",
+      english:
+        "Stepover engagement a_e as a percentage of cutter diameter D along the path. Values >70% indicate heavy slotting or corner engagement spikes.",
+      latex: "a_e\\%D = \\frac{a_{e,i}}{D} \\times 100\\%",
+    },
+    chartDeflPct: {
+      title: "Tool Deflection Utilization Trace",
+      english:
+        "Instantaneous cantilever tool bending deflection expressed as a percentage of the maximum safe deflection limit. Values >100% exceed the safety cap.",
+      latex: "\\delta\\% = \\frac{F_{\\text{cut},i} \\cdot L^3}{3 E I \\cdot \\delta_{\\max}} \\times 100\\%",
+    },
+    m_totalTime: {
+      title: "Total Machine Cycle Time",
+      english: "Total blended-kinematics duration across all cutting, air, rapid, tool-change, and probe segments.",
+      latex: "T_{\\text{total}} = \\sum_i \\Delta t_i",
+    },
+    m_engagedTime: {
+      title: "Engaged Cutting Time",
+      english: "Time spent in material-removing G1/G2/G3 moves weighted by segment engaged fraction.",
+      latex: "T_{\\text{eng}} = \\sum_i \\Delta t_i \\cdot f_{\\text{eng},i}",
+    },
+    m_airTime: {
+      title: "Air-Cutting Time (G1)",
+      english: "Non-rapid G1 feed time where the cutter is not removing material; DiffCAM sprints unengaged G1 segments within machine limits.",
+      latex: "T_{\\text{air}} = \\sum_{i \\in \\text{G1}} \\Delta t_i \\cdot (1 - f_{\\text{eng},i})",
+    },
+    m_cutDuty: {
+      title: "Cutting Duty Ratio",
+      english: "Percentage of feed-mode time spent actively removing material rather than air-cutting.",
+      latex: "\\text{Duty}\\% = \\frac{T_{\\text{eng}}}{T_{\\text{eng}} + T_{\\text{air}}} \\times 100\\%",
+    },
+    m_effMrr: {
+      title: "Effective MRR (Cut + Air)",
+      english: "Total removed workpiece volume divided by total G1 cutting + air-cutting time.",
+      latex: "\\overline{\\text{MRR}}_{\\text{eff}} = \\frac{V_{\\text{removed}}}{T_{\\text{eng}} + T_{\\text{air}}}",
+    },
+    m_peakMrr: {
+      title: "Peak Instantaneous MRR",
+      english: "Maximum single-segment volumetric material removal rate observed across the program.",
+      latex: "\\text{MRR}_{\\text{peak}} = \\max_i \\frac{V_i}{\\Delta t_i}",
+    },
+    m_localFeedOpt: {
+      title: "Local Feed Optimality (±15% F*)",
+      english: "Percentage of engaged milling time where feed is within ±15% of local optimal feed F*(a_p, a_e).",
+      latex: "\\text{Opt}_F = \\frac{100}{T_{\\text{mill}}} \\sum_{0.85 \\le F_i/F_i^* \\le 1.15} \\Delta t_i",
+    },
+    m_feedMape: {
+      title: "Feed Tracking MAPE",
+      english: "Time-weighted Mean Absolute Percentage Error between commanded feed F_i and local optimal feed F*_i.",
+      latex: "\\text{MAPE}_F = \\frac{100}{T_{\\text{mill}}} \\sum_i \\Delta t_i \\left|\\frac{F_i}{F_i^*} - 1\\right|",
+    },
+    m_underOverFeed: {
+      title: "Under-Fed vs Over-Fed Time",
+      english: "Time spent running slower than 0.85 F* (wasted cycle time) vs faster than 1.15 F* (overload/deflection risk).",
+      latex: "r_{F,i} < 0.85 \\;\\text{vs}\\; r_{F,i} > 1.15",
+    },
+    m_cutFeedSpan: {
+      title: "Cut Feed [Min / Mean / Max]",
+      english: "Minimum, time-weighted mean, and maximum engaged milling feedrate plus adaptive dynamic span max/min.",
+      latex: "\\text{Span} = \\frac{F_{\\max}}{F_{\\min}}",
+    },
+    m_airSprintFeed: {
+      title: "Air-Cut Sprint Feed (Mean G1)",
+      english: "Time-weighted mean feedrate on unengaged G1 milling air moves.",
+      latex: "\\overline{F}_{\\text{air}} = \\frac{\\sum \\Delta t_{\\text{air},i} F_i}{\\sum \\Delta t_{\\text{air},i}}",
+    },
+    m_spindleSpeed: {
+      title: "Spindle Speed (SFM / RPM)",
+      english: "Achieved time-weighted surface feet per minute and RPM vs unconstrained target SFM.",
+      latex: "\\text{SFM} = \\frac{\\pi D \\cdot \\text{RPM}}{12}",
+    },
+    m_localHexOpt: {
+      title: "Chip-Load Optimality (Local Band)",
+      english: "Share of engaged milling time where true chip thickness h_ex is within [0.70, 1.25] of the local target h*_i.",
+      latex: "\\text{Opt}_h = \\frac{100}{T_{\\text{mill}}} \\sum_{0.70 \\le h_i/h_i^* \\le 1.25} \\Delta t_i",
+    },
+    m_rubbingOverChip: {
+      title: "Rubbing vs Over-Chip Time",
+      english: "Share of engaged time with thin rubbing chips (<0.70 h*) vs overloaded chips (>1.25 h*).",
+      latex: "h_i < 0.70 h_i^* \\;\\text{vs}\\; h_i > 1.25 h_i^*",
+    },
+    m_meanHex: {
+      title: "Mean Chip Thickness h_ex",
+      english: "Time-weighted average actual chip thickness after radial chip-thinning correction.",
+      latex: "\\overline{h}_{\\text{ex}} = \\frac{1}{T_{\\text{mill}}} \\sum_i \\Delta t_i h_{\\text{ex},i}",
+    },
+    m_aeStats: {
+      title: "Radial Engagement a_e %D (Mean / P95 / Peak)",
+      english: "Time-weighted mean, 95th percentile, and peak radial engagement as % of tool diameter, plus heavy slotting (>70%D) duration.",
+      latex: "a_e\\%D = \\frac{a_e}{D} \\times 100\\%",
+    },
+    m_apThinning: {
+      title: "Axial DOC a_p & Radial Chip Thinning",
+      english: "Mean/peak axial depth of cut and average radial chip-thinning feed boost multiplier c_thin.",
+      latex: "c_{\\text{thin,rad}} = \\frac{D}{2 \\sqrt{a_e (D - a_e)}} \\;\\text{for } a_e < 0.5 D",
+    },
+    m_peakDefl: {
+      title: "Peak Tool Deflection (% Safe Cap)",
+      english: "Maximum cantilever bending deflection across all engaged milling moves as % of allowable tool deflection.",
+      latex: "\\delta_{\\text{pk}}\\% = \\max_i \\left(\\delta_{\\text{opt},i}\\% \\cdot \\frac{F_i}{F_i^*}\\right)",
+    },
+    m_overLimit: {
+      title: "Over-Limit Duration (>100% Cap)",
+      english: "Percentage of engaged milling time exceeding 100.5% of allowable tool deflection or spindle power.",
+      latex: "\\text{OverLim}\\% = \\frac{100}{T_{\\text{mill}}} \\sum_{\\delta_i\\% > 100.5 \\text{ or } P_i\\% > 100.5} \\Delta t_i",
+    },
+    m_powerTorqueForce: {
+      title: "Peak Spindle Power / Torque / Force",
+      english: "Maximum spindle power (kW and % capacity), spindle torque (Nm), and tangential cutting force (N).",
+      latex: "\\tau = \\frac{1000 P}{\\omega},\\; F_{\\text{cut}} = 1.15 \\frac{\\tau}{R_{\\text{eff}}}",
+    },
+    m_xySafety: {
+      title: "XY Reshape & Posted Safety Oracle",
+      english: "Maximum trajectory XY reshaping displacement and dexel gouge/safety verification status.",
+      latex: "\\Delta XY_{\\max} = \\max_i \\|\\mathbf{p}_{i,\\text{opt}} - \\mathbf{p}_{i,\\text{nom}}\\|_2",
+    },
+    m_surfaceFinish: {
+      title: "Surface Finish (Wall Ra & G2/G3 Arcs)",
+      english: "Estimated kinematic wall roughness Ra and circular G2/G3 arc vs linear facet count.",
+      latex: "R_a \\approx \\frac{f_z^2}{32 r_{\\text{eff}}} + 0.35 \\cdot \\Delta_{\\text{chord}}",
+    },
+    m_toolLifeTorque: {
+      title: "Taylor Tool Life & Spindle/Tool Torque %",
+      english: "Extended duty-cycle-weighted Taylor tool life in minutes alongside peak spindle torque % and tool torsional strength utilization % from helical Kienzle quadrature.",
+      latex: "T = T_{\\text{ref}} \\cdot \\frac{\\pi/2}{\\phi} \\left(\\frac{V_{c,\\text{ref}}}{V_c}\\right)^{1/n} \\left(\\frac{h_{\\text{ref}}}{h_{\\max}}\\right)^{0.38}",
+    },
+    op_name: {
+      title: "Machining Operation",
+      english: "Sequential operation index and strategy classification (facing, roughing, contour finishing, drilling, or probing).",
+      latex: "\\text{Op}_k \\in \\{1, \\dots, N_{\\text{ops}}\\}",
+    },
+    op_wcsTool: {
+      title: "Work Offset & Tool",
+      english: "Active fixture work coordinate offset (G54/G55/G56) and ATC tool pocket number.",
+      latex: "\\text{WCS} \\in \\{\\text{G54}, \\text{G55}, \\text{G56}\\}",
+    },
+    op_time: {
+      title: "Operation Time (Naive → DiffCAM)",
+      english: "Total operation duration under Naive CAM vs DiffCAM in Optimization Mode.",
+      latex: "T_k = \\sum_{i \\in \\text{Op}_k} \\Delta t_i",
+    },
+    op_timeDelta: {
+      title: "Per-Operation Time Delta",
+      english: "Relative cycle-time reduction achieved by DiffCAM within this operation.",
+      latex: "\\Delta T_k\\% = \\frac{T_{k,\\text{naive}} - T_{k,\\text{diffcam}}}{T_{k,\\text{naive}}} \\times 100\\%",
+    },
+    op_meanFeed: {
+      title: "Operation Mean Cut Feed",
+      english: "Time-weighted mean engaged milling feedrate across segments in this operation.",
+      latex: "\\overline{F}_k = \\frac{\\sum_{i \\in \\text{Op}_k} \\Delta t_i F_i}{\\sum_{i \\in \\text{Op}_k} \\Delta t_i}",
+    },
+    op_feedOpt: {
+      title: "Operation Feed Optimality %",
+      english: "Share of engaged milling time in this operation staying within ±15% of local optimal feed F*_i.",
+      latex: "\\text{Opt}_{F,k} = \\frac{100}{T_{k,\\text{mill}}} \\sum_{0.85 \\le F_i/F_i^* \\le 1.15} \\Delta t_i",
+    },
+    op_meanAe: {
+      title: "Operation Mean Engagement a_e %D",
+      english: "Time-weighted mean radial stepover as a percentage of cutter diameter during this operation.",
+      latex: "\\overline{a}_{e,k}\\% = \\frac{\\sum \\Delta t_i (a_{e,i}/D)}{\\sum \\Delta t_i} \\times 100\\%",
+    },
+    op_peakDefl: {
+      title: "Operation Peak Deflection",
+      english: "Maximum tool bending deflection percentage in this operation (>100% violates safe limit).",
+      latex: "\\delta_{\\text{pk},k}\\% = \\max_{i \\in \\text{Op}_k} \\delta_i\\%",
+    },
+    op_limit: {
+      title: "Primary Active Constraint",
+      english: "Dominant physical limit governing feed/speed in this operation (Optimal Chipload, Spindle Max RPM, Deflection, Power, or Max Feed).",
+      latex: "\\arg\\min_c \\; u_c",
+    },
+    tl_num: {
+      title: "ATC Tool Number",
+      english: "Tool pocket index assigned by TAMP for this cutter.",
+      latex: "T_j",
+    },
+    tl_geom: {
+      title: "Cutter Diameter, Flutes & Stickout",
+      english: "Physical diameter D, flute count z, and gauge stickout length L controlling stiffness and tooth frequency.",
+      latex: "I = \\frac{\\pi (0.78 D)^4}{64},\\; f_{\\text{tooth}} = \\frac{\\text{RPM} \\cdot z}{60}",
+    },
+    tl_speed: {
+      title: "Spindle Speed & SFM Optimality",
+      english: "Commanded RPM, achieved surface speed SFM vs unconstrained target SFM, and % of target SFM reached.",
+      latex: "\\eta_{\\text{SFM}} = \\min\\left(100,\\; \\frac{\\text{SFM}_{\\text{act}}}{\\text{SFM}_{\\text{target}}} \\times 100\\right)",
+    },
+    tl_naiveFeed: {
+      title: "Naive Baseline Feed",
+      english: "Constant nominal feedrate used by Naive CAM across every segment of this tool.",
+      latex: "F_{\\text{naive}} = \\text{const}",
+    },
+    tl_diffFeed: {
+      title: "DiffCAM Adaptive Feed [Min – Mean – Max]",
+      english: "Dynamic feedrate range modulated by DiffCAM across light vs heavy engagement cuts for this tool.",
+      latex: "F_i \\in [F_{\\min},\\; F_{\\max}]",
+    },
+    tl_hex: {
+      title: "Target vs Actual Chip Load h_ex",
+      english: "Time-weighted local target chip thickness vs realized mean chip thickness.",
+      latex: "h_{\\text{ex}} = \\frac{F}{\\text{RPM} \\cdot z} \\cdot \\psi(a_e/D)",
+    },
+    tl_feedOpt: {
+      title: "Per-Tool Feed Optimality %",
+      english: "Time share where this tool runs within ±15% of local optimal feed F*_i.",
+      latex: "\\text{Opt}_{F,j}",
+    },
+    tl_peakDefl: {
+      title: "Per-Tool Peak Deflection %",
+      english: "Worst-case bending deflection percentage experienced by this tool.",
+      latex: "\\delta_{\\text{pk},j}\\%",
+    },
+    tl_limit: {
+      title: "Per-Tool Active Limiting Factor",
+      english: "Most frequent physical constraint active for this tool in Optimization Mode.",
+      latex: "\\text{Limit}_j",
+    },
+    suiteOverview: {
+      title: "Multi-Part Benchmark Suite (Manifest Snapshot)",
+      english:
+        "Shows pre-exported Optimization Mode cycle times recorded in manifest.json by the Python TAMP planner (per-operation DOC/WOC baselines, 100 mm/s rapid kinematics, and Python chipload boosts). Live top cards re-evaluate on the fly against the single clean-room physics baseline and case rapid_mm_s.",
+      latex: "\\text{Gain}\\% = \\frac{T_{\\text{nom,manifest}} - T_{\\text{opt,manifest}}}{T_{\\text{nom,manifest}}} \\times 100\\%",
+    },
+    suiteMeanGain: {
+      title: "Mean Suite Time Reduction",
+      english: "Arithmetic mean of percentage cycle-time reductions across the currently filtered parts.",
+      latex: "\\overline{\\Delta T}\\% = \\frac{1}{M} \\sum_{m=1}^M \\Delta T_m\\%",
+    },
+    suiteMedianGain: {
+      title: "Median Suite Time Reduction",
+      english: "50th-percentile cycle-time reduction across the filtered parts.",
+      latex: "\\text{median}(\\Delta T_1\\%, \\dots, \\Delta T_M\\%)",
+    },
+    suiteTotalTime: {
+      title: "Aggregate Suite Machine Time",
+      english: "Sum of cycle times across all filtered parts for DiffCAM vs Naive CAM.",
+      latex: "\\sum_{m=1}^M T_{\\text{diff},m} \\;\\text{vs}\\; \\sum_{m=1}^M T_{\\text{naive},m}",
+    },
+    agg_sameSpd: {
+      title: "Same-Speed Mean Cycle Time",
+      english: "Mean cycle time across the 8 canonical test parts when all methods run at identical constant speed.",
+      latex: "\\overline{T}_{\\text{matched}}",
+    },
+    agg_optMean: {
+      title: "Optimization Mode Mean Cycle Time",
+      english: "Mean cycle time across the 8 canonical test parts with Optimal Chipload feeds/speeds enabled.",
+      latex: "\\overline{T}_{\\text{opt}}",
+    },
+    agg_optGain: {
+      title: "Optimization Mode Cycle Gain",
+      english: "Mean percentage cycle-time reduction relative to Nominal-CAM in Optimization Mode.",
+      latex: "\\overline{\\Delta T}_{\\text{opt}}\\%",
+    },
+    agg_airG1: {
+      title: "Mean Air-Cut G1 Time & Fraction",
+      english: "Average non-rapid unengaged cutting time and its percentage of total cycle time.",
+      latex: "\\overline{T}_{\\text{air}},\\; \\frac{\\overline{T}_{\\text{air}}}{\\overline{T}_{\\text{opt}}} \\times 100\\%",
+    },
+    agg_meanHex: {
+      title: "Mean Chip Thickness h_ex",
+      english: "Mean actual chip thickness across engaged segments of the 8-part benchmark.",
+      latex: "\\overline{h}_{\\text{ex}}",
+    },
+    agg_optHex: {
+      title: "Optimal Chip-Load Band %",
+      english: "Mean percentage of engaged time within the target chip-load corridor.",
+      latex: "\\overline{\\text{Opt}}_h\\%",
+    },
+    agg_pass: {
+      title: "Posted G-Code Verification Rate",
+      english: "Percentage of evaluations passing independent posted-NC dexel geometry and safety checks.",
+      latex: "\\text{Pass}\\% = \\frac{N_{\\text{pass}}}{N_{\\text{eval}}} \\times 100\\%",
+    },
+  };
+
+  function buildCompareTooltipLabel(labelText, tipKey, align, below) {
+    const tip = COMPARE_TOOLTIPS[tipKey];
+    if (!tip) return el("span", { text: String(labelText || "") });
+    const alignCls =
+      align === "left"
+        ? "cmp-tip-align-left"
+        : align === "right"
+          ? "cmp-tip-align-right"
+          : "cmp-tip-align-center";
+    const posCls = below ? " cmp-tip-below" : "";
+    const popover = el("span", { className: "cmp-tip-popover " + alignCls + posCls, role: "tooltip" }, [
+      el("span", { className: "cmp-tip-title", text: tip.title }),
+      el("span", { className: "cmp-tip-en", text: tip.english }),
+      el("span", { className: "cmp-tip-math" }, [buildLatexMathMl(tip.latex)]),
+      el("span", { className: "cmp-tip-latex", text: "LaTeX: " + tip.latex }),
+    ]);
+    const anchor = el(
+      "span",
+      {
+        className: "cmp-tip-anchor no-print",
+        tabindex: "0",
+        role: "button",
+        "aria-label": "Explain " + tip.title,
+      },
+      [el("span", { className: "cmp-tip-icon", "aria-hidden": "true", text: "?" }), popover]
+    );
+    anchor.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    return el("span", { className: "cmp-tip-wrap" }, [
+      el("span", { className: "cmp-tip-text", text: String(labelText || "") }),
+      anchor,
+    ]);
+  }
+
+  function renderStandaloneComparePage(caseData, opts) {
+    const root = document.getElementById("standalone-compare-page");
+    if (!root) return;
+    if (document.documentElement && document.documentElement.classList) {
+      document.documentElement.classList.add("compare-standalone");
+    }
+    if (document.body && document.body.classList) {
+      document.body.classList.add("compare-standalone");
+    }
+    root.classList.remove("hidden");
+
+    const options = opts || {};
+    const curUnits = normalizeDisplayUnits(options.units || state.displayUnits || "mm");
+    state.displayUnits = curUnits;
+    if (options.stockMaterialId) state.stockMaterialId = String(options.stockMaterialId);
+    else if (caseData && caseData.stock_material_id && !options.preserveMaterial) {
+      state.stockMaterialId = String(caseData.stock_material_id);
+    }
+    if (options.toolMaterialId) state.toolMaterialId = String(options.toolMaterialId);
+    if (options.aggr !== undefined && options.aggr !== null && Number.isFinite(Number(options.aggr))) {
+      state.aggressiveness = Math.max(0.4, Math.min(1.8, Number(options.aggr)));
+    }
+    if (options.optimizationGoal) state.optimizationGoal = String(options.optimizationGoal);
+    if (options.nativeBaselineMode) state.nativeBaselineMode = String(options.nativeBaselineMode);
+    const axisMode = options.axisMode === "time" || state.compareAxisMode === "time" ? "time" : "progress";
+    state.compareAxisMode = axisMode;
+    const suiteFilter = String(options.suiteFilter || state.compareSuiteFilter || "all");
+    state.compareSuiteFilter = suiteFilter;
+
+    if (!caseData) {
+      document.title = "Comparison Report Not Found | DiffCAM";
+      root.replaceChildren(
+        el("div", { className: "standalone-sheet-toolbar no-print" }, [
+          el("div", { className: "standalone-sheet-toolbar-group" }, [
+            el("a", { href: "/", className: "btn btn-tiny", text: "\u2190 Open 3D Simulator" }),
+          ]),
+        ]),
+        el("div", { className: "standalone-card" }, [
+          el("h1", { className: "standalone-title", text: "DiffCAM vs Naive CAM Comparison Unavailable" }),
+          el("p", {
+            className: "standalone-sub",
+            text: String(options.errorMessage || "No benchmark or uploaded part data found."),
+          }),
+        ])
+      );
+      return;
+    }
+
+    const caseMachEarly =
+      caseData.machine_config ||
+      (caseData.setup_sheet && caseData.setup_sheet.machine) ||
+      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      null;
+    if (caseMachEarly && typeof caseMachEarly === "object" && !options.preserveMachine) {
+      hydrateMachineStateFromConfig(caseMachEarly);
+    }
+
+    const isSoftJawFixture = Boolean(options.fixture === "soft_jaws" || caseData.is_soft_jaw_fixture);
+    const rawPartId = String(options.ownerPartId || caseData.source_owner_case_id || caseData.case_id || "");
+    const activeMachine = getActiveMachineEnvelope();
+    const cmp = computeDiffcamVsNaiveComparison(caseData, {
+      stockMaterialId: state.stockMaterialId,
+      toolMaterialId: state.toolMaterialId,
+      aggressiveness: state.aggressiveness,
+      optimizationGoal: state.optimizationGoal,
+      nativeBaselineMode: state.nativeBaselineMode,
+      machineConfig: activeMachine,
+      catalog: state.catalog,
+    });
+    const n = cmp.naive;
+    const d = cmp.diffcam;
+    const isIn = curUnits === "inch";
+
+    document.title = cmp.partTitle + " \u2014 DiffCAM vs Naive (Optimization Mode) | DiffCAM";
+
+    const rerenderSelf = (nextCase, nextOpts) => {
+      const o = nextOpts || {};
+      const nextPartId = o.ownerPartId !== undefined ? o.ownerPartId : rawPartId;
+      const nextUnits = normalizeDisplayUnits(o.units || curUnits);
+      const nextFixture = o.fixture !== undefined ? o.fixture : (isSoftJawFixture ? "soft_jaws" : "part");
+      const nextAggr = o.aggr !== undefined ? Number(o.aggr) : state.aggressiveness;
+      const nextStock = o.stockMaterialId !== undefined ? o.stockMaterialId : state.stockMaterialId;
+      const nextTool = o.toolMaterialId !== undefined ? o.toolMaterialId : state.toolMaterialId;
+      if (typeof window !== "undefined" && window.history && window.history.replaceState && nextPartId) {
+        const nextUrl = buildCompareUrl("/compare", nextPartId, {
+          units: nextUnits,
+          fixture: nextFixture,
+          aggr: nextAggr,
+          stock: nextStock,
+          tool: nextTool,
+        });
+        window.history.replaceState(null, "", nextUrl);
+      }
+      renderStandaloneComparePage(nextCase || caseData, Object.assign({}, options, o, {
+        ownerPartId: nextPartId,
+        units: nextUnits,
+        fixture: nextFixture,
+        aggr: nextAggr,
+        stockMaterialId: nextStock,
+        toolMaterialId: nextTool,
+      }));
+    };
+
+    const manifestCases = ((state.manifest && Array.isArray(state.manifest.cases) && state.manifest.cases) || []).filter(
+      (c) => c && !c.is_soft_jaw_fixture && !String(c.case_id || "").endsWith("__softjaws")
+    );
+    const partSel = el("select", {
+      id: "compare-part-select",
+      className: "standalone-select",
+      "aria-label": "Select part for DiffCAM vs Naive comparison",
+    });
+    if (manifestCases.length > 0) {
+      for (const mc of manifestCases) {
+        partSel.appendChild(
+          el("option", {
+            value: mc.case_id,
+            text: String(mc.part_title || mc.case_id) + " (" + String(mc.family || "cad") + ")",
+          })
+        );
+      }
+      if (!manifestCases.some((c) => c.case_id === rawPartId) && rawPartId) {
+        partSel.appendChild(el("option", { value: rawPartId, text: cmp.partTitle }));
+      }
+      partSel.value = rawPartId || manifestCases[0].case_id;
+    } else {
+      partSel.appendChild(el("option", { value: rawPartId || cmp.caseId, text: cmp.partTitle }));
+    }
+
+    const loadAndSwitchPart = async (targetCid, fixtureMode) => {
+      const entry = manifestCases.find((c) => c.case_id === targetCid) || findCaseOptionByPartId(targetCid);
+      if (!entry || !entry.case_json_url) return;
+      try {
+        let nextData = await fetchJson(entry.case_json_url);
+        if (fixtureMode === "soft_jaws") {
+          const sjUrl = entry.soft_jaw_case_json_url || nextData.soft_jaw_case_json_url;
+          if (sjUrl) {
+            try {
+              nextData = await fetchJson(sjUrl);
+            } catch (_err) {
+              nextData = buildFallbackSoftJawCase(nextData);
+            }
+          } else {
+            nextData = buildFallbackSoftJawCase(nextData);
+          }
+        }
+        rerenderSelf(nextData, {
+          ownerPartId: targetCid,
+          fixture: fixtureMode || "part",
+          preserveMaterial: true,
+          preserveMachine: true,
+        });
+      } catch (err) {
+        rerenderSelf(null, { errorMessage: err && err.message ? err.message : "Failed to load part." });
+      }
+    };
+    partSel.addEventListener("change", () => loadAndSwitchPart(partSel.value, "part"));
+
+    const btnUnitIn = el("button", {
+      type: "button",
+      className: isIn ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      text: "in (G20)",
+    });
+    const btnUnitMm = el("button", {
+      type: "button",
+      className: !isIn ? "btn btn-tiny btn-active" : "btn btn-tiny",
+      text: "mm (G21)",
+    });
+    btnUnitIn.addEventListener("click", () => rerenderSelf(caseData, { units: "inch", preserveMaterial: true, preserveMachine: true }));
+    btnUnitMm.addEventListener("click", () => rerenderSelf(caseData, { units: "mm", preserveMaterial: true, preserveMachine: true }));
+
+    const copyLinkBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Copy Share Link" });
+    copyLinkBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(window.location.href);
+          copyLinkBtn.textContent = "Copied \u2713";
+          setTimeout(() => { copyLinkBtn.textContent = "Copy Share Link"; }, 1400);
+        }
+      } catch (_err) {
+        copyLinkBtn.textContent = "Copy N/A";
+      }
+    });
+
+    const copyMdBtn = el("button", { type: "button", className: "btn btn-tiny", text: "Copy Markdown" });
+    copyMdBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(formatCompareReportMarkdown(cmp, curUnits));
+          copyMdBtn.textContent = "Copied \u2713";
+          setTimeout(() => { copyMdBtn.textContent = "Copy Markdown"; }, 1400);
+        }
+      } catch (_err) {
+        copyMdBtn.textContent = "Copy N/A";
+      }
+    });
+
+    const printBtn = el("button", { type: "button", className: "btn btn-tiny btn-primary", text: "Print / Save PDF" });
+    printBtn.addEventListener("click", () => {
+      if (typeof window !== "undefined" && window.print) window.print();
+    });
+
+    const stockSel = el("select", { id: "compare-stock-select", className: "standalone-select", "aria-label": "Stock material" });
+    for (const m of (state.catalog.stock_materials || DEFAULT_FS_CATALOG.stock_materials)) {
+      stockSel.appendChild(el("option", { value: m.id, text: m.label }));
+    }
+    stockSel.value = cmp.settings.stockMaterialId;
+    stockSel.addEventListener("change", () => {
+      rerenderSelf(caseData, { stockMaterialId: stockSel.value, preserveMaterial: true, preserveMachine: true });
+    });
+
+    const toolSel = el("select", { id: "compare-tool-select", className: "standalone-select", "aria-label": "Tool substrate" });
+    for (const t of (state.catalog.tool_materials || DEFAULT_FS_CATALOG.tool_materials)) {
+      toolSel.appendChild(el("option", { value: t.id, text: t.label }));
+    }
+    toolSel.value = cmp.settings.toolMaterialId;
+    toolSel.addEventListener("change", () => {
+      rerenderSelf(caseData, { toolMaterialId: toolSel.value, preserveMaterial: true, preserveMachine: true });
+    });
+
+    const machSel = el("select", { id: "compare-machine-select", className: "standalone-select", "aria-label": "Machine profile" });
+    for (const mp of state.machinePresets) {
+      machSel.appendChild(el("option", { value: mp.id, text: mp.label }));
+    }
+    machSel.appendChild(el("option", { value: "custom", text: "Custom Machine" }));
+    machSel.value = findMachinePreset(state.machineProfileId) ? state.machineProfileId : "custom";
+    machSel.addEventListener("change", () => {
+      applyMachinePreset(machSel.value, false);
+      rerenderSelf(caseData, { preserveMaterial: true, preserveMachine: true });
+    });
+
+    const maxRpmInput = el("input", {
+      id: "compare-max-rpm",
+      type: "number",
+      className: "cmp-rpm-input",
+      min: "200",
+      max: "60000",
+      step: "100",
+      value: String(Math.round(cmp.settings.machineMaxRpm)),
+      "aria-label": "Maximum spindle RPM",
+    });
+    maxRpmInput.addEventListener("change", () => {
+      const rpm = Math.max(200, Math.min(60000, Number(maxRpmInput.value || 5000)));
+      state.machineConfig = Object.assign({}, state.machineConfig || {}, { max_rpm: rpm });
+      state.machineProfileId = "custom";
+      rerenderSelf(caseData, { preserveMaterial: true, preserveMachine: true });
+    });
+
+    const aggrSlider = el("input", {
+      id: "compare-aggr-slider",
+      type: "range",
+      className: "cmp-aggr-slider",
+      min: "40",
+      max: "180",
+      step: "5",
+      value: String(Math.round(state.aggressiveness * 100)),
+      "aria-label": "Cutting aggressiveness percentage",
+    });
+    aggrSlider.addEventListener("change", () => {
+      rerenderSelf(caseData, {
+        aggr: Math.max(0.4, Math.min(1.8, Number(aggrSlider.value || 100) / 100.0)),
+        preserveMaterial: true,
+        preserveMachine: true,
+      });
+    });
+
+    const goalSel = el("select", { id: "compare-goal-select", className: "standalone-select", "aria-label": "Optimization goal" }, [
+      el("option", { value: "auto", text: "Auto (Per-Op)" }),
+      el("option", { value: "balanced", text: "Balanced" }),
+      el("option", { value: "max_mrr", text: "Max MRR" }),
+      el("option", { value: "gentle", text: "Gentle / Tool Life" }),
+      el("option", { value: "surface_finish", text: "Surface Finish" }),
+    ]);
+    goalSel.value = cmp.settings.optimizationGoal || "auto";
+    goalSel.addEventListener("change", () => {
+      rerenderSelf(caseData, { optimizationGoal: goalSel.value, preserveMaterial: true, preserveMachine: true });
+    });
+
+    const nativeSel = el("select", { id: "compare-native-mode-select", className: "standalone-select", "aria-label": "Native baseline policy" }, [
+      el("option", { value: "safe_optimal", text: "Safe Optimal Constant" }),
+      el("option", { value: "nominal_cut", text: "Nominal Cut Constant" }),
+    ]);
+    nativeSel.value = cmp.settings.nativeBaselineMode || "safe_optimal";
+    nativeSel.addEventListener("change", () => {
+      rerenderSelf(caseData, { nativeBaselineMode: nativeSel.value, preserveMaterial: true, preserveMachine: true });
+    });
+
+    const topNavLeft = [
+      el("a", {
+        href: buildPartUrl("/", "", rawPartId),
+        className: "btn btn-tiny",
+        text: "\u2190 Open 3D Simulator",
+      }),
+      partSel,
+      btnUnitMm,
+      btnUnitIn,
+    ];
+    if (caseHasCompanionSoftJaws(caseData) || isSoftJawFixture) {
+      const btnPartFix = el("button", {
+        type: "button",
+        className: !isSoftJawFixture ? "btn btn-tiny btn-active" : "btn btn-tiny",
+        text: "Part (G54/G55)",
+      });
+      const btnSjFix = el("button", {
+        type: "button",
+        className: isSoftJawFixture ? "btn btn-tiny btn-active" : "btn btn-tiny",
+        text: "Soft Jaws (G56)",
+      });
+      btnPartFix.addEventListener("click", () => loadAndSwitchPart(rawPartId, "part"));
+      btnSjFix.addEventListener("click", () => loadAndSwitchPart(rawPartId, "soft_jaws"));
+      topNavLeft.push(btnPartFix, btnSjFix);
+    }
+
+    const toolbar = el("div", { className: "standalone-sheet-toolbar cmp-toolbar-stack no-print" }, [
+      el("div", { className: "cmp-toolbar-row" }, [
+        el("div", { className: "standalone-sheet-toolbar-group" }, topNavLeft),
+        el("div", { className: "standalone-sheet-toolbar-group" }, [copyLinkBtn, copyMdBtn, printBtn]),
+      ]),
+      el("div", { className: "cmp-controls-bar" }, [
+        el("span", { className: "cmp-mode-pill" }, [buildCompareTooltipLabel("Optimization Mode \u00b7 Optimal Chipload", "optMode", "left", true)]),
+        el("label", { className: "cmp-control-group" }, [el("span", { className: "cmp-ctrl-lbl" }, [buildCompareTooltipLabel("Stock", "stockMat", "left", true)]), stockSel]),
+        el("label", { className: "cmp-control-group" }, [el("span", { className: "cmp-ctrl-lbl" }, [buildCompareTooltipLabel("Tool", "toolMat", "center", true)]), toolSel]),
+        el("label", { className: "cmp-control-group" }, [el("span", { className: "cmp-ctrl-lbl" }, [buildCompareTooltipLabel("Machine", "machineProfile", "center", true)]), machSel]),
+        el("label", { className: "cmp-control-group" }, [el("span", { className: "cmp-ctrl-lbl" }, [buildCompareTooltipLabel("Max RPM", "maxRpm", "center", true)]), maxRpmInput]),
+        el("label", { className: "cmp-control-group" }, [el("span", { className: "cmp-ctrl-lbl" }, [buildCompareTooltipLabel("Goal", "optGoal", "center", true)]), goalSel]),
+        el("label", { className: "cmp-control-group" }, [el("span", { className: "cmp-ctrl-lbl" }, [buildCompareTooltipLabel("Native Policy", "nativeMode", "right", true)]), nativeSel]),
+        el("label", { className: "cmp-control-group" }, [
+          el("span", { className: "cmp-ctrl-lbl" }, [
+            buildCompareTooltipLabel("Aggressiveness: " + Math.round(state.aggressiveness * 100) + "%", "aggressiveness", "right", true),
+          ]),
+          aggrSlider,
+        ]),
+      ]),
+    ]);
+
+    const fmtPctSigned = (v, invertGood) => {
+      const val = Number(v || 0);
+      const sign = val >= 0 ? "+" : "-";
+      return sign + Math.abs(val).toFixed(1) + (invertGood ? " pp" : " pp");
+    };
+
+    const heroCards = [
+      {
+        title: "Machine Cycle Time",
+        tipKey: "heroCycleTime",
+        align: "left",
+        main: formatTime(d.totalTimeS) + " vs " + formatTime(n.totalTimeS),
+        delta: (cmp.deltas.timeSavedS >= 0 ? "-" : "+") + formatTime(Math.abs(cmp.deltas.timeSavedS)) + " (" + (cmp.deltas.timeSavedPct >= 0 ? "-" : "+") + Math.abs(cmp.deltas.timeSavedPct).toFixed(1) + "%)",
+        sub: cmp.deltas.speedupFactor.toFixed(2) + "\u00d7 throughput \u00b7 Air G1 " + (cmp.deltas.airTimeSavedPct >= 0 ? "-" : "+") + Math.abs(cmp.deltas.airTimeSavedPct).toFixed(1) + "%",
+        win: cmp.deltas.timeSavedS >= 0,
+      },
+      {
+        title: "Feed Optimality (\u00b115% F*)",
+        tipKey: "heroFeedOpt",
+        align: "left",
+        main: d.localOptFeedPct.toFixed(1) + "% vs " + n.localOptFeedPct.toFixed(1) + "%",
+        delta: fmtPctSigned(cmp.deltas.feedOptDeltaPct, false),
+        sub: "Feed MAPE: " + d.feedMapePct.toFixed(1) + "% vs Naive " + n.feedMapePct.toFixed(1) + "%",
+        win: d.localOptFeedPct >= n.localOptFeedPct,
+      },
+      {
+        title: "Chip-Load h_ex Optimality",
+        tipKey: "heroChipOpt",
+        align: "center",
+        main: d.localOptHexPct.toFixed(1) + "% vs " + n.localOptHexPct.toFixed(1) + "%",
+        delta: fmtPctSigned(cmp.deltas.chiploadOptDeltaPct, false),
+        sub: "Rubbing: " + d.localRubbingPct.toFixed(1) + "% vs " + n.localRubbingPct.toFixed(1) + "% \u00b7 Over: " + d.localOverChipPct.toFixed(1) + "% vs " + n.localOverChipPct.toFixed(1) + "%",
+        win: d.localOptHexPct >= n.localOptHexPct,
+      },
+      {
+        title: "Engagement & Cut Duty",
+        tipKey: "heroEngDuty",
+        align: "right",
+        main: d.cuttingDutyPct.toFixed(1) + "% vs " + n.cuttingDutyPct.toFixed(1) + "%",
+        delta: "a_e " + d.meanAePct.toFixed(0) + "%D (pk " + d.peakAePct.toFixed(0) + "%)",
+        sub: "Effective MRR: " + formatMrr(d.avgEffectiveMrrMm3S, curUnits) + " vs " + formatMrr(n.avgEffectiveMrrMm3S, curUnits),
+        win: d.cuttingDutyPct >= n.cuttingDutyPct,
+      },
+      {
+        title: "Safety & Composite Score",
+        tipKey: "heroSafetyComposite",
+        align: "right",
+        main: d.score.total.toFixed(1) + " vs " + n.score.total.toFixed(1) + " / 100",
+        delta: (cmp.deltas.compositeDelta >= 0 ? "+" : "-") + Math.abs(cmp.deltas.compositeDelta).toFixed(1) + " pts",
+        sub: "Peak Defl: " + d.peakDeflPct.toFixed(0) + "% vs Naive " + n.peakDeflPct.toFixed(0) + "% (" + n.overLimitTimePct.toFixed(1) + "% over-limit)",
+        win: d.score.total >= n.score.total,
+      },
+    ];
+
+    const headerCard = el("section", { className: "standalone-card" }, [
+      el("div", { className: "standalone-card-head" }, [
+        el("div", {}, [
+          el("h1", { className: "standalone-title", text: cmp.partTitle + " \u2014 DiffCAM vs Naive / Native CAM" }),
+          el("p", {
+            className: "standalone-sub",
+            text:
+              "Optimization Mode (Optimal Chipload): Naive/Native CAM holds constant nominal feeds & speeds per tool, whereas DiffCAM adapts station-level feeds, XY trajectory, and air-cut sprints to local CWE (a_p, a_e) and machine limits (" +
+              cmp.settings.stockLabel +
+              " \u00b7 " +
+              cmp.settings.toolLabel +
+              " \u00b7 " +
+              cmp.settings.machineLabel +
+              ").",
+          }),
+        ]),
+        el("span", {
+          className: cmp.deltas.timeSavedPct >= 0 ? "standalone-badge" : "cmp-badge-warn",
+          text: (cmp.deltas.timeSavedPct >= 0 ? "-" : "+") + Math.abs(cmp.deltas.timeSavedPct).toFixed(1) + "% MACHINE TIME",
+        }),
+      ]),
+      el(
+        "div",
+        { className: "cmp-hero-grid" },
+        heroCards.map((hc) =>
+          el("div", { className: "cmp-kpi-card" + (hc.win ? " cmp-kpi-win" : "") }, [
+            el("div", { className: "cmp-kpi-title" }, [buildCompareTooltipLabel(hc.title, hc.tipKey, hc.align)]),
+            el("div", { className: "cmp-kpi-val", text: hc.main }),
+            el("div", { className: "cmp-kpi-delta", text: hc.delta }),
+            el("div", { className: "cmp-kpi-sub", text: hc.sub }),
+          ])
+        )
+      ),
+      el("div", { className: "cmp-score-grid" }, [
+        el("div", { className: "cmp-score-box" }, [
+          el("div", { className: "cmp-score-head" }, [
+            buildCompareTooltipLabel(
+              "Composite Optimality Breakdown (DiffCAM " + d.score.total.toFixed(1) + " vs Naive " + n.score.total.toFixed(1) + ")",
+              "heroSafetyComposite",
+              "left"
+            ),
+          ]),
+          el(
+            "div",
+            { className: "cmp-pillar-row" },
+            d.score.pillars.map((dp, idx) => {
+              const np = n.score.pillars[idx];
+              const pAlign = idx === 0 ? "left" : idx >= 3 ? "right" : "center";
+              return el("div", { className: "cmp-pillar-pill" }, [
+                el("span", { className: "cmp-pillar-name" }, [
+                  buildCompareTooltipLabel(dp.label + " (" + dp.weightPct + "%)", "pillar_" + dp.key, pAlign),
+                ]),
+                el("span", { className: "cmp-pillar-scores", text: dp.score.toFixed(0) + " vs " + np.score.toFixed(0) }),
+              ]);
+            })
+          ),
+        ]),
+      ]),
+    ]);
+
+    const timeBreakdownCard = el("section", { className: "standalone-card" }, [
+      el("div", { className: "standalone-card-head" }, [
+        el("div", {}, [
+          el("h2", { className: "standalone-title" }, [buildCompareTooltipLabel("Machine Time Decomposition", "timeDecompCard", "left")]),
+          el("p", {
+            className: "standalone-sub",
+            text:
+              "Engaged Cutting: " + formatTime(d.engagedTimeS) + " vs " + formatTime(n.engagedTimeS) +
+              " \u00b7 Air-Cut G1: " + formatTime(d.airCutTimeS) + " vs " + formatTime(n.airCutTimeS) +
+              " \u00b7 Rapids/ATC: " + formatTime(d.rapidTimeS) + " vs " + formatTime(n.rapidTimeS) +
+              " \u00b7 Probing: " + formatTime(d.probingTimeS),
+          }),
+        ]),
+        el("span", {
+          className: "standalone-badge",
+          text: "Saved " + formatTime(Math.max(0, cmp.deltas.timeSavedS)),
+        }),
+      ]),
+      el("div", { className: "standalone-diagram-wrap" }, [buildCompareTimeBreakdownSvg(cmp)]),
+    ]);
+
+    // Synchronized Trajectory Charts (2x2 Grid)
+    const btnAxisProg = el("button", {
+      type: "button",
+      className: axisMode === "progress" ? "btn btn-tiny btn-active" : "btn btn-tiny",
+    }, [buildCompareTooltipLabel("Cut Progress (0\u2013100%)", "axisProgress", "right")]);
+    const btnAxisTime = el("button", {
+      type: "button",
+      className: axisMode === "time" ? "btn btn-tiny btn-active" : "btn btn-tiny",
+    }, [buildCompareTooltipLabel("Wall-Clock Time (s)", "axisTime", "right")]);
+    btnAxisProg.addEventListener("click", () => rerenderSelf(caseData, { axisMode: "progress", preserveMaterial: true, preserveMachine: true }));
+    btnAxisTime.addEventListener("click", () => rerenderSelf(caseData, { axisMode: "time", preserveMaterial: true, preserveMachine: true }));
+
+    const srcNaive = axisMode === "time" ? cmp.series.byTime.naive : cmp.series.byProgress.naive;
+    const srcDiff = axisMode === "time" ? cmp.series.byTime.diffcam : cmp.series.byProgress.diffcam;
+    const xMaxVal = axisMode === "time" ? cmp.series.maxTotalTimeS : 100.0;
+    const xTitle = axisMode === "time" ? "Wall-Clock Machine Time (seconds \u2014 trace stops at completion)" : "Engaged Milling Progress (% of cut time)";
+    const fmtX = axisMode === "time" ? (v) => v.toFixed(0) + "s" : (v) => v.toFixed(0) + "%";
+    const mapPts = (arr, key) =>
+      arr.map((pt) => ({
+        x: axisMode === "time" ? pt.tS : pt.xPct,
+        y: pt[key],
+      }));
+
+    const maxDeflAxis = Math.max(125.0, Math.min(400.0, Math.ceil(Math.max(n.peakDeflPct, d.peakDeflPct, 100.0) / 25.0) * 25.0));
+    const maxFeedRatioAxis = Math.max(2.0, Math.min(4.0, Math.ceil(Math.max(2.0, n.meanFeedRatio * 1.4) * 2.0) / 2.0));
+    const maxHexRatioAxis = Math.max(2.0, Math.min(4.0, Math.ceil(Math.max(2.0, n.meanLocalHexRatio * 1.4) * 2.0) / 2.0));
+
+    const chartSpecs = [
+      {
+        title: "Feed Optimality Ratio (F / F*_local)",
+        tipKey: "chartFeedRatio",
+        align: "left",
+        sub: "Target corridor [0.85, 1.15] \u00b7 DiffCAM " + d.localOptFeedPct.toFixed(0) + "% vs Naive " + n.localOptFeedPct.toFixed(0) + "%",
+        naivePoints: mapPts(srcNaive, "feedRatio"),
+        diffcamPoints: mapPts(srcDiff, "feedRatio"),
+        yMin: 0,
+        yMax: maxFeedRatioAxis,
+        xMax: xMaxVal,
+        bandMin: 0.85,
+        bandMax: 1.15,
+        targetY: 1.0,
+        xLabel: xTitle,
+        formatX: fmtX,
+        formatY: (v) => v.toFixed(2) + "x",
+      },
+      {
+        title: "Chip Load Ratio (h_ex / h*_local)",
+        tipKey: "chartChipRatio",
+        align: "right",
+        sub: "Optimal chip band [0.70, 1.25] \u00b7 DiffCAM " + d.localOptHexPct.toFixed(0) + "% vs Naive " + n.localOptHexPct.toFixed(0) + "%",
+        naivePoints: mapPts(srcNaive, "hexRatio"),
+        diffcamPoints: mapPts(srcDiff, "hexRatio"),
+        yMin: 0,
+        yMax: maxHexRatioAxis,
+        xMax: xMaxVal,
+        bandMin: 0.70,
+        bandMax: 1.25,
+        targetY: 1.0,
+        xLabel: xTitle,
+        formatX: fmtX,
+        formatY: (v) => v.toFixed(2) + "x",
+      },
+      {
+        title: "Radial Engagement (a_e %D)",
+        tipKey: "chartAePct",
+        align: "left",
+        sub: "Mean: DiffCAM " + d.meanAePct.toFixed(1) + "% vs Naive " + n.meanAePct.toFixed(1) + "% \u00b7 Peak " + d.peakAePct.toFixed(0) + "% / " + n.peakAePct.toFixed(0) + "%",
+        naivePoints: mapPts(srcNaive, "aePct"),
+        diffcamPoints: mapPts(srcDiff, "aePct"),
+        yMin: 0,
+        yMax: 105,
+        xMax: xMaxVal,
+        limitY: 70,
+        limitLabel: "70% Heavy Slot",
+        xLabel: xTitle,
+        formatX: fmtX,
+        formatY: (v) => v.toFixed(0) + "%",
+      },
+      {
+        title: "Tool Deflection (% Safe Limit)",
+        tipKey: "chartDeflPct",
+        align: "right",
+        sub: "Over-limit (>100%): DiffCAM " + d.overLimitTimePct.toFixed(1) + "% vs Naive " + n.overLimitTimePct.toFixed(1) + "%",
+        naivePoints: mapPts(srcNaive, "deflPct"),
+        diffcamPoints: mapPts(srcDiff, "deflPct"),
+        yMin: 0,
+        yMax: maxDeflAxis,
+        xMax: xMaxVal,
+        limitY: 100,
+        limitLabel: "100% Safe Cap",
+        xLabel: xTitle,
+        formatX: fmtX,
+        formatY: (v) => v.toFixed(0) + "%",
+      },
+    ];
+
+    const chartsCard = el("section", { className: "standalone-card" }, [
+      el("div", { className: "standalone-card-head" }, [
+        el("div", {}, [
+          el("h2", { className: "standalone-title", text: "Station-Level Trajectory Optimality Traces" }),
+          el("p", {
+            className: "standalone-sub",
+            text: "Dashed Amber = Naive / Native CAM \u00b7 Solid Cyan = DiffCAM (Optimization Mode) \u00b7 Shaded Green = Optimal Physics Corridor",
+          }),
+        ]),
+        el("div", { className: "standalone-sheet-toolbar-group no-print" }, [btnAxisProg, btnAxisTime]),
+      ]),
+      el(
+        "div",
+        { className: "cmp-charts-grid" },
+        chartSpecs.map((cs) =>
+          el("div", { className: "cmp-chart-card" }, [
+            el("div", { className: "cmp-chart-title" }, [buildCompareTooltipLabel(cs.title, cs.tipKey, cs.align)]),
+            el("div", { className: "cmp-chart-sub", text: cs.sub }),
+            buildCompareDualSeriesSvg(cs),
+          ])
+        )
+      ),
+    ]);
+
+    // Comprehensive Side-by-Side Metrics Matrix
+    const matrixGroups = [
+      {
+        group: "Machine Time & Throughput",
+        rows: [
+          ["Total Cycle Time", formatTime(n.totalTimeS) + " (" + n.totalTimeS.toFixed(2) + "s)", formatTime(d.totalTimeS) + " (" + d.totalTimeS.toFixed(2) + "s)", (cmp.deltas.timeSavedS >= 0 ? "-" : "+") + formatTime(Math.abs(cmp.deltas.timeSavedS)) + " (" + (cmp.deltas.timeSavedPct >= 0 ? "-" : "+") + Math.abs(cmp.deltas.timeSavedPct).toFixed(1) + "%)", cmp.deltas.timeSavedS >= 0 ? "win" : "warn", "m_totalTime"],
+          ["Engaged Cutting Time", formatTime(n.engagedTimeS) + " (" + n.engagedPct.toFixed(1) + "%)", formatTime(d.engagedTimeS) + " (" + d.engagedPct.toFixed(1) + "%)", (d.engagedTimeS - n.engagedTimeS >= 0 ? "+" : "-") + Math.abs(d.engagedTimeS - n.engagedTimeS).toFixed(2) + "s", "neutral", "m_engagedTime"],
+          ["Air-Cutting Time (G1)", formatTime(n.airCutTimeS) + " (" + n.airCutPct.toFixed(1) + "%)", formatTime(d.airCutTimeS) + " (" + d.airCutPct.toFixed(1) + "%)", (cmp.deltas.airTimeSavedS >= 0 ? "-" : "+") + formatTime(Math.abs(cmp.deltas.airTimeSavedS)) + " (" + (cmp.deltas.airTimeSavedPct >= 0 ? "-" : "+") + Math.abs(cmp.deltas.airTimeSavedPct).toFixed(1) + "%)", cmp.deltas.airTimeSavedS >= 0 ? "win" : "warn", "m_airTime"],
+          ["Cutting Duty Ratio", n.cuttingDutyPct.toFixed(1) + "%", d.cuttingDutyPct.toFixed(1) + "%", fmtPctSigned(d.cuttingDutyPct - n.cuttingDutyPct, false), d.cuttingDutyPct >= n.cuttingDutyPct ? "win" : "warn", "m_cutDuty"],
+          ["Effective MRR (Cut+Air)", formatMrr(n.avgEffectiveMrrMm3S, curUnits), formatMrr(d.avgEffectiveMrrMm3S, curUnits), cmp.deltas.speedupFactor.toFixed(2) + "\u00d7 speedup", cmp.deltas.speedupFactor >= 1.0 ? "win" : "warn", "m_effMrr"],
+          ["Peak Instantaneous MRR", formatMrr(n.peakMrrMm3S, curUnits), formatMrr(d.peakMrrMm3S, curUnits), formatMrr(d.peakMrrMm3S - n.peakMrrMm3S, curUnits), "neutral", "m_peakMrr"],
+        ],
+      },
+      {
+        group: "Feeds & Speeds Optimality",
+        rows: [
+          ["Local Feed Optimality (\u00b115% F*)", n.localOptFeedPct.toFixed(1) + "%", d.localOptFeedPct.toFixed(1) + "%", fmtPctSigned(cmp.deltas.feedOptDeltaPct, false), d.localOptFeedPct >= n.localOptFeedPct ? "win" : "warn", "m_localFeedOpt"],
+          ["Feed Tracking MAPE", n.feedMapePct.toFixed(1) + "%", d.feedMapePct.toFixed(1) + "%", (d.feedMapePct - n.feedMapePct).toFixed(1) + " pp", d.feedMapePct <= n.feedMapePct ? "win" : "warn", "m_feedMape"],
+          ["Under-Fed (<0.85 F*) / Over-Fed (>1.15 F*)", n.underFedPct.toFixed(1) + "% / " + n.overFedPct.toFixed(1) + "%", d.underFedPct.toFixed(1) + "% / " + d.overFedPct.toFixed(1) + "%", "Near-zero waste/overload", d.overFedPct <= n.overFedPct ? "win" : "warn", "m_underOverFeed"],
+          ["Cut Feed [Min / Mean / Max]", formatFeedShort(n.minCutFeedMmS, curUnits) + " / " + formatFeedShort(n.meanCutFeedMmS, curUnits) + " / " + formatFeedShort(n.maxCutFeedMmS, curUnits), formatFeedShort(d.minCutFeedMmS, curUnits) + " / " + formatFeedShort(d.meanCutFeedMmS, curUnits) + " / " + formatFeedShort(d.maxCutFeedMmS, curUnits), d.feedDynamicRange.toFixed(2) + "\u00d7 adaptive span", "neutral", "m_cutFeedSpan"],
+          ["Air-Cut Sprint Feed (Mean G1)", formatFeedShort(n.meanAirFeedMmS, curUnits), formatFeedShort(d.meanAirFeedMmS, curUnits), d.meanAirFeedMmS >= n.meanAirFeedMmS ? "Air sprints enabled" : "Matched", d.meanAirFeedMmS > n.meanAirFeedMmS ? "win" : "neutral", "m_airSprintFeed"],
+          ["Spindle Speed (SFM / RPM)", n.meanSfm.toFixed(0) + " SFM (" + Math.round(n.meanRpm) + " RPM)", d.meanSfm.toFixed(0) + " SFM (" + Math.round(d.meanRpm) + " RPM)", d.sfmOptimalityPct.toFixed(0) + "% of target SFM (" + d.rpmLimitedToolCount + "/" + d.totalMillingToolCount + " RPM-capped)", "neutral", "m_spindleSpeed"],
+        ],
+      },
+      {
+        group: "Chip Load (h_ex) & Engagement",
+        rows: [
+          ["Chip-Load Optimality (Local Band)", n.localOptHexPct.toFixed(1) + "%", d.localOptHexPct.toFixed(1) + "%", fmtPctSigned(cmp.deltas.chiploadOptDeltaPct, false), d.localOptHexPct >= n.localOptHexPct ? "win" : "warn", "m_localHexOpt"],
+          ["Rubbing (<0.70 h*) / Over-Chip (>1.25 h*)", n.localRubbingPct.toFixed(1) + "% / " + n.localOverChipPct.toFixed(1) + "%", d.localRubbingPct.toFixed(1) + "% / " + d.localOverChipPct.toFixed(1) + "%", "Lower rubbing & overload", d.localRubbingPct + d.localOverChipPct <= n.localRubbingPct + n.localOverChipPct ? "win" : "warn", "m_rubbingOverChip"],
+          ["Mean Chip Thickness h_ex", formatChipShort(n.meanHexMm, curUnits), formatChipShort(d.meanHexMm, curUnits), "Local ratio " + d.meanLocalHexRatio.toFixed(2) + "\u00d7 vs " + n.meanLocalHexRatio.toFixed(2) + "\u00d7", "neutral", "m_meanHex"],
+          ["Radial Engagement a_e %D (Mean / P95 / Peak)", n.meanAePct.toFixed(1) + "% / " + n.p95AePct.toFixed(0) + "% / " + n.peakAePct.toFixed(0) + "%", d.meanAePct.toFixed(1) + "% / " + d.p95AePct.toFixed(0) + "% / " + d.peakAePct.toFixed(0) + "%", "Heavy slot (>70%D): " + d.heavySlotPct.toFixed(1) + "% vs " + n.heavySlotPct.toFixed(1) + "%", "neutral", "m_aeStats"],
+          ["Axial DOC a_p (Mean / Peak) & Thinning", formatLength(n.meanApMm, curUnits, 2, 3) + " / " + formatLength(n.peakApMm, curUnits, 2, 3), formatLength(d.meanApMm, curUnits, 2, 3) + " / " + formatLength(d.peakApMm, curUnits, 2, 3), "Radial thinning " + d.meanRadialThinningFactor.toFixed(2) + "\u00d7", "neutral", "m_apThinning"],
+        ],
+      },
+      {
+        group: "Mechanical Envelope, Geometry & Surface Finish",
+        rows: [
+          ["Peak Tool Deflection (% Safe Cap)", n.peakDeflPct.toFixed(1) + "% (" + formatLength(n.peakDeflMm, curUnits, 3, 4) + ")", d.peakDeflPct.toFixed(1) + "% (" + formatLength(d.peakDeflMm, curUnits, 3, 4) + ")", (d.peakDeflPct <= 100.5 ? "Safe \u2264100%" : "Exceeds cap") + " vs Naive " + n.peakDeflPct.toFixed(0) + "%", d.peakDeflPct <= 100.5 && n.peakDeflPct > 100.5 ? "win" : d.peakDeflPct <= 100.5 ? "neutral" : "danger", "m_peakDefl"],
+          ["Over-Limit Duration (>100% Defl/Power)", n.overLimitTimePct.toFixed(1) + "%", d.overLimitTimePct.toFixed(1) + "%", (d.overLimitTimePct === 0 ? "0% violation" : d.overLimitTimePct.toFixed(1) + "%") + " (" + (cmp.deltas.overLimitDeltaPct >= 0 ? "-" : "+") + Math.abs(cmp.deltas.overLimitDeltaPct).toFixed(1) + " pp)", d.overLimitTimePct <= n.overLimitTimePct ? "win" : "danger", "m_overLimit"],
+          ["Peak Spindle Power / Torque / Force", n.peakPowerKw.toFixed(2) + " kW (" + n.peakPowerPct.toFixed(0) + "%) \u00b7 " + n.peakTorqueNm.toFixed(1) + " Nm", d.peakPowerKw.toFixed(2) + " kW (" + d.peakPowerPct.toFixed(0) + "%) \u00b7 " + d.peakTorqueNm.toFixed(1) + " Nm", "Peak force " + d.peakForceN.toFixed(0) + " N vs " + n.peakForceN.toFixed(0) + " N", "neutral", "m_powerTorqueForce"],
+          ["XY Reshape & Posted Safety Oracle", "\u0394XY " + formatLength(n.maxXyShiftMm, curUnits, 2, 4) + " \u00b7 " + (n.postedGeometryPass && n.postedSafetyPass ? "PASS" : "CHECK"), "\u0394XY " + formatLength(d.maxXyShiftMm, curUnits, 2, 4) + " \u00b7 " + (d.postedGeometryPass && d.postedSafetyPass ? "PASS" : "CHECK"), "Gouge " + formatVolume(d.gougeMm3, curUnits, 2), d.postedGeometryPass && d.postedSafetyPass ? "win" : "warn", "m_xySafety"],
+          ["Surface Finish (Wall Ra & G2/G3 Arcs)", n.surfaceFinish.qualityLabel + " (" + formatRoughness(n.surfaceFinish.finishMeanRaUm, curUnits) + ")", d.surfaceFinish.qualityLabel + " (" + formatRoughness(d.surfaceFinish.finishMeanRaUm, curUnits) + ")", d.surfaceFinish.arcCount + " arcs \u00b7 " + d.surfaceFinish.facetLinearCount + " facets", d.surfaceFinish.qualityClass === "good" ? "win" : "neutral", "m_surfaceFinish"],
+          ["Taylor Tool Life & Spindle/Tool Torque %", n.meanToolLifeMin.toFixed(0) + " min \u00b7 " + n.peakSpindleTorquePct.toFixed(0) + "% / " + n.peakToolTorquePct.toFixed(0) + "%", d.meanToolLifeMin.toFixed(0) + " min \u00b7 " + d.peakSpindleTorquePct.toFixed(0) + "% / " + d.peakToolTorquePct.toFixed(0) + "%", (d.physicsFeasible ? "Both feasible " : "Check ") + (d.meanToolLifeMin >= n.meanToolLifeMin ? "(+\u200bLife)" : ""), d.physicsFeasible ? "win" : "warn", "m_toolLifeTorque"],
+        ],
+      },
+    ];
+
+    const matrixTbody = el("tbody");
+    for (const grp of matrixGroups) {
+      matrixTbody.appendChild(
+        el("tr", { className: "cmp-section-row" }, [el("td", { colspan: "4", text: grp.group })])
+      );
+      for (const r of grp.rows) {
+        const badgeCls = r[4] === "win" ? "cmp-badge-win" : r[4] === "danger" ? "cmp-badge-danger" : r[4] === "warn" ? "cmp-badge-warn" : "cmp-badge-neutral";
+        matrixTbody.appendChild(
+          el("tr", {}, [
+            el("td", {}, [buildCompareTooltipLabel(r[0], r[5], "left")]),
+            el("td", { className: "standalone-mono", text: r[1] }),
+            el("td", { className: "standalone-mono", text: r[2] }),
+            el("td", {}, [el("span", { className: badgeCls, text: r[3] })]),
+          ])
+        );
+      }
+    }
+
+    const matrixCard = el("section", { className: "standalone-card" }, [
+      el("div", { className: "standalone-card-head" }, [
+        el("div", {}, [
+          el("h2", { className: "standalone-title", text: "Full Physics & Optimality Comparison Matrix" }),
+          el("p", { className: "standalone-sub", text: "Evaluated in Optimization Mode against the clean-room local (a_p, a_e) physics model and active machine constraints." }),
+        ]),
+        el("span", { className: "standalone-badge", text: "Dominant Limit: " + d.dominantLimit }),
+      ]),
+      el("table", { className: "standalone-table cmp-table" }, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Metric" }),
+            el("th", { text: "Naive / Native CAM (Baseline)" }),
+            el("th", { text: "DiffCAM (Optimization Mode)" }),
+            el("th", { text: "Delta / Assessment" }),
+          ]),
+        ]),
+        matrixTbody,
+      ]),
+    ]);
+
+    const cards = [toolbar, headerCard, timeBreakdownCard, chartsCard, matrixCard];
+
+    if (cmp.operations.length > 0) {
+      const opRows = cmp.operations.map((op) => {
+        const deflBad = op.naivePeakDeflPct > 100.5;
+        return el("tr", {}, [
+          el("td", { className: "standalone-mono", text: "Op" + op.opIndex + " \u00b7 " + op.shortKind }),
+          el("td", { className: "standalone-mono", text: op.workOffset + " \u00b7 T" + op.toolNumber }),
+          el("td", { className: "standalone-mono", text: formatTime(op.naiveTimeS) + " \u2192 " + formatTime(op.diffcamTimeS) }),
+          el("td", {}, [
+            el("span", {
+              className: op.timeSavedPct >= 0.5 ? "cmp-badge-win" : op.timeSavedPct < -0.5 ? "cmp-badge-warn" : "cmp-badge-neutral",
+              text: (op.timeSavedPct >= 0 ? "-" : "+") + Math.abs(op.timeSavedPct).toFixed(1) + "%",
+            }),
+          ]),
+          el("td", {
+            className: "standalone-mono",
+            text: op.diffcamFeedMmS > 0 ? formatFeedShort(op.naiveFeedMmS, curUnits) + " \u2192 " + formatFeedShort(op.diffcamFeedMmS, curUnits) : "\u2014",
+          }),
+          el("td", {
+            className: "standalone-mono",
+            text: op.diffcamOptFeedPct !== null ? op.naiveOptFeedPct.toFixed(0) + "% \u2192 " + op.diffcamOptFeedPct.toFixed(0) + "%" : "\u2014",
+          }),
+          el("td", {
+            className: "standalone-mono",
+            text: op.diffcamAePct > 0 ? op.naiveAePct.toFixed(0) + "% \u2192 " + op.diffcamAePct.toFixed(0) + "%" : "\u2014",
+          }),
+          el("td", {}, [
+            el("span", {
+              className: deflBad && op.diffcamPeakDeflPct <= 100.5 ? "cmp-badge-win" : op.diffcamPeakDeflPct > 100.5 ? "cmp-badge-danger" : "cmp-badge-neutral",
+              text: op.naivePeakDeflPct.toFixed(0) + "% \u2192 " + op.diffcamPeakDeflPct.toFixed(0) + "%",
+            }),
+          ]),
+          el("td", { className: "standalone-sub", text: op.primaryLimit }),
+        ]);
+      });
+
+      cards.push(
+        el("section", { className: "standalone-card" }, [
+          el("div", { className: "standalone-card-head" }, [
+            el("div", {}, [
+              el("h2", { className: "standalone-title", text: "Per-Operation Comparison (" + cmp.operations.length + " Ops)" }),
+              el("p", { className: "standalone-sub", text: "Naive \u2192 DiffCAM values for time, mean cut feed, local feed optimality %, mean radial engagement, and peak tool deflection." }),
+            ]),
+          ]),
+          el("table", { className: "standalone-table cmp-table" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", {}, [buildCompareTooltipLabel("Operation", "op_name", "left")]),
+                el("th", {}, [buildCompareTooltipLabel("WCS / Tool", "op_wcsTool", "left")]),
+                el("th", {}, [buildCompareTooltipLabel("Time (Naive \u2192 DiffCAM)", "op_time", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Time \u0394", "op_timeDelta", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Mean Feed", "op_meanFeed", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Feed Opt%", "op_feedOpt", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Mean a_e", "op_meanAe", "right")]),
+                el("th", {}, [buildCompareTooltipLabel("Peak Defl", "op_peakDefl", "right")]),
+                el("th", {}, [buildCompareTooltipLabel("Active Limit", "op_limit", "right")]),
+              ]),
+            ]),
+            el("tbody", {}, opRows),
+          ]),
+        ])
+      );
+    }
+
+    if (cmp.tools.length > 0) {
+      const toolRows = cmp.tools.map((tl) =>
+        el("tr", {}, [
+          el("td", { className: "standalone-mono", text: "T" + tl.toolNumber }),
+          el("td", {}, [
+            el("div", { text: tl.label }),
+            el("div", {
+              className: "standalone-sub",
+              text: formatLength(tl.diameterMm, curUnits, 2, 4) + " \u00b7 " + tl.flutes + " FL \u00b7 Stickout " + formatLength(tl.stickoutMm, curUnits, 1, 3),
+            }),
+          ]),
+          el("td", {
+            className: "standalone-mono",
+            text: Math.round(tl.rpm) + " RPM (" + tl.achievedSfm.toFixed(0) + "/" + tl.targetSfm.toFixed(0) + " SFM, " + tl.sfmOptimalityPct.toFixed(0) + "%)",
+          }),
+          el("td", { className: "standalone-mono", text: formatFeedShort(tl.naiveMeanFeedMmS, curUnits) }),
+          el("td", {
+            className: "standalone-mono",
+            text: formatFeedShort(tl.diffcamMinFeedMmS, curUnits) + " \u2013 " + formatFeedShort(tl.diffcamMeanFeedMmS, curUnits) + " \u2013 " + formatFeedShort(tl.diffcamMaxFeedMmS, curUnits),
+          }),
+          el("td", {
+            className: "standalone-mono",
+            text: formatChipShort(tl.targetHexMm, curUnits) + " (" + formatChipShort(tl.diffcamMeanHexMm, curUnits) + ")",
+          }),
+          el("td", { className: "standalone-mono", text: tl.naiveOptFeedPct.toFixed(0) + "% \u2192 " + tl.diffcamOptFeedPct.toFixed(0) + "%" }),
+          el("td", {}, [
+            el("span", {
+              className: tl.naivePeakDeflPct > 100.5 && tl.diffcamPeakDeflPct <= 100.5 ? "cmp-badge-win" : "cmp-badge-neutral",
+              text: tl.naivePeakDeflPct.toFixed(0) + "% \u2192 " + tl.diffcamPeakDeflPct.toFixed(0) + "%",
+            }),
+          ]),
+          el("td", { className: "standalone-sub", text: tl.primaryLimit }),
+        ])
+      );
+
+      cards.push(
+        el("section", { className: "standalone-card" }, [
+          el("div", { className: "standalone-card-head" }, [
+            el("div", {}, [
+              el("h2", { className: "standalone-title", text: "Per-Tool Feeds, Speeds & Physical Constraints (" + cmp.tools.length + " Milling Tools)" }),
+              el("p", { className: "standalone-sub", text: "Shows spindle RPM vs target SFM, constant Naive feed vs adaptive DiffCAM [min-mean-max] feed, and deflection cap compliance." }),
+            ]),
+          ]),
+          el("table", { className: "standalone-table cmp-table" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", {}, [buildCompareTooltipLabel("Tool", "tl_num", "left")]),
+                el("th", {}, [buildCompareTooltipLabel("Cutter & Geometry", "tl_geom", "left")]),
+                el("th", {}, [buildCompareTooltipLabel("Speed (RPM / SFM)", "tl_speed", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Naive Feed", "tl_naiveFeed", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("DiffCAM Feed Range", "tl_diffFeed", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Target (Actual) h_ex", "tl_hex", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Feed Opt%", "tl_feedOpt", "right")]),
+                el("th", {}, [buildCompareTooltipLabel("Peak Defl", "tl_peakDefl", "right")]),
+                el("th", {}, [buildCompareTooltipLabel("Active Limit", "tl_limit", "right")]),
+              ]),
+            ]),
+            el("tbody", {}, toolRows),
+          ]),
+        ])
+      );
+    }
+
+    // Multi-Part Benchmark Suite Rollup (Manifest Cases + Paper Chipload Summary)
+    if (manifestCases.length > 0 || (state.manifest && Array.isArray(state.manifest.chipload_summary) && state.manifest.chipload_summary.length > 0)) {
+      const suiteChildren = [];
+      const filterDefs = [
+        { id: "all", label: "All Parts" },
+        { id: "example_cad", label: "TITAN-1M..10M" },
+        { id: "tamp", label: "TAMP Multi-Tool" },
+        { id: "test", label: "8-Part Test" },
+        { id: "custom_cad", label: "Uploaded CAD" },
+      ];
+      const filterBtns = filterDefs.map((fd) => {
+        const b = el("button", {
+          type: "button",
+          className: suiteFilter === fd.id ? "btn btn-tiny btn-active" : "btn btn-tiny",
+          text: fd.label,
+        });
+        b.addEventListener("click", () => rerenderSelf(caseData, { suiteFilter: fd.id, preserveMaterial: true, preserveMachine: true }));
+        return b;
+      });
+
+      suiteChildren.push(
+        el("div", { className: "standalone-card-head" }, [
+          el("div", {}, [
+            el("h2", { className: "standalone-title" }, [buildCompareTooltipLabel("Multi-Part Benchmark Suite Overview", "suiteOverview", "left")]),
+            el("p", { className: "standalone-sub", text: "Published Optimization Mode cycle-time results across benchmark & uploaded parts (click any row to inspect)." }),
+          ]),
+          el("div", { className: "standalone-sheet-toolbar-group no-print" }, filterBtns),
+        ])
+      );
+
+      const filteredCases = manifestCases.filter((c) => suiteFilter === "all" || String(c.split || "") === suiteFilter);
+      if (filteredCases.length > 0) {
+        const gains = filteredCases.map((c) => {
+          const nt = Number(c.nominal_cycle_time_s || 0);
+          const dt = Number(c.chipload_cycle_time_s !== undefined ? c.chipload_cycle_time_s : c.ste_cycle_time_s || nt);
+          return nt > 1e-6 ? ((nt - dt) / nt) * 100.0 : 0.0;
+        });
+        const sortedGains = gains.slice().sort((a, b) => a - b);
+        const meanGain = gains.reduce((a, b) => a + b, 0) / gains.length;
+        const medianGain = percentileSorted(sortedGains, 0.5);
+        const totalNom = filteredCases.reduce((a, c) => a + Number(c.nominal_cycle_time_s || 0), 0);
+        const totalDiff = filteredCases.reduce((a, c) => a + Number(c.chipload_cycle_time_s !== undefined ? c.chipload_cycle_time_s : c.ste_cycle_time_s || 0), 0);
+
+        suiteChildren.push(
+          el("div", { className: "cmp-suite-stats" }, [
+            el("span", { className: "cmp-badge-neutral", text: filteredCases.length + " Parts" }),
+            el("span", { className: "cmp-badge-win" }, [buildCompareTooltipLabel("Mean Time Saved: -" + meanGain.toFixed(1) + "%", "suiteMeanGain", "left")]),
+            el("span", { className: "cmp-badge-win" }, [buildCompareTooltipLabel("Median: -" + medianGain.toFixed(1) + "%", "suiteMedianGain", "center")]),
+            el("span", { className: "cmp-badge-neutral" }, [buildCompareTooltipLabel("Suite Total: " + formatTime(totalDiff) + " vs " + formatTime(totalNom), "suiteTotalTime", "center")]),
+          ]),
+          el("div", { className: "standalone-diagram-wrap" }, [buildCompareSuiteBarSvg(filteredCases)])
+        );
+
+        const suiteRows = filteredCases.map((mc) => {
+          const nomT = Number(mc.nominal_cycle_time_s || 0);
+          const diffT = Number(mc.chipload_cycle_time_s !== undefined ? mc.chipload_cycle_time_s : mc.ste_cycle_time_s || nomT);
+          const gainPct = nomT > 1e-6 ? ((nomT - diffT) / nomT) * 100.0 : 0.0;
+          const isCur = mc.case_id === rawPartId;
+          const inspectBtn = el("button", {
+            type: "button",
+            className: isCur ? "btn btn-tiny btn-active" : "btn btn-tiny",
+            text: isCur ? "Inspecting" : "Inspect",
+          });
+          inspectBtn.addEventListener("click", () => {
+            loadAndSwitchPart(mc.case_id, "part");
+            if (typeof window !== "undefined" && window.scrollTo) window.scrollTo(0, 0);
+          });
+          return el("tr", { className: isCur ? "cmp-suite-row-active" : "" }, [
+            el("td", { className: "standalone-mono", text: mc.case_id }),
+            el("td", { text: String(mc.part_title || mc.case_id) }),
+            el("td", { className: "standalone-sub", text: String(mc.family || "") }),
+            el("td", { className: "standalone-mono", text: formatTime(nomT) }),
+            el("td", { className: "standalone-mono", text: formatTime(diffT) }),
+            el("td", {}, [
+              el("span", {
+                className: gainPct >= 1.0 ? "cmp-badge-win" : "cmp-badge-neutral",
+                text: (gainPct >= 0 ? "-" : "+") + Math.abs(gainPct).toFixed(1) + "%",
+              }),
+            ]),
+            el("td", { className: "no-print" }, [inspectBtn]),
+          ]);
+        });
+
+        suiteChildren.push(
+          el("table", { className: "standalone-table cmp-table" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { text: "Case ID" }),
+                el("th", { text: "Part Title" }),
+                el("th", { text: "Family" }),
+                el("th", { text: "Naive Time" }),
+                el("th", { text: "DiffCAM Time" }),
+                el("th", { text: "Gain" }),
+                el("th", { className: "no-print", text: "Action" }),
+              ]),
+            ]),
+            el("tbody", {}, suiteRows),
+          ])
+        );
+      }
+
+      const agg = (state.manifest && Array.isArray(state.manifest.chipload_summary) && state.manifest.chipload_summary) || [];
+      if (agg.length > 0) {
+        suiteChildren.push(
+          el("div", { className: "cmp-score-head", text: "8-Test-Part Canonical Benchmark — Same Speed vs Optimization Mode (6061-T6)" }),
+          el("table", { className: "standalone-table cmp-table" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { text: "Method" }),
+                el("th", {}, [buildCompareTooltipLabel("Same-Speed Mean", "agg_sameSpd", "left")]),
+                el("th", {}, [buildCompareTooltipLabel("Opt. Mode Mean", "agg_optMean", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Opt. Gain", "agg_optGain", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Air-Cut G1", "agg_airG1", "center")]),
+                el("th", {}, [buildCompareTooltipLabel("Mean h_ex (mm)", "agg_meanHex", "right")]),
+                el("th", {}, [buildCompareTooltipLabel("Opt h_ex %", "agg_optHex", "right")]),
+                el("th", {}, [buildCompareTooltipLabel("Posted Pass", "agg_pass", "right")]),
+              ]),
+            ]),
+            el(
+              "tbody",
+              {},
+              agg.map((r) =>
+                el("tr", { className: String(r.method || "").indexOf("DiffCAM-Chipload") >= 0 ? "cmp-suite-row-active" : "" }, [
+                  el("td", { text: String(r.method || "") }),
+                  el("td", { className: "standalone-mono", text: Number(r.mean_matched_cycle_time_s || 0).toFixed(2) + "s" }),
+                  el("td", { className: "standalone-mono", text: Number(r.mean_cycle_time_s || 0).toFixed(2) + "s" }),
+                  el("td", { className: "standalone-mono", text: (Number(r.mean_gain_pct || 0) >= 0 ? "-" : "+") + Math.abs(Number(r.mean_gain_pct || 0)).toFixed(1) + "%" }),
+                  el("td", { className: "standalone-mono", text: Number(r.mean_air_cut_time_s || 0).toFixed(2) + "s (" + Number(r.mean_air_cut_pct || 0).toFixed(1) + "%)" }),
+                  el("td", { className: "standalone-mono", text: Number(r.mean_hex_mm || 0).toFixed(4) }),
+                  el("td", { className: "standalone-mono", text: Number(r.mean_optimal_hex_pct || 0).toFixed(1) + "%" }),
+                  el("td", { className: "standalone-mono", text: Number(r.posted_pass_rate_pct || 0).toFixed(0) + "%" }),
+                ])
+              )
+            ),
+          ])
+        );
+      }
+
+      cards.push(el("section", { className: "standalone-card" }, suiteChildren));
+    }
+
+    root.replaceChildren(...cards);
+  }
+
   // --- Bootstrap ---
   async function boot() {
     try {
       const searchStr = typeof window !== "undefined" && window.location ? window.location.search : "";
-      const viewMode = parseViewModeFromSearch(searchStr);
+      const pathStr = typeof window !== "undefined" && window.location ? window.location.pathname : "";
+      const viewMode = parseViewModeFromSearch(searchStr, pathStr);
       const requestedPartId = parsePartIdFromSearch(searchStr);
 
       const manifest = await fetchJson("/data/manifest.json");
@@ -16599,6 +20369,60 @@
       }
       if (Array.isArray(manifest.example_parts) && manifest.example_parts.length > 0) {
         state.exampleParts = manifest.example_parts;
+      }
+
+      if (viewMode === "compare") {
+        await probeInteractiveServer();
+        const renderCompareFromUrl = async (srch) => {
+          const pidReq = parsePartIdFromSearch(srch);
+          const urlUnits = parseUnitsFromSearch(srch);
+          const urlFixture = parseFixtureFromSearch(srch);
+          const urlAggr = parseAggrFromSearch(srch);
+          const urlStock = parseSafeCatalogIdFromSearch(srch, "stock");
+          const urlTool = parseSafeCatalogIdFromSearch(srch, "tool");
+          const nonSjCases = ((manifest && Array.isArray(manifest.cases) && manifest.cases) || []).filter(
+            (c) => c && !c.is_soft_jaw_fixture && !String(c.case_id || "").endsWith("__softjaws")
+          );
+          const entry = pidReq ? findCaseOptionByPartId(pidReq) : (nonSjCases[0] || null);
+          if (!entry || !entry.case_json_url) {
+            renderStandaloneComparePage(null, {
+              errorMessage: pidReq
+                ? 'No toolpathed case found for part "' + pidReq + '".'
+                : "No benchmark or uploaded parts found in manifest.",
+              units: urlUnits,
+            });
+            return;
+          }
+          const resolvedCid = pidReq || String(entry.case_id || "");
+          let partData = await fetchJson(entry.case_json_url);
+          if (urlFixture === "soft_jaws") {
+            const sjUrl = entry.soft_jaw_case_json_url || partData.soft_jaw_case_json_url;
+            if (sjUrl) {
+              try {
+                partData = await fetchJson(sjUrl);
+              } catch (_err) {
+                partData = buildFallbackSoftJawCase(partData);
+              }
+            } else {
+              partData = buildFallbackSoftJawCase(partData);
+            }
+          }
+          renderStandaloneComparePage(partData, {
+            ownerPartId: resolvedCid,
+            units: urlUnits || partData.output_units || partData.preferred_units || "mm",
+            fixture: urlFixture,
+            aggr: urlAggr,
+            stockMaterialId: urlStock || undefined,
+            toolMaterialId: urlTool || undefined,
+          });
+        };
+        await renderCompareFromUrl(searchStr);
+        if (typeof window !== "undefined") {
+          window.addEventListener("popstate", () => {
+            renderCompareFromUrl(window.location ? window.location.search : "");
+          });
+        }
+        return;
       }
 
       if (viewMode === "setup-sheet") {
@@ -16703,7 +20527,15 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       DEFAULT_FS_CATALOG,
+      KIENZLE_MATERIAL_PARAMS,
       computeFeedsAndSpeeds,
+      availableSpindlePowerKwJs,
+      availableSpindleTorqueNmJs,
+      evaluateKienzleMillingJs,
+      evaluateToolMechanicsMillingJs,
+      evaluateMillingPointJs,
+      solveFixedCutMillingJs,
+      solveSegmentFeedEnvelopeJs,
       radialChipThinningMultiplier,
       axialChipThinningMultiplier,
       blendedSegmentDurations,
@@ -16748,6 +20580,7 @@
       formatVariantPolicySummary,
       parsePartIdFromSearch,
       parseViewModeFromSearch,
+      parseSafeCatalogIdFromSearch,
       parseUnitsFromSearch,
       parseFixtureFromSearch,
       parseVariantFromSearch,
@@ -16755,8 +20588,18 @@
       parseAggrFromSearch,
       buildPartUrl,
       buildSetupSheetUrl,
+      buildCompareUrl,
       buildSetupSheetDiagramSvg,
       renderStandaloneSetupSheetPage,
+      computeDiffcamVsNaiveComparison,
+      buildCompareTimeBreakdownSvg,
+      buildCompareDualSeriesSvg,
+      buildCompareSuiteBarSvg,
+      formatCompareReportMarkdown,
+      COMPARE_TOOLTIPS,
+      buildLatexMathMl,
+      buildCompareTooltipLabel,
+      renderStandaloneComparePage,
       findLatestToolpathedCaseForExample,
       validateStockAgainstMinMm,
       getEffectiveToolFlutes,

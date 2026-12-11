@@ -38,6 +38,7 @@
         <div class="segmented-group">
           <button type="button" id="layout-single" class="btn btn-active">Single Viewport</button>
           <button type="button" id="layout-sbs" class="btn">Side-by-Side (Naive | RL | DiffCAM)</button>
+          <a id="btn-open-compare-page" class="btn btn-accent" href="/compare" target="_blank" rel="noopener noreferrer" title="Open DiffCAM vs Naive (Nominal CAM) optimization comparison page">DiffCAM vs Naive &#8599;</a>
         </div>
       </div>
 
@@ -327,6 +328,7 @@
   </main>
 
   <main id="standalone-setup-sheet" class="standalone-sheet hidden" aria-label="Printable Operator Setup Sheet"></main>
+  <main id="standalone-compare-page" class="standalone-compare hidden" aria-label="DiffCAM vs Naive CAM Optimization Comparison"></main>
 
   <div id="upload-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
     <div class="modal-card">
@@ -335,7 +337,10 @@
           <h2 id="upload-modal-title" class="modal-title">Upload CAD Part &amp; Configure Automated Machining</h2>
           <p class="modal-subtitle">Native ISO 10303-21 STEP (.step/.stp) &amp; STL B-Rep Feature Recognition + TAMP Tool Selection + Persistent-IPW DiffCAM</p>
         </div>
-        <button type="button" id="btn-close-upload" class="btn btn-tiny" aria-label="Close machining setup dialog">&#10005;</button>
+        <div class="modal-header-actions">
+          <a id="btn-modal-open-compare" class="btn btn-tiny btn-accent" href="/compare" target="_blank" rel="noopener noreferrer" title="Compare DiffCAM vs Naive / Native CAM in Optimization Mode">Compare &amp; Analysis &#8599;</a>
+          <button type="button" id="btn-close-upload" class="btn btn-tiny" aria-label="Close machining setup dialog">&#10005;</button>
+        </div>
       </div>
 
       <div class="modal-body">

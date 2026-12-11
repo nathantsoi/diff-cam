@@ -110,6 +110,9 @@ class MachineEnvelopeSpec:
     spindle_power_kw: float = 5.6
     max_machine_torque_nm: float = 23.0
     max_cutting_force_n: float = 1200.0
+    safety_derating_pct: float = 85.0
+    rigidity_factor: float = 0.85
+    power_curve: Tuple[Tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,6 +139,9 @@ class MachineProfile:
     tool_change_time_s: float
     probe_tool_number: int = 10
     coolants: Tuple[str, ...] = ("flood",)
+    safety_derating_pct: float = 85.0
+    rigidity_factor: float = 0.85
+    power_curve: Tuple[Tuple[float, float], ...] = ()
 
     def to_envelope(self) -> MachineEnvelopeSpec:
         """Convert to the physical :class:`MachineEnvelopeSpec` used by feeds & speeds."""
@@ -148,6 +154,9 @@ class MachineProfile:
             spindle_power_kw=float(self.spindle_power_kw),
             max_machine_torque_nm=float(self.max_machine_torque_nm),
             max_cutting_force_n=float(self.max_cutting_force_n),
+            safety_derating_pct=float(self.safety_derating_pct),
+            rigidity_factor=float(self.rigidity_factor),
+            power_curve=tuple((float(r), float(kw)) for r, kw in self.power_curve),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -173,7 +182,57 @@ class MachineProfile:
             "tool_change_time_s": float(self.tool_change_time_s),
             "probe_tool_number": int(self.probe_tool_number),
             "coolants": list(self.coolants),
+            "safety_derating_pct": float(self.safety_derating_pct),
+            "rigidity_factor": float(self.rigidity_factor),
+            "power_curve": [[float(r), float(kw)] for r, kw in self.power_curve],
         }
+
+
+def available_spindle_power_kw(
+    machine: MachineEnvelopeSpec | MachineProfile,
+    rpm: float,
+) -> float:
+    """Return derated spindle power available at ``rpm`` (kW)."""
+    if rpm <= 0.0:
+        return 0.0
+    derate = max(0.1, min(1.0, float(getattr(machine, "safety_derating_pct", 85.0)) / 100.0))
+    max_kw = float(machine.spindle_power_kw)
+    curve = tuple(getattr(machine, "power_curve", ()) or ())
+    if curve:
+        if rpm < float(curve[0][0]):
+            return 0.0
+        if rpm >= float(curve[-1][0]):
+            raw_kw = float(curve[-1][1])
+        else:
+            raw_kw = float(curve[-1][1])
+            for idx in range(len(curve) - 1):
+                r0, p0 = float(curve[idx][0]), float(curve[idx][1])
+                r1, p1 = float(curve[idx + 1][0]), float(curve[idx + 1][1])
+                if r0 <= rpm <= r1:
+                    span = r1 - r0
+                    t = 0.0 if span <= 1e-9 else (rpm - r0) / span
+                    raw_kw = p0 + t * (p1 - p0)
+                    break
+        raw_kw = min(raw_kw, max_kw)
+    else:
+        torque_limited_kw = float(machine.max_machine_torque_nm) * float(rpm) / 9549.296585513721
+        raw_kw = min(max_kw, torque_limited_kw)
+    return max(0.0, raw_kw * derate)
+
+
+def available_spindle_torque_nm(
+    machine: MachineEnvelopeSpec | MachineProfile,
+    rpm: float,
+) -> float:
+    """Return derated spindle torque available at ``rpm`` (N·m)."""
+    if rpm <= 0.0:
+        return 0.0
+    p_kw = available_spindle_power_kw(machine, rpm)
+    if p_kw <= 0.0:
+        return 0.0
+    derate = max(0.1, min(1.0, float(getattr(machine, "safety_derating_pct", 85.0)) / 100.0))
+    power_bound_nm = 9549.296585513721 * p_kw / float(rpm)
+    return max(0.0, min(float(machine.max_machine_torque_nm) * derate, power_bound_nm))
 
 
 DEFAULT_MACHINE_PROFILE_ID: str = "haas_mini_mill_5000"
@@ -199,6 +258,9 @@ MACHINE_PRESETS: Dict[str, MachineProfile] = {
         tool_changer_capacity=10,
         tool_change_time_s=4.2,
         probe_tool_number=10,
+        safety_derating_pct=85.0,
+        rigidity_factor=0.82,
+        power_curve=((100.0, 0.47), (1200.0, 5.60), (4000.0, 5.60), (5000.0, 4.90)),
     ),
     "haas_mini_mill_6000": MachineProfile(
         id="haas_mini_mill_6000",
@@ -220,6 +282,9 @@ MACHINE_PRESETS: Dict[str, MachineProfile] = {
         tool_changer_capacity=10,
         tool_change_time_s=4.2,
         probe_tool_number=10,
+        safety_derating_pct=85.0,
+        rigidity_factor=0.84,
+        power_curve=((100.0, 0.47), (1200.0, 5.60), (4000.0, 5.60), (6000.0, 4.50)),
     ),
     "haas_mini_mill_8000": MachineProfile(
         id="haas_mini_mill_8000",
@@ -241,6 +306,9 @@ MACHINE_PRESETS: Dict[str, MachineProfile] = {
         tool_changer_capacity=10,
         tool_change_time_s=3.5,
         probe_tool_number=10,
+        safety_derating_pct=85.0,
+        rigidity_factor=0.84,
+        power_curve=((100.0, 0.24), (2000.0, 4.82), (3500.0, 5.60), (6000.0, 5.60), (8000.0, 4.60)),
     ),
     "haas_vf2_8100": MachineProfile(
         id="haas_vf2_8100",
@@ -262,6 +330,9 @@ MACHINE_PRESETS: Dict[str, MachineProfile] = {
         tool_changer_capacity=20,
         tool_change_time_s=4.2,
         probe_tool_number=20,
+        safety_derating_pct=85.0,
+        rigidity_factor=0.94,
+        power_curve=((100.0, 1.28), (1750.0, 22.4), (4500.0, 22.4), (8100.0, 16.5)),
     ),
     "fanuc_robodrill_24000": MachineProfile(
         id="fanuc_robodrill_24000",
@@ -283,6 +354,9 @@ MACHINE_PRESETS: Dict[str, MachineProfile] = {
         tool_changer_capacity=21,
         tool_change_time_s=1.6,
         probe_tool_number=21,
+        safety_derating_pct=85.0,
+        rigidity_factor=0.90,
+        power_curve=((100.0, 0.37), (3000.0, 11.0), (15000.0, 11.0), (24000.0, 8.8)),
     ),
     "tormach_1100mx_10000": MachineProfile(
         id="tormach_1100mx_10000",
@@ -304,6 +378,9 @@ MACHINE_PRESETS: Dict[str, MachineProfile] = {
         tool_changer_capacity=12,
         tool_change_time_s=6.0,
         probe_tool_number=99,
+        safety_derating_pct=85.0,
+        rigidity_factor=0.68,
+        power_curve=((100.0, 0.11), (1500.0, 1.50), (6000.0, 1.50), (10000.0, 1.35)),
     ),
 }
 
@@ -318,6 +395,8 @@ _MACHINE_FLOAT_BOUNDS: Dict[str, Tuple[float, float]] = {
     "rapid_xy_mm_s": (1.0, 2000.0),
     "rapid_z_mm_s": (1.0, 2000.0),
     "tool_change_time_s": (0.5, 60.0),
+    "safety_derating_pct": (50.0, 100.0),
+    "rigidity_factor": (0.30, 1.00),
 }
 _MACHINE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "tool_changer_capacity": (1, 200),
@@ -417,6 +496,25 @@ def resolve_machine_profile(
             if any(abs(a - b) > 1e-6 for a, b in zip(trip, base.travel_xyz_mm)):
                 numeric_changed = True
             continue
+        if key == "power_curve":
+            if not isinstance(raw_val, (list, tuple)) or len(raw_val) < 2 or len(raw_val) > 16:
+                raise ValueError("machine_config.power_curve must contain between 2 and 16 [rpm, power_kw] points.")
+            pts: List[Tuple[float, float]] = []
+            prev_r = 0.0
+            for idx, item in enumerate(raw_val):
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise ValueError(f"machine_config.power_curve[{idx}] must be a [rpm, power_kw] pair.")
+                r_pt = _parse_finite_float(item[0], f"power_curve[{idx}][0]", 10.0, 60000.0)
+                p_pt = _parse_finite_float(item[1], f"power_curve[{idx}][1]", 0.05, 200.0)
+                if idx > 0 and r_pt <= prev_r:
+                    raise ValueError("machine_config.power_curve RPM entries must be strictly ascending.")
+                prev_r = r_pt
+                pts.append((r_pt, p_pt))
+            curve_tuple = tuple(pts)
+            updates["power_curve"] = curve_tuple
+            if curve_tuple != base.power_curve:
+                numeric_changed = True
+            continue
         raise ValueError(f"Unsupported machine_config field: {key!r}.")
 
     resolved = dataclasses.replace(base, **updates)
@@ -466,6 +564,9 @@ def machine_profile_from_envelope(env: MachineEnvelopeSpec) -> MachineProfile:
         spindle_power_kw=float(env.spindle_power_kw),
         max_machine_torque_nm=float(env.max_machine_torque_nm),
         max_cutting_force_n=float(env.max_cutting_force_n),
+        safety_derating_pct=float(getattr(env, "safety_derating_pct", 85.0)),
+        rigidity_factor=float(getattr(env, "rigidity_factor", 0.85)),
+        power_curve=tuple(getattr(env, "power_curve", ()) or ()),
     )
 
 
@@ -961,6 +1062,8 @@ def compute_feeds_and_speeds(
 
 def export_feeds_speeds_catalog_json() -> Dict[str, object]:
     """Export material, tool, machine preset, and diameter lookup tables for exact frontend parity."""
+    from cam.physics_optimizer import KIENZLE_MATERIALS
+
     return {
         "inch_mm": INCH_MM,
         "endmill_diameter_ipt_table_in": [
@@ -968,6 +1071,7 @@ def export_feeds_speeds_catalog_json() -> Dict[str, object]:
         ],
         "stock_materials": [asdict(m) for m in STOCK_MATERIALS.values()],
         "tool_materials": [asdict(t) for t in TOOL_MATERIALS.values()],
+        "kienzle_materials": [asdict(k) for k in KIENZLE_MATERIALS.values()],
         "default_machine": asdict(MachineEnvelopeSpec()),
         "default_machine_profile_id": DEFAULT_MACHINE_PROFILE_ID,
         "machine_presets": [p.to_dict() for p in MACHINE_PRESETS.values()],

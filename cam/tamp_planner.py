@@ -92,6 +92,11 @@ from cam.feeds_and_speeds import (
     machine_profile_from_envelope,
     resolve_machine_profile,
 )
+from cam.physics_optimizer import (
+    OptimizedEngagementResult,
+    optimize_milling_engagement,
+    strategy_and_goal_for_op_kind,
+)
 from cam.multi_dialect_post import (
     MultiToolPostOpInput,
     format_all_dialects_multitool,
@@ -1903,6 +1908,77 @@ class PlannedOperationSpec:
     brep_holes_spec: Tuple[BRepHoleFeature, ...] = ()
     chamfers_spec: Tuple[BRepChamferFeature, ...] = ()
     freeform_spec: Tuple[BRepFreeformRegion, ...] = ()
+    strategy: str = "adaptive_hsm"
+    goal: str = "balanced"
+    min_hex_mm: float = 0.004
+    max_hex_mm: float = 0.080
+    safe_native_feed_mm_s: float = 0.0
+    physics_feasible: bool = True
+    binding_constraint: str = "Optimal Chipload"
+    tool_life_min: float = 45.0
+    estimated_ra_um: float = 1.6
+
+
+def _plan_milling_op_physics(
+    *,
+    op_kind: str,
+    stock_material_id: str,
+    tool_record: CatalogToolRecord,
+    tool_material_id: str,
+    machine: MachineEnvelopeSpec | MachineProfile,
+    aggressiveness: float = 1.0,
+    goal: Optional[str] = None,
+    max_doc_mm: Optional[float] = None,
+    max_woc_mm: Optional[float] = None,
+    locked_doc_mm: Optional[float] = None,
+    locked_woc_mm: Optional[float] = None,
+    arc_dia_mm: Optional[float] = None,
+) -> OptimizedEngagementResult:
+    """Solve operation-level optimal (DOC, WOC, RPM, feed, chip band) for both Native & DiffCAM."""
+    strategy, eff_goal = strategy_and_goal_for_op_kind(
+        op_kind, aggressiveness=aggressiveness, explicit_goal=goal
+    )
+    return optimize_milling_engagement(
+        stock_material_id=stock_material_id,
+        tool_material_id=tool_material_id,
+        cutter=tool_record.to_cutter_geometry(),
+        machine=machine,
+        entity_type=tool_record.entity_type,
+        strategy=strategy,
+        goal=eff_goal,
+        aggressiveness=aggressiveness,
+        max_doc_mm=max_doc_mm,
+        max_woc_mm=max_woc_mm,
+        locked_doc_mm=locked_doc_mm,
+        locked_woc_mm=locked_woc_mm,
+        arc_dia_mm=arc_dia_mm,
+    )
+
+
+def _op_fields_from_opt(
+    opt_eng: OptimizedEngagementResult,
+    machine: MachineEnvelopeSpec | MachineProfile,
+    feed_scale: float = 1.0,
+) -> Dict[str, Any]:
+    """Unpack solved engagement, spindle RPM, feed, chip band, and physics diagnostics for PlannedOperationSpec."""
+    max_f = float(machine.max_feed_mm_s)
+    feed = min(max_f, max(0.5, float(opt_eng.feed_mm_s) * float(feed_scale)))
+    return {
+        "spindle_rpm": float(opt_eng.spindle_rpm),
+        "base_feed_mm_s": round(feed, 4),
+        "target_hex_mm": float(opt_eng.target_hex_mm),
+        "doc_mm": float(opt_eng.doc_mm),
+        "woc_mm": float(opt_eng.woc_mm),
+        "strategy": str(opt_eng.strategy),
+        "goal": str(opt_eng.goal),
+        "min_hex_mm": float(opt_eng.min_hex_mm),
+        "max_hex_mm": float(opt_eng.max_hex_mm),
+        "safe_native_feed_mm_s": round(feed, 4),
+        "physics_feasible": bool(opt_eng.solution.is_feasible),
+        "binding_constraint": str(opt_eng.solution.binding_constraint),
+        "tool_life_min": round(float(opt_eng.solution.tool_life_min), 1),
+        "estimated_ra_um": round(float(opt_eng.solution.estimated_ra_um), 2),
+    }
 
 
 @dataclass(frozen=True)
@@ -2162,6 +2238,7 @@ def _plan_arbitrary_cad_operations(
     stock_material_id: str,
     tool_material_override: Optional[str],
     mach: MachineEnvelopeSpec,
+    machine_profile: Optional[MachineProfile] = None,
     atc_swap_time_s: float,
     setup_mode: str,
     enable_probing: bool,
@@ -2173,6 +2250,7 @@ def _plan_arbitrary_cad_operations(
     warnings_out: List[str],
 ) -> List[PlannedOperationSpec]:
     """Multi-tool, crib-constrained, Op1/Op2 task planner for arbitrary STEP/STL CAD."""
+    mach_phys: MachineEnvelopeSpec | MachineProfile = machine_profile if machine_profile is not None else mach
     ops: List[PlannedOperationSpec] = []
     tool_num_map: Dict[str, int] = {}
     next_tnum = 1
@@ -2292,13 +2370,14 @@ def _plan_arbitrary_cad_operations(
                 )
             tnum_b, hld_b, asm_b = _assign_tnum(ball_rec)
             ae_ball = min(0.18 * ball_rec.diameter_mm, max(0.32, math.sqrt(8.0 * (0.5 * ball_rec.diameter_mm) * 0.008)))
-            fs_b = compute_feeds_and_speeds(
+            fs_b = _plan_milling_op_physics(
+                op_kind="3d_ball_scallop",
                 stock_material_id=stock_material_id,
+                tool_record=ball_rec,
                 tool_material_id=_eff_tool_mat(ball_rec),
-                cutter=ball_rec.to_cutter_geometry(),
-                machine=mach,
-                doc_mm=0.6,
-                woc_mm=ae_ball,
+                machine=mach_phys,
+                locked_doc_mm=0.6,
+                locked_woc_mm=ae_ball,
             )
             ops.append(
                 PlannedOperationSpec(
@@ -2309,15 +2388,11 @@ def _plan_arbitrary_cad_operations(
                     tool_record=ball_rec,
                     holder_spec=hld_b,
                     tool_assembly=asm_b,
-                    spindle_rpm=fs_b.spindle_rpm,
-                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_b.feed_mm_s),
-                    target_hex_mm=fs_b.chip_thickness_mm,
-                    doc_mm=0.6,
-                    woc_mm=ae_ball,
                     notes=f"{wcs} 3D gouge-free scallop surfacing ({len(freeform_regs)} sculptured region(s)) with {ball_rec.nominal_label}",
                     setup_index=setup_idx,
                     work_offset=wcs,
                     freeform_spec=tuple(freeform_regs),
+                    **_op_fields_from_opt(fs_b, mach, 0.95),
                 )
             )
 
@@ -2398,15 +2473,15 @@ def _plan_arbitrary_cad_operations(
 
             for bm, blist in bore_by_tool.values():
                 tnum_hb, hld_hb, asm_hb = _assign_tnum(bm)
-                doc_hb = min(2.5, 0.55 * bm.diameter_mm)
-                woc_hb = 0.38 * bm.diameter_mm
-                fs_hb = compute_feeds_and_speeds(
+                min_bore_d = min(b[1] for b in blist)
+                fs_hb = _plan_milling_op_physics(
+                    op_kind="helical_bore",
                     stock_material_id=stock_material_id,
+                    tool_record=bm,
                     tool_material_id=_eff_tool_mat(bm),
-                    cutter=bm.to_cutter_geometry(),
-                    machine=mach,
-                    doc_mm=doc_hb,
-                    woc_mm=woc_hb,
+                    machine=mach_phys,
+                    max_doc_mm=min(2.5, 0.55 * bm.diameter_mm),
+                    arc_dia_mm=min_bore_d,
                 )
                 ops.append(
                     PlannedOperationSpec(
@@ -2417,15 +2492,11 @@ def _plan_arbitrary_cad_operations(
                         tool_record=bm,
                         holder_spec=hld_hb,
                         tool_assembly=asm_hb,
-                        spindle_rpm=fs_hb.spindle_rpm,
-                        base_feed_mm_s=min(mach.max_feed_mm_s * 0.90, fs_hb.feed_mm_s),
-                        target_hex_mm=fs_hb.chip_thickness_mm,
-                        doc_mm=doc_hb,
-                        woc_mm=woc_hb,
                         notes=f"{wcs} Helical bore/counterbore interpolation ({len(blist)} feature(s)) with {bm.nominal_label}",
                         setup_index=setup_idx,
                         work_offset=wcs,
                         bores_spec=tuple(blist),
+                        **_op_fields_from_opt(fs_hb, mach, 0.92),
                     )
                 )
 
@@ -2546,13 +2617,14 @@ def _plan_arbitrary_cad_operations(
                 ch_tool = library.match_chamfer_or_countersink(tip_angle_deg=90.0, min_diameter_mm=5.0)
                 if ch_tool is not None:
                     tnum_ch, hld_ch, asm_ch = _assign_tnum(ch_tool)
-                    fs_ch = compute_feeds_and_speeds(
+                    fs_ch = _plan_milling_op_physics(
+                        op_kind="chamfer_contour",
                         stock_material_id=stock_material_id,
+                        tool_record=ch_tool,
                         tool_material_id=_eff_tool_mat(ch_tool),
-                        cutter=ch_tool.to_cutter_geometry(),
-                        machine=mach,
-                        doc_mm=0.8,
-                        woc_mm=0.8,
+                        machine=mach_phys,
+                        locked_doc_mm=0.8,
+                        locked_woc_mm=0.8,
                     )
                     ops.append(
                         PlannedOperationSpec(
@@ -2563,15 +2635,11 @@ def _plan_arbitrary_cad_operations(
                             tool_record=ch_tool,
                             holder_spec=hld_ch,
                             tool_assembly=asm_ch,
-                            spindle_rpm=fs_ch.spindle_rpm,
-                            base_feed_mm_s=min(mach.max_feed_mm_s * 0.90, fs_ch.feed_mm_s),
-                            target_hex_mm=fs_ch.chip_thickness_mm,
-                            doc_mm=0.8,
-                            woc_mm=0.8,
                             notes=f"{wcs} 45° Edge deburr/chamfer ({len(chamfers)} bevel edge(s)) with {ch_tool.nominal_label}",
                             setup_index=setup_idx,
                             work_offset=wcs,
                             chamfers_spec=tuple(chamfers),
+                            **_op_fields_from_opt(fs_ch, mach, 0.95),
                         )
                     )
                 else:
@@ -2595,13 +2663,16 @@ def _plan_arbitrary_cad_operations(
                         )
                         continue
                     tnum_tm, hld_tm, asm_tm = _assign_tnum(tm_rec)
-                    fs_tm = compute_feeds_and_speeds(
+                    pitch_tm = float(h0.thread_pitch_mm or 1.0)
+                    fs_tm = _plan_milling_op_physics(
+                        op_kind="thread_mill",
                         stock_material_id=stock_material_id,
+                        tool_record=tm_rec,
                         tool_material_id=_eff_tool_mat(tm_rec),
-                        cutter=tm_rec.to_cutter_geometry(),
-                        machine=mach,
-                        doc_mm=float(h0.thread_pitch_mm or 1.0),
-                        woc_mm=0.5 * float(h0.thread_pitch_mm or 1.0),
+                        machine=mach_phys,
+                        locked_doc_mm=pitch_tm,
+                        locked_woc_mm=0.5 * pitch_tm,
+                        arc_dia_mm=float(h0.thread_major_mm or 6.0),
                     )
                     ops.append(
                         PlannedOperationSpec(
@@ -2612,15 +2683,11 @@ def _plan_arbitrary_cad_operations(
                             tool_record=tm_rec,
                             holder_spec=hld_tm,
                             tool_assembly=asm_tm,
-                            spindle_rpm=fs_tm.spindle_rpm,
-                            base_feed_mm_s=min(mach.max_feed_mm_s * 0.75, max(2.5, 0.55 * fs_tm.feed_mm_s)),
-                            target_hex_mm=fs_tm.chip_thickness_mm,
-                            doc_mm=float(h0.thread_pitch_mm or 1.0),
-                            woc_mm=0.5 * float(h0.thread_pitch_mm or 1.0),
                             notes=f"{wcs} Helical internal thread {len(th_list)}x {th_name} with {tm_rec.nominal_label}",
                             setup_index=setup_idx,
                             work_offset=wcs,
                             brep_holes_spec=tuple(th_list),
+                            **_op_fields_from_opt(fs_tm, mach, 0.75),
                         )
                     )
 
@@ -2645,14 +2712,13 @@ def _plan_arbitrary_cad_operations(
         face_mill_cand = face_cands[0] if (span_xy_min >= 42.0 and face_cands) else None
         face_tool = face_mill_cand if face_mill_cand is not None else t_rough
         tnum_f1, hld_f1, asm_f1 = _assign_tnum(face_tool)
-        woc_face = 0.65 * face_tool.diameter_mm
-        fs_f1 = compute_feeds_and_speeds(
+        fs_f1 = _plan_milling_op_physics(
+            op_kind="facing",
             stock_material_id=stock_material_id,
+            tool_record=face_tool,
             tool_material_id=_eff_tool_mat(face_tool),
-            cutter=face_tool.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=min(2.5, features.top_face_depth_mm),
-            woc_mm=woc_face,
+            machine=mach_phys,
+            max_doc_mm=float(features.top_face_depth_mm),
         )
         ops.append(
             PlannedOperationSpec(
@@ -2663,14 +2729,10 @@ def _plan_arbitrary_cad_operations(
                 tool_record=face_tool,
                 holder_spec=hld_f1,
                 tool_assembly=asm_f1,
-                spindle_rpm=fs_f1.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_f1.feed_mm_s),
-                target_hex_mm=fs_f1.chip_thickness_mm,
-                doc_mm=min(2.5, features.top_face_depth_mm),
-                woc_mm=woc_face,
                 notes=f"G54 Top stock facing (-{features.top_face_depth_mm:.2f} mm) with {face_tool.nominal_label}",
                 setup_index=1,
                 work_offset="G54",
+                **_op_fields_from_opt(fs_f1, mach),
             )
         )
 
@@ -2679,15 +2741,14 @@ def _plan_arbitrary_cad_operations(
     has_op1_cavities = bool(np.any(features.z_target_grid_mm < z_part_top - 0.25))
     if has_op1_cavities:
         tnum_r1, hld_r1, asm_r1 = _assign_tnum(t_rough)
-        doc_r1 = min(11.0, 0.75 * t_rough.flute_length_mm, 1.10 * t_rough.diameter_mm)
-        woc_r1 = 0.30 * t_rough.diameter_mm
-        fs_r1 = compute_feeds_and_speeds(
+        max_doc_r1 = min(11.0, 0.80 * t_rough.flute_length_mm, max(1.0, max_depth))
+        fs_r1 = _plan_milling_op_physics(
+            op_kind="levelset_rough",
             stock_material_id=stock_material_id,
+            tool_record=t_rough,
             tool_material_id=_eff_tool_mat(t_rough),
-            cutter=t_rough.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=doc_r1,
-            woc_mm=woc_r1,
+            machine=mach_phys,
+            max_doc_mm=max_doc_r1,
         )
         ops.append(
             PlannedOperationSpec(
@@ -2698,14 +2759,10 @@ def _plan_arbitrary_cad_operations(
                 tool_record=t_rough,
                 holder_spec=hld_r1,
                 tool_assembly=asm_r1,
-                spindle_rpm=fs_r1.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_r1.feed_mm_s),
-                target_hex_mm=fs_r1.chip_thickness_mm,
-                doc_mm=doc_r1,
-                woc_mm=woc_r1,
                 notes=f"G54 Adaptive depth-first stay-down roughing with {t_rough.nominal_label}",
                 setup_index=1,
                 work_offset="G54",
+                **_op_fields_from_opt(fs_r1, mach),
             )
         )
 
@@ -2732,15 +2789,14 @@ def _plan_arbitrary_cad_operations(
             )
         ):
             tnum_fn, hld_fn, asm_fn = _assign_tnum(t_finish)
-            doc_fn = min(10.0, 0.78 * t_finish.flute_length_mm, 1.25 * t_finish.diameter_mm)
-            woc_fn = 0.25 * t_finish.diameter_mm
-            fs_fn = compute_feeds_and_speeds(
+            max_doc_fn = min(10.0, 0.78 * t_finish.flute_length_mm, max(0.8, z_top_s1_eff - z_bot_s1_eff))
+            fs_fn = _plan_milling_op_physics(
+                op_kind="levelset_rest_finish",
                 stock_material_id=stock_material_id,
+                tool_record=t_finish,
                 tool_material_id=_eff_tool_mat(t_finish),
-                cutter=t_finish.to_cutter_geometry(),
-                machine=mach,
-                doc_mm=doc_fn,
-                woc_mm=woc_fn,
+                machine=mach_phys,
+                max_doc_mm=max_doc_fn,
             )
             ops.append(
                 PlannedOperationSpec(
@@ -2751,28 +2807,25 @@ def _plan_arbitrary_cad_operations(
                     tool_record=t_finish,
                     holder_spec=hld_fn,
                     tool_assembly=asm_fn,
-                    spindle_rpm=fs_fn.spindle_rpm,
-                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_fn.feed_mm_s),
-                    target_hex_mm=fs_fn.chip_thickness_mm,
-                    doc_mm=doc_fn,
-                    woc_mm=woc_fn,
                     notes=f"G54 Persistent-IPW corner & wall rest-adaptive clearing (0.010 in stock) with {t_finish.nominal_label}",
                     setup_index=1,
                     work_offset="G54",
+                    **_op_fields_from_opt(fs_fn, mach),
                 )
             )
 
         # Dedicated final 2.5D wall & floor contour finishing pass (removes 0.010 in stock to 0.000 in)
         tnum_cf1, hld_cf1, asm_cf1 = _assign_tnum(t_finish)
-        doc_cf1 = min(8.0, 0.75 * t_finish.flute_length_mm, 1.00 * t_finish.diameter_mm)
+        max_doc_cf1 = min(8.0, 0.75 * t_finish.flute_length_mm, max(0.8, z_top_s1_eff - z_bot_s1_eff))
         woc_cf1 = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
-        fs_cf1 = compute_feeds_and_speeds(
+        fs_cf1 = _plan_milling_op_physics(
+            op_kind="contour_finish",
             stock_material_id=stock_material_id,
+            tool_record=t_finish,
             tool_material_id=_eff_tool_mat(t_finish),
-            cutter=t_finish.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=doc_cf1,
-            woc_mm=woc_cf1,
+            machine=mach_phys,
+            max_doc_mm=max_doc_cf1,
+            locked_woc_mm=woc_cf1,
         )
         ops.append(
             PlannedOperationSpec(
@@ -2783,14 +2836,10 @@ def _plan_arbitrary_cad_operations(
                 tool_record=t_finish,
                 holder_spec=hld_cf1,
                 tool_assembly=asm_cf1,
-                spindle_rpm=fs_cf1.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, 0.90 * fs_cf1.feed_mm_s),
-                target_hex_mm=fs_cf1.chip_thickness_mm,
-                doc_mm=doc_cf1,
-                woc_mm=woc_cf1,
                 notes=f"G54 Wall & floor climb-contour finishing (0.010 in -> 0.000 in) with {t_finish.nominal_label}",
                 setup_index=1,
                 work_offset="G54",
+                **_op_fields_from_opt(fs_cf1, mach),
             )
         )
 
@@ -2818,14 +2867,13 @@ def _plan_arbitrary_cad_operations(
         face_mill_op2 = face_cands[0] if (span_xy_min >= 42.0 and face_cands) else None
         hat_tool = face_mill_op2 if face_mill_op2 is not None else t_rough
         tnum_h2, hld_h2, asm_h2 = _assign_tnum(hat_tool)
-        woc_h2 = 0.65 * hat_tool.diameter_mm
-        fs_h2 = compute_feeds_and_speeds(
+        fs_h2 = _plan_milling_op_physics(
+            op_kind="op2_hat_facing",
             stock_material_id=stock_material_id,
+            tool_record=hat_tool,
             tool_material_id=_eff_tool_mat(hat_tool),
-            cutter=hat_tool.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=min(2.5, hat_depth),
-            woc_mm=woc_h2,
+            machine=mach_phys,
+            max_doc_mm=hat_depth,
         )
         split_op2_face_finish = hat_depth > ROUGH_STOCK_TO_LEAVE_MM + 0.05
         ops.append(
@@ -2837,11 +2885,6 @@ def _plan_arbitrary_cad_operations(
                 tool_record=hat_tool,
                 holder_spec=hld_h2,
                 tool_assembly=asm_h2,
-                spindle_rpm=fs_h2.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_h2.feed_mm_s),
-                target_hex_mm=fs_h2.chip_thickness_mm,
-                doc_mm=min(2.5, hat_depth),
-                woc_mm=woc_h2,
                 notes=(
                     f"G55 Op2 carrier-hat rough facing (-{hat_depth:.2f} mm, 0.010 in stock) with {hat_tool.nominal_label}"
                     if split_op2_face_finish
@@ -2849,20 +2892,20 @@ def _plan_arbitrary_cad_operations(
                 ),
                 setup_index=2,
                 work_offset="G55",
+                **_op_fields_from_opt(fs_h2, mach),
             )
         )
         if split_op2_face_finish:
             fin_face_tool = face_mill_op2 if face_mill_op2 is not None else t_rough
             tnum_hf2, hld_hf2, asm_hf2 = _assign_tnum(fin_face_tool)
-            woc_hf2 = 0.45 * fin_face_tool.diameter_mm
             doc_hf2 = min(ROUGH_STOCK_TO_LEAVE_MM, hat_depth)
-            fs_hf2 = compute_feeds_and_speeds(
+            fs_hf2 = _plan_milling_op_physics(
+                op_kind="op2_face_finish",
                 stock_material_id=stock_material_id,
+                tool_record=fin_face_tool,
                 tool_material_id=_eff_tool_mat(fin_face_tool),
-                cutter=fin_face_tool.to_cutter_geometry(),
-                machine=mach,
-                doc_mm=max(0.2, doc_hf2),
-                woc_mm=woc_hf2,
+                machine=mach_phys,
+                locked_doc_mm=max(0.2, doc_hf2),
             )
             ops.append(
                 PlannedOperationSpec(
@@ -2873,14 +2916,10 @@ def _plan_arbitrary_cad_operations(
                     tool_record=fin_face_tool,
                     holder_spec=hld_hf2,
                     tool_assembly=asm_hf2,
-                    spindle_rpm=fs_hf2.spindle_rpm,
-                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.90, 0.85 * fs_hf2.feed_mm_s),
-                    target_hex_mm=fs_hf2.chip_thickness_mm,
-                    doc_mm=doc_hf2,
-                    woc_mm=woc_hf2,
                     notes=f"G55 Op2 back-side finishing pass (0.010 in -> 0.000 in at Z=-{hat_depth:.2f} mm) with {fin_face_tool.nominal_label}",
                     setup_index=2,
                     work_offset="G55",
+                    **_op_fields_from_opt(fs_hf2, mach),
                 )
             )
 
@@ -2899,15 +2938,15 @@ def _plan_arbitrary_cad_operations(
                 op2_recess_cells &= ((gx_o2 - h2.center_xy_mm[0]) ** 2 + (gy_o2 - h2.center_xy_mm[1]) ** 2) > (rh * rh)
             if int(np.sum(op2_recess_cells)) >= 12:
                 tnum_r2, hld_r2, asm_r2 = _assign_tnum(t_rough)
-                doc_r2 = min(10.0, 0.72 * t_rough.flute_length_mm, 1.05 * t_rough.diameter_mm)
-                woc_r2 = 0.30 * t_rough.diameter_mm
-                fs_r2 = compute_feeds_and_speeds(
+                z_top_s2_eff = z_op2_top
+                z_bot_s2_eff = float(np.min(features.op2_z_target_grid_mm))
+                fs_r2 = _plan_milling_op_physics(
+                    op_kind="op2_levelset_rough",
                     stock_material_id=stock_material_id,
+                    tool_record=t_rough,
                     tool_material_id=_eff_tool_mat(t_rough),
-                    cutter=t_rough.to_cutter_geometry(),
-                    machine=mach,
-                    doc_mm=doc_r2,
-                    woc_mm=woc_r2,
+                    machine=mach_phys,
+                    max_doc_mm=min(10.0, 0.72 * t_rough.flute_length_mm, max(0.8, z_top_s2_eff - z_bot_s2_eff)),
                 )
                 ops.append(
                     PlannedOperationSpec(
@@ -2918,18 +2957,12 @@ def _plan_arbitrary_cad_operations(
                         tool_record=t_rough,
                         holder_spec=hld_r2,
                         tool_assembly=asm_r2,
-                        spindle_rpm=fs_r2.spindle_rpm,
-                        base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_r2.feed_mm_s),
-                        target_hex_mm=fs_r2.chip_thickness_mm,
-                        doc_mm=doc_r2,
-                        woc_mm=woc_r2,
                         notes=f"G55 Op2 underside step/pocket clearing (0.010 in stock) with {t_rough.nominal_label}",
                         setup_index=2,
                         work_offset="G55",
+                        **_op_fields_from_opt(fs_r2, mach),
                     )
                 )
-                z_top_s2_eff = z_op2_top
-                z_bot_s2_eff = float(np.min(features.op2_z_target_grid_mm))
                 op2_holes_mask: List[BRepHoleFeature] = list(features.brep_op2_holes)
                 for h1 in op1_holes_in:
                     if h1.is_through:
@@ -2955,15 +2988,13 @@ def _plan_arbitrary_cad_operations(
                     )
                 ):
                     tnum_rf2, hld_rf2, asm_rf2 = _assign_tnum(t_finish)
-                    doc_rf2 = min(9.0, 0.75 * t_finish.flute_length_mm, 1.15 * t_finish.diameter_mm)
-                    woc_rf2 = 0.25 * t_finish.diameter_mm
-                    fs_rf2 = compute_feeds_and_speeds(
+                    fs_rf2 = _plan_milling_op_physics(
+                        op_kind="op2_levelset_rest_finish",
                         stock_material_id=stock_material_id,
+                        tool_record=t_finish,
                         tool_material_id=_eff_tool_mat(t_finish),
-                        cutter=t_finish.to_cutter_geometry(),
-                        machine=mach,
-                        doc_mm=doc_rf2,
-                        woc_mm=woc_rf2,
+                        machine=mach_phys,
+                        max_doc_mm=min(9.0, 0.75 * t_finish.flute_length_mm, max(0.8, z_top_s2_eff - z_bot_s2_eff)),
                     )
                     ops.append(
                         PlannedOperationSpec(
@@ -2974,27 +3005,23 @@ def _plan_arbitrary_cad_operations(
                             tool_record=t_finish,
                             holder_spec=hld_rf2,
                             tool_assembly=asm_rf2,
-                            spindle_rpm=fs_rf2.spindle_rpm,
-                            base_feed_mm_s=min(mach.max_feed_mm_s * 0.95, fs_rf2.feed_mm_s),
-                            target_hex_mm=fs_rf2.chip_thickness_mm,
-                            doc_mm=doc_rf2,
-                            woc_mm=woc_rf2,
                             notes=f"G55 Op2 corner & wall rest-adaptive clearing (0.010 in stock) with {t_finish.nominal_label}",
                             setup_index=2,
                             work_offset="G55",
+                            **_op_fields_from_opt(fs_rf2, mach),
                         )
                     )
 
                 tnum_cf2, hld_cf2, asm_cf2 = _assign_tnum(t_finish)
-                doc_cf2 = min(8.0, 0.75 * t_finish.flute_length_mm, 1.00 * t_finish.diameter_mm)
                 woc_cf2 = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
-                fs_cf2 = compute_feeds_and_speeds(
+                fs_cf2 = _plan_milling_op_physics(
+                    op_kind="op2_contour_finish",
                     stock_material_id=stock_material_id,
+                    tool_record=t_finish,
                     tool_material_id=_eff_tool_mat(t_finish),
-                    cutter=t_finish.to_cutter_geometry(),
-                    machine=mach,
-                    doc_mm=doc_cf2,
-                    woc_mm=woc_cf2,
+                    machine=mach_phys,
+                    max_doc_mm=min(8.0, 0.75 * t_finish.flute_length_mm, max(0.8, z_top_s2_eff - z_bot_s2_eff)),
+                    locked_woc_mm=woc_cf2,
                 )
                 ops.append(
                     PlannedOperationSpec(
@@ -3005,14 +3032,10 @@ def _plan_arbitrary_cad_operations(
                         tool_record=t_finish,
                         holder_spec=hld_cf2,
                         tool_assembly=asm_cf2,
-                        spindle_rpm=fs_cf2.spindle_rpm,
-                        base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, 0.90 * fs_cf2.feed_mm_s),
-                        target_hex_mm=fs_cf2.chip_thickness_mm,
-                        doc_mm=doc_cf2,
-                        woc_mm=woc_cf2,
                         notes=f"G55 Op2 wall & floor climb-contour finishing (0.010 in -> 0.000 in) with {t_finish.nominal_label}",
                         setup_index=2,
                         work_offset="G55",
+                        **_op_fields_from_opt(fs_cf2, mach),
                     )
                 )
 
@@ -3094,6 +3117,7 @@ def plan_tamp_operations(
             stock_material_id=stock_material_id,
             tool_material_override=tool_material_override,
             mach=mach_arb,
+            machine_profile=machine_profile,
             atc_swap_time_s=atc_swap_time_s,
             setup_mode=setup_mode,
             enable_probing=eff_probing.enabled,
@@ -3106,6 +3130,7 @@ def plan_tamp_operations(
         )
 
     mach = machine or (machine_profile.to_envelope() if machine_profile is not None else MachineEnvelopeSpec(max_feed_mm_s=20.0))
+    mach_phys_leg: MachineEnvelopeSpec | MachineProfile = machine_profile if machine_profile is not None else mach
     ops: List[PlannedOperationSpec] = []
     tool_num_map: Dict[str, int] = {}
     prb_tnum = int(eff_probing.spindle_probe.tool_number)
@@ -3181,16 +3206,16 @@ def plan_tamp_operations(
     # Estimate total pocket + facing removal volume
     cell_area = float((features.xs_mm[1] - features.xs_mm[0]) * (features.ys_mm[1] - features.ys_mm[0]))
     vol_total_milling = float(np.sum(np.maximum(0.0, 0.0 - features.z_target_grid_mm))) * cell_area
-    fs_fin = compute_feeds_and_speeds(
+    fs_fin = _plan_milling_op_physics(
+        op_kind="pocket_rough",
         stock_material_id=stock_material_id,
+        tool_record=t_finish,
         tool_material_id=t_finish.tool_material_id,
-        cutter=t_finish.to_cutter_geometry(),
-        machine=mach,
-        doc_mm=min(3.5, 0.7 * t_finish.diameter_mm),
-        woc_mm=0.35 * t_finish.diameter_mm,
+        machine=mach_phys_leg,
+        max_doc_mm=min(3.5, 0.7 * t_finish.diameter_mm),
     )
     best_rough: Optional[CatalogToolRecord] = None
-    best_est_time = vol_total_milling / max(fs_fin.mrr_mm3_s, 1.0)
+    best_est_time = vol_total_milling / max(fs_fin.solution.mrr_mm3_s, 1.0)
 
     for cand_r in rough_candidates:
         if cand_r.diameter_mm <= t_finish.diameter_mm + 1.0:
@@ -3200,18 +3225,18 @@ def plan_tamp_operations(
             p.max_xy_mm[0] - p.min_xy_mm[0] - 1.0 for p in features.pockets
         ):
             continue
-        fs_r = compute_feeds_and_speeds(
+        fs_r = _plan_milling_op_physics(
+            op_kind="pocket_rough",
             stock_material_id=stock_material_id,
+            tool_record=cand_r,
             tool_material_id=cand_r.tool_material_id,
-            cutter=cand_r.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=min(4.0, 0.7 * cand_r.diameter_mm),
-            woc_mm=0.42 * cand_r.diameter_mm,
+            machine=mach_phys_leg,
+            max_doc_mm=min(4.0, 0.7 * cand_r.diameter_mm),
         )
         # Rougher removes ~82% of volume; finisher removes remaining ~18% rest cusps + ATC swap
         est_two_tool = (
-            (0.82 * vol_total_milling) / max(fs_r.mrr_mm3_s, 1.0)
-            + (0.18 * vol_total_milling) / max(fs_fin.mrr_mm3_s, 1.0)
+            (0.82 * vol_total_milling) / max(fs_r.solution.mrr_mm3_s, 1.0)
+            + (0.18 * vol_total_milling) / max(fs_fin.solution.mrr_mm3_s, 1.0)
             + atc_swap_time_s
         )
         if est_two_tool < best_est_time - 0.5:
@@ -3223,14 +3248,13 @@ def plan_tamp_operations(
     # OP 1: Top Facing (using primary_mill so zero extra tool change before roughing!)
     if features.top_face_depth_mm >= 0.25:
         tnum, hld, asm = _assign_tnum(primary_mill)
-        woc_face = 0.60 * primary_mill.diameter_mm
-        fs_op = compute_feeds_and_speeds(
+        fs_op = _plan_milling_op_physics(
+            op_kind="facing",
             stock_material_id=stock_material_id,
+            tool_record=primary_mill,
             tool_material_id=primary_mill.tool_material_id,
-            cutter=primary_mill.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=features.top_face_depth_mm,
-            woc_mm=woc_face,
+            machine=mach_phys_leg,
+            locked_doc_mm=features.top_face_depth_mm,
         )
         ops.append(
             PlannedOperationSpec(
@@ -3241,12 +3265,8 @@ def plan_tamp_operations(
                 tool_record=primary_mill,
                 holder_spec=hld,
                 tool_assembly=asm,
-                spindle_rpm=fs_op.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, fs_op.feed_mm_s),
-                target_hex_mm=fs_op.chip_thickness_mm,
-                doc_mm=features.top_face_depth_mm,
-                woc_mm=woc_face,
                 notes=f"Top stock facing (-{features.top_face_depth_mm:.2f} mm) with {primary_mill.nominal_label}",
+                **_op_fields_from_opt(fs_op, mach, 0.92),
             )
         )
 
@@ -3254,14 +3274,13 @@ def plan_tamp_operations(
     if features.has_exterior_step:
         tnum, hld, asm = _assign_tnum(primary_mill)
         doc_ext = abs(features.exterior_step_z_mm) - features.top_face_depth_mm
-        woc_ext = 0.42 * primary_mill.diameter_mm
-        fs_ext = compute_feeds_and_speeds(
+        fs_ext = _plan_milling_op_physics(
+            op_kind="exterior_contour",
             stock_material_id=stock_material_id,
+            tool_record=primary_mill,
             tool_material_id=primary_mill.tool_material_id,
-            cutter=primary_mill.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=max(0.5, doc_ext),
-            woc_mm=woc_ext,
+            machine=mach_phys_leg,
+            locked_doc_mm=max(0.5, doc_ext),
         )
         ops.append(
             PlannedOperationSpec(
@@ -3272,12 +3291,8 @@ def plan_tamp_operations(
                 tool_record=primary_mill,
                 holder_spec=hld,
                 tool_assembly=asm,
-                spindle_rpm=fs_ext.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, fs_ext.feed_mm_s),
-                target_hex_mm=fs_ext.chip_thickness_mm,
-                doc_mm=max(0.5, doc_ext),
-                woc_mm=woc_ext,
                 notes=f"Exterior boss profiling to Z={features.exterior_step_z_mm:.2f} mm",
+                **_op_fields_from_opt(fs_ext, mach, 0.92),
             )
         )
 
@@ -3288,14 +3303,13 @@ def plan_tamp_operations(
             pck.max_xy_mm[0] - pck.min_xy_mm[0], pck.max_xy_mm[1] - pck.min_xy_mm[1]
         ) - 1.5 and (not pck.islands_xy_mm or primary_mill.diameter_mm <= features.min_pocket_channel_mm - 0.5):
             tnum_r, hld_r, asm_r = _assign_tnum(primary_mill)
-            woc_r = 0.45 * primary_mill.diameter_mm
-            fs_r = compute_feeds_and_speeds(
+            fs_r = _plan_milling_op_physics(
+                op_kind="pocket_rough",
                 stock_material_id=stock_material_id,
+                tool_record=primary_mill,
                 tool_material_id=primary_mill.tool_material_id,
-                cutter=primary_mill.to_cutter_geometry(),
-                machine=mach,
-                doc_mm=max(0.5, p_depth),
-                woc_mm=woc_r,
+                machine=mach_phys_leg,
+                locked_doc_mm=max(0.5, p_depth),
             )
             ops.append(
                 PlannedOperationSpec(
@@ -3306,24 +3320,19 @@ def plan_tamp_operations(
                     tool_record=primary_mill,
                     holder_spec=hld_r,
                     tool_assembly=asm_r,
-                    spindle_rpm=fs_r.spindle_rpm,
-                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, fs_r.feed_mm_s),
-                    target_hex_mm=fs_r.chip_thickness_mm,
-                    doc_mm=max(0.5, p_depth),
-                    woc_mm=woc_r,
                     notes=f"Bulk pocket roughing with {primary_mill.nominal_label}",
+                    **_op_fields_from_opt(fs_r, mach, 0.92),
                 )
             )
             # Rest-machining + corner/wall cleanup with smaller t_finish!
             tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
-            woc_f = 0.30 * t_finish.diameter_mm
-            fs_f = compute_feeds_and_speeds(
+            fs_f = _plan_milling_op_physics(
+                op_kind="pocket_rest_finish",
                 stock_material_id=stock_material_id,
+                tool_record=t_finish,
                 tool_material_id=t_finish.tool_material_id,
-                cutter=t_finish.to_cutter_geometry(),
-                machine=mach,
-                doc_mm=max(0.5, p_depth),
-                woc_mm=woc_f,
+                machine=mach_phys_leg,
+                locked_doc_mm=max(0.5, p_depth),
             )
             ops.append(
                 PlannedOperationSpec(
@@ -3334,54 +3343,47 @@ def plan_tamp_operations(
                     tool_record=t_finish,
                     holder_spec=hld_f,
                     tool_assembly=asm_f,
-                    spindle_rpm=fs_f.spindle_rpm,
-                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, fs_f.feed_mm_s),
-                    target_hex_mm=fs_f.chip_thickness_mm,
-                    doc_mm=max(0.5, p_depth),
-                    woc_mm=woc_f,
                     notes=f"IPW-aware corner rest-machining (R_min={features.min_pocket_corner_radius_mm:.2f} mm) with {t_finish.nominal_label}",
+                    **_op_fields_from_opt(fs_f, mach, 0.92),
                 )
             )
         else:
             # Channel too narrow for large rougher: use t_finish with adaptive/pocket clearing directly
             tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
             use_adapt = len(pck.islands_xy_mm) >= 2
-            woc_f = (0.25 if use_adapt else 0.40) * t_finish.diameter_mm
-            fs_f = compute_feeds_and_speeds(
+            opk_leg = "pocket_adaptive" if use_adapt else "pocket_rough"
+            fs_f = _plan_milling_op_physics(
+                op_kind=opk_leg,
                 stock_material_id=stock_material_id,
+                tool_record=t_finish,
                 tool_material_id=t_finish.tool_material_id,
-                cutter=t_finish.to_cutter_geometry(),
-                machine=mach,
-                doc_mm=max(0.5, p_depth),
-                woc_mm=woc_f,
+                machine=mach_phys_leg,
+                locked_doc_mm=max(0.5, p_depth),
             )
             ops.append(
                 PlannedOperationSpec(
                     op_index=len(ops) + 1,
                     op_id=f"op{len(ops) + 1}_pocket{p_idx}_{'adaptive' if use_adapt else 'clear'}",
-                    op_kind="pocket_adaptive" if use_adapt else "pocket_rough",
+                    op_kind=opk_leg,
                     tool_number=tnum_f,
                     tool_record=t_finish,
                     holder_spec=hld_f,
                     tool_assembly=asm_f,
-                    spindle_rpm=fs_f.spindle_rpm,
-                    base_feed_mm_s=min(mach.max_feed_mm_s * 0.92, fs_f.feed_mm_s),
-                    target_hex_mm=fs_f.chip_thickness_mm,
-                    doc_mm=max(0.5, p_depth),
-                    woc_mm=woc_f,
                     notes=f"Channel/island rough clearing (0.010 in stock) with {t_finish.nominal_label}",
+                    **_op_fields_from_opt(fs_f, mach, 0.92),
                 )
             )
         # Dedicated final contour finishing pass on the legacy prismatic pocket to 0.000 in
         tnum_cf, hld_cf, asm_cf = _assign_tnum(t_finish)
         woc_cf = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
-        fs_cf = compute_feeds_and_speeds(
+        fs_cf = _plan_milling_op_physics(
+            op_kind="contour_finish",
             stock_material_id=stock_material_id,
+            tool_record=t_finish,
             tool_material_id=t_finish.tool_material_id,
-            cutter=t_finish.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=max(0.5, p_depth),
-            woc_mm=woc_cf,
+            machine=mach_phys_leg,
+            locked_doc_mm=max(0.5, p_depth),
+            locked_woc_mm=woc_cf,
         )
         ops.append(
             PlannedOperationSpec(
@@ -3392,12 +3394,8 @@ def plan_tamp_operations(
                 tool_record=t_finish,
                 holder_spec=hld_cf,
                 tool_assembly=asm_cf,
-                spindle_rpm=fs_cf.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s * 0.90, 0.90 * fs_cf.feed_mm_s),
-                target_hex_mm=fs_cf.chip_thickness_mm,
-                doc_mm=max(0.5, p_depth),
-                woc_mm=woc_cf,
                 notes=f"Final pocket wall & floor contour finishing (0.010 in -> 0.000 in) with {t_finish.nominal_label}",
+                **_op_fields_from_opt(fs_cf, mach, 0.90),
             )
         )
 
@@ -3621,6 +3619,58 @@ def _format_multitool_haas_ngc(
     return "\n".join(lines) + "\n"
 
 
+def _extract_plan_constant_feed_mm_s(plan: C.MotionPlan, fallback: float) -> float:
+    feeds = [float(s.feed_mm_s) for s in plan.segments if s.kind != C.SegmentKind.RAPID and s.feed_mm_s is not None]
+    return round(float(min(feeds)) if feeds else float(fallback), 3)
+
+
+def _build_operation_table_row(
+    idx_m: int,
+    op: PlannedOperationSpec,
+    mrow: Mapping[str, Any],
+    *,
+    setup_index: Optional[int] = None,
+    work_offset: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Serialize one operation row with full engagement, chip band, and feasibility metadata."""
+    return {
+        "op_index": idx_m,
+        "op_id": op.op_id,
+        "op_kind": op.op_kind,
+        "setup_index": setup_index if setup_index is not None else op.setup_index,
+        "work_offset": work_offset if work_offset is not None else op.work_offset,
+        "tool_number": op.tool_number,
+        "tool_id": op.tool_record.tool_id,
+        "tool_label": (
+            re.sub(r"\bT99\b", f"T{op.tool_number}", op.tool_record.nominal_label)
+            if op.tool_record.entity_type == "probe"
+            else op.tool_record.nominal_label
+        ),
+        "holder_label": op.holder_spec.description,
+        "spindle_rpm": round(op.spindle_rpm, 1),
+        "base_feed_mm_s": round(op.base_feed_mm_s, 3),
+        "safe_native_feed_mm_s": round(
+            float(mrow.get("safe_native_feed_mm_s", op.safe_native_feed_mm_s or op.base_feed_mm_s)),
+            3,
+        ),
+        "doc_mm": round(float(op.doc_mm), 3),
+        "woc_mm": round(float(op.woc_mm), 3),
+        "target_hex_mm": round(float(op.target_hex_mm), 6),
+        "min_hex_mm": round(float(op.min_hex_mm), 6),
+        "max_hex_mm": round(float(op.max_hex_mm), 6),
+        "strategy": op.strategy,
+        "goal": op.goal,
+        "physics_feasible": bool(op.physics_feasible),
+        "binding_constraint": op.binding_constraint,
+        "tool_life_min": round(float(op.tool_life_min), 1),
+        "estimated_ra_um": round(float(op.estimated_ra_um), 2),
+        "naive_cycle_s": mrow["naive_time_s"],
+        "same_cycle_s": mrow["same_speed_time_s"],
+        "opt_cycle_s": mrow["opt_chipload_time_s"],
+        "notes": op.notes,
+    }
+
+
 def _serialize_multitool_variant_for_viewer(
     key: str,
     label: str,
@@ -3631,6 +3681,8 @@ def _serialize_multitool_variant_for_viewer(
     primary_dialect: str = "haas_ngc",
     gcode_by_units: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
     output_units: str = "mm",
+    rapid_mm_s: float = 100.0,
+    max_accel_mm_s2: float = 150.0,
 ) -> Dict[str, Any]:
     """Serialize a multi-tool trajectory sequence into a viewer-compatible variant dict."""
     xs = features.xs_mm
@@ -3700,7 +3752,7 @@ def _serialize_multitool_variant_for_viewer(
                     "kind": "rapid",
                     "start": [round(p_safe[0], 4), round(p_safe[1], 4), round(p_safe[2], 4)],
                     "end": [round(p_safe[0], 4), round(p_safe[1], 4), round(p_safe[2], 4)],
-                    "feed_mm_s": 100.0,
+                    "feed_mm_s": round(float(rapid_mm_s), 2),
                     "duration_s": round(atc_swap_time_s, 5),
                     "t0": t0_v,
                     "t1": t1_v,
@@ -3717,7 +3769,7 @@ def _serialize_multitool_variant_for_viewer(
                     "phi_eng_deg": 0.0,
                     "fz_mm": 0.0,
                     "hex_mm": 0.0,
-                    **_seg_tool_meta(op, r_cut, 100.0, gline_atc),
+                    **_seg_tool_meta(op, r_cut, float(rapid_mm_s), gline_atc),
                 }
             )
             cum_t += atc_swap_time_s
@@ -3736,16 +3788,16 @@ def _serialize_multitool_variant_for_viewer(
         )
         dels = np.diff(pts_m, axis=0)
         spds = np.array(
-            [100.0 if s.kind == C.SegmentKind.RAPID or s.feed_mm_s is None else float(s.feed_mm_s) for s in plan.segments],
+            [float(rapid_mm_s) if s.kind == C.SegmentKind.RAPID or s.feed_mm_s is None else float(s.feed_mm_s) for s in plan.segments],
             dtype=np.float64,
         )
         if any(s.kind == C.SegmentKind.ARC and s.arc is not None for s in plan.segments):
             durs = np.asarray(
-                C.blended_segment_durations(plan.segments, rapid_mm_s=100.0, max_accel_mm_s2=150.0),
+                C.blended_segment_durations(plan.segments, rapid_mm_s=float(rapid_mm_s), max_accel_mm_s2=float(max_accel_mm_s2)),
                 dtype=np.float64,
             )
         else:
-            durs, _, _ = blended_durations_with_pullback(dels, spds, max_accel_mm_s2=150.0)
+            durs, _, _ = blended_durations_with_pullback(dels, spds, max_accel_mm_s2=float(max_accel_mm_s2))
 
         for k_s, seg in enumerate(plan.segments):
             pa = seg.start_mm
@@ -5209,15 +5261,13 @@ def plan_and_execute_soft_jaw_fixture(
             )
 
     pocket_depth = abs(cavity.seat_z_mm)
-    doc_r = round(min(max(1.2, 0.35 * t_rough.diameter_mm), max(1.2, 0.52 * pocket_depth)), 3)
-    woc_r = round(0.42 * t_rough.diameter_mm, 3)
-    fs_r = compute_feeds_and_speeds(
+    fs_r = _plan_milling_op_physics(
+        op_kind="levelset_rough",
         stock_material_id="al_6061_t6",
+        tool_record=t_rough,
         tool_material_id=_eff_tool_mat(t_rough),
-        cutter=t_rough.to_cutter_geometry(),
-        machine=mach,
-        doc_mm=doc_r,
-        woc_mm=woc_r,
+        machine=eff_profile,
+        max_doc_mm=max(1.2, pocket_depth),
     )
     tnum_r, hld_r, asm_r = _assign_tnum(t_rough)
     ops.append(
@@ -5229,27 +5279,21 @@ def plan_and_execute_soft_jaw_fixture(
             tool_record=t_rough,
             holder_spec=hld_r,
             tool_assembly=asm_r,
-            spindle_rpm=fs_r.spindle_rpm,
-            base_feed_mm_s=min(mach.max_feed_mm_s, fs_r.feed_mm_s),
-            target_hex_mm=fs_r.chip_thickness_mm,
-            doc_mm=doc_r,
-            woc_mm=woc_r,
             notes=f"G56 6061-T6 soft-jaw stepped pocket roughing to Z{cavity.seat_z_mm:.2f} mm ({t_rough.nominal_label})",
             setup_index=1,
             work_offset="G56",
+            **_op_fields_from_opt(fs_r, mach),
         )
     )
 
     if t_rough.diameter_mm > 1.35 * t_finish.diameter_mm:
-        doc_rr = round(min(max(0.8, 0.30 * t_finish.diameter_mm), pocket_depth), 3)
-        woc_rr = round(0.28 * t_finish.diameter_mm, 3)
-        fs_rr = compute_feeds_and_speeds(
+        fs_rr = _plan_milling_op_physics(
+            op_kind="levelset_rest_finish",
             stock_material_id="al_6061_t6",
+            tool_record=t_finish,
             tool_material_id=_eff_tool_mat(t_finish),
-            cutter=t_finish.to_cutter_geometry(),
-            machine=mach,
-            doc_mm=doc_rr,
-            woc_mm=woc_rr,
+            machine=eff_profile,
+            max_doc_mm=max(0.8, pocket_depth),
         )
         tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
         ops.append(
@@ -5261,26 +5305,22 @@ def plan_and_execute_soft_jaw_fixture(
                 tool_record=t_finish,
                 holder_spec=hld_f,
                 tool_assembly=asm_f,
-                spindle_rpm=fs_rr.spindle_rpm,
-                base_feed_mm_s=min(mach.max_feed_mm_s, fs_rr.feed_mm_s),
-                target_hex_mm=fs_rr.chip_thickness_mm,
-                doc_mm=doc_rr,
-                woc_mm=woc_rr,
                 notes=f"G56 corner & dogbone rest clearing ({t_finish.nominal_label})",
                 setup_index=1,
                 work_offset="G56",
+                **_op_fields_from_opt(fs_rr, mach),
             )
         )
 
-    doc_f = round(min(max(1.0, 0.45 * t_finish.diameter_mm), pocket_depth), 3)
     woc_f = round(0.22 * t_finish.diameter_mm, 3)
-    fs_f = compute_feeds_and_speeds(
+    fs_f = _plan_milling_op_physics(
+        op_kind="contour_finish",
         stock_material_id="al_6061_t6",
+        tool_record=t_finish,
         tool_material_id=_eff_tool_mat(t_finish),
-        cutter=t_finish.to_cutter_geometry(),
-        machine=mach,
-        doc_mm=doc_f,
-        woc_mm=woc_f,
+        machine=eff_profile,
+        max_doc_mm=max(1.0, pocket_depth),
+        locked_woc_mm=woc_f,
     )
     tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
     ops.append(
@@ -5292,14 +5332,10 @@ def plan_and_execute_soft_jaw_fixture(
             tool_record=t_finish,
             holder_spec=hld_f,
             tool_assembly=asm_f,
-            spindle_rpm=fs_f.spindle_rpm,
-            base_feed_mm_s=min(mach.max_feed_mm_s, fs_f.feed_mm_s),
-            target_hex_mm=fs_f.chip_thickness_mm,
-            doc_mm=doc_f,
-            woc_mm=woc_f,
             notes=f"G56 soft-jaw contour wall & seat floor finishing ({len(cavity.dogbone_centers_xy_mm)} dogbone(s), +{cavity.clearance_per_side_mm:.3f} mm slip fit)",
             setup_index=1,
             work_offset="G56",
+            **_op_fields_from_opt(fs_f, mach),
         )
     )
 
@@ -5330,13 +5366,14 @@ def plan_and_execute_soft_jaw_fixture(
                         )
             if rim_feats:
                 tnum_c, hld_c, asm_c = _assign_tnum(ch_rec)
-                fs_c = compute_feeds_and_speeds(
+                fs_c = _plan_milling_op_physics(
+                    op_kind="chamfer_contour",
                     stock_material_id="al_6061_t6",
+                    tool_record=ch_rec,
                     tool_material_id=_eff_tool_mat(ch_rec),
-                    cutter=ch_rec.to_cutter_geometry(),
-                    machine=mach,
-                    doc_mm=0.35,
-                    woc_mm=0.35,
+                    machine=eff_profile,
+                    locked_doc_mm=0.35,
+                    locked_woc_mm=0.35,
                 )
                 ops.append(
                     PlannedOperationSpec(
@@ -5347,15 +5384,11 @@ def plan_and_execute_soft_jaw_fixture(
                         tool_record=ch_rec,
                         holder_spec=hld_c,
                         tool_assembly=asm_c,
-                        spindle_rpm=fs_c.spindle_rpm,
-                        base_feed_mm_s=min(mach.max_feed_mm_s, fs_c.feed_mm_s),
-                        target_hex_mm=fs_c.chip_thickness_mm,
-                        doc_mm=0.35,
-                        woc_mm=0.35,
                         notes=f"G56 0.35 mm 45 deg pocket rim deburr ({ch_rec.nominal_label})",
                         setup_index=1,
                         work_offset="G56",
                         chamfers_spec=tuple(rim_feats[:24]),
+                        **_op_fields_from_opt(fs_c, mach),
                     )
                 )
 
@@ -5454,8 +5487,12 @@ def plan_and_execute_soft_jaw_fixture(
                 nom_p, cavity.xs_mm, cavity.ys_mm, z_active, cavity.z_target_cut_mm,
                 stock_min_sj, stock_max_sj, cutter_radius_mm=r_cut, flutes=op.tool_record.flutes,
                 spindle_rpm=op.spindle_rpm, base_feed_mm_s=op.base_feed_mm_s, target_hex_mm=op.target_hex_mm,
-                max_feed_mm_s=max(65.0, 2.2 * float(op.base_feed_mm_s)), mrr_limit_mm3_s=mrr_cap,
+                max_feed_mm_s=float(eff_profile.max_feed_mm_s), rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
+                mrr_limit_mm3_s=mrr_cap,
                 opt_iters=sj_opt_iters, naive_nominal_override=naive_ovr, rapid_check_radius_mm=r_cut, is_finishing=False,
+                stock_material_id="al_6061_t6", tool_material_id=_eff_tool_mat(op.tool_record),
+                cutter_spec=op.tool_record.to_cutter_geometry(), entity_type=op.tool_record.entity_type,
+                machine_profile=eff_profile, strategy=op.strategy, goal=op.goal, enforce_mechanistic_envelope=True,
             )
             naive_seq.append((op, naive_p))
             same_seq.append((op, same_p))
@@ -5463,6 +5500,7 @@ def plan_and_execute_soft_jaw_fixture(
             per_op_metrics.append({
                 "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
                 "tool_number": op.tool_number, "tool_label": op.tool_record.nominal_label,
+                "safe_native_feed_mm_s": _extract_plan_constant_feed_mm_s(naive_p, op.base_feed_mm_s),
                 "naive_time_s": round(sum(s.duration_s for s in naive_p.segments), 3),
                 "same_speed_time_s": round(sum(s.duration_s for s in same_p.segments), 3),
                 "opt_chipload_time_s": round(sum(s.duration_s for s in opt_p.segments), 3),
@@ -5492,8 +5530,12 @@ def plan_and_execute_soft_jaw_fixture(
                 nom_p, cavity.xs_mm, cavity.ys_mm, z_active, cavity.z_target_cut_mm,
                 stock_min_sj, stock_max_sj, cutter_radius_mm=r_cut, flutes=op.tool_record.flutes,
                 spindle_rpm=op.spindle_rpm, base_feed_mm_s=op.base_feed_mm_s, target_hex_mm=op.target_hex_mm,
-                max_feed_mm_s=max(65.0, 2.2 * float(op.base_feed_mm_s)), mrr_limit_mm3_s=mrr_cap,
+                max_feed_mm_s=float(eff_profile.max_feed_mm_s), rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
+                mrr_limit_mm3_s=mrr_cap,
                 opt_iters=sj_opt_iters, rapid_check_radius_mm=r_cut, is_finishing=True,
+                stock_material_id="al_6061_t6", tool_material_id=_eff_tool_mat(op.tool_record),
+                cutter_spec=op.tool_record.to_cutter_geometry(), entity_type=op.tool_record.entity_type,
+                machine_profile=eff_profile, strategy=op.strategy, goal=op.goal, enforce_mechanistic_envelope=True,
             )
             naive_seq.append((op, naive_p))
             same_seq.append((op, same_p))
@@ -5501,6 +5543,7 @@ def plan_and_execute_soft_jaw_fixture(
             per_op_metrics.append({
                 "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
                 "tool_number": op.tool_number, "tool_label": op.tool_record.nominal_label,
+                "safe_native_feed_mm_s": _extract_plan_constant_feed_mm_s(naive_p, op.base_feed_mm_s),
                 "naive_time_s": round(sum(s.duration_s for s in naive_p.segments), 3),
                 "same_speed_time_s": round(sum(s.duration_s for s in same_p.segments), 3),
                 "opt_chipload_time_s": round(sum(s.duration_s for s in opt_p.segments), 3),
@@ -5574,16 +5617,19 @@ def plan_and_execute_soft_jaw_fixture(
         "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features_sj, eff_atc_swap_s,
         gcode_by_dialect=gcode_by_units_nv[unit_out_str], primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_nv, output_units=unit_out_str,
+        rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
     )
     v_same = _serialize_multitool_variant_for_viewer(
         "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features_sj, eff_atc_swap_s,
         gcode_by_dialect=gcode_by_units_sm[unit_out_str], primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_sm, output_units=unit_out_str,
+        rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
     )
     v_opt = _serialize_multitool_variant_for_viewer(
         "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features_sj, eff_atc_swap_s,
         gcode_by_dialect=gcode_by_units_op[unit_out_str], primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_op, output_units=unit_out_str,
+        rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
     )
 
     atc_swaps = 0
@@ -5611,18 +5657,7 @@ def plan_and_execute_soft_jaw_fixture(
             tools_table[key_tn] = tdict
 
     operations_table = [
-        {
-            "op_index": idx_m, "op_id": op.op_id, "op_kind": op.op_kind, "setup_index": 1, "work_offset": "G56",
-            "tool_number": op.tool_number, "tool_id": op.tool_record.tool_id,
-            "tool_label": (
-                re.sub(r"\bT99\b", f"T{op.tool_number}", op.tool_record.nominal_label)
-                if op.tool_record.entity_type == "probe"
-                else op.tool_record.nominal_label
-            ),
-            "holder_label": op.holder_spec.description, "spindle_rpm": round(op.spindle_rpm, 1),
-            "base_feed_mm_s": round(op.base_feed_mm_s, 3), "naive_cycle_s": mrow["naive_time_s"],
-            "same_cycle_s": mrow["same_speed_time_s"], "opt_cycle_s": mrow["opt_chipload_time_s"], "notes": op.notes,
-        }
+        _build_operation_table_row(idx_m, op, mrow, setup_index=1, work_offset="G56")
         for idx_m, (op, mrow) in enumerate(zip(ops_final, per_op_metrics), start=1)
     ]
 
@@ -6492,12 +6527,21 @@ def execute_tamp_pipeline(
                 spindle_rpm=op.spindle_rpm,
                 base_feed_mm_s=op.base_feed_mm_s,
                 target_hex_mm=op.target_hex_mm,
-                max_feed_mm_s=max(65.0, 2.2 * float(op.base_feed_mm_s)),
+                max_feed_mm_s=float(eff_profile.max_feed_mm_s),
+                rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
                 mrr_limit_mm3_s=mrr_cap,
                 opt_iters=opt_iters_per_op,
                 naive_nominal_override=naive_override,
                 rapid_check_radius_mm=r_cut,
                 is_finishing=is_fin_op,
+                stock_material_id=stock_material_id,
+                tool_material_id=(tool_material_id or op.tool_record.tool_material_id),
+                cutter_spec=op.tool_record.to_cutter_geometry(),
+                entity_type=op.tool_record.entity_type,
+                machine_profile=eff_profile,
+                strategy=op.strategy,
+                goal=op.goal,
+                enforce_mechanistic_envelope=True,
             )
             naive_seq.append((op, naive_p))
             same_seq.append((op, same_p))
@@ -6510,6 +6554,7 @@ def execute_tamp_pipeline(
                     "work_offset": op.work_offset,
                     "tool_number": op.tool_number,
                     "tool_label": op.tool_record.nominal_label,
+                    "safe_native_feed_mm_s": _extract_plan_constant_feed_mm_s(naive_p, op.base_feed_mm_s),
                     "naive_time_s": round(sum(s.duration_s for s in naive_p.segments), 3),
                     "same_speed_time_s": round(sum(s.duration_s for s in same_p.segments), 3),
                     "opt_chipload_time_s": round(sum(s.duration_s for s in opt_p.segments), 3),
@@ -6520,13 +6565,21 @@ def execute_tamp_pipeline(
 
         # Legacy declarative prismatic 2.5D milling operation: exact SubsegmentedCWEModel path
         bundle = _build_milling_op_bundle(part_id, features, op)
-        spec = ChiploadSpec.from_feeds_and_speeds(
+        eff_tool_mat = tool_material_id or op.tool_record.tool_material_id
+        spec_raw = ChiploadSpec.from_feeds_and_speeds(
             bundle,
             stock_material_id=stock_material_id,
-            tool_material_id=tool_material_id or op.tool_record.tool_material_id,
+            tool_material_id=eff_tool_mat,
+        )
+        spec = dataclasses.replace(
+            spec_raw,
+            spindle_rpm=float(op.spindle_rpm),
+            target_hex_mm=float(max(0.004, op.target_hex_mm)),
+            min_hex_mm=float(op.min_hex_mm),
+            max_hex_mm=float(op.max_hex_mm),
+            base_feed_mm_s=float(min(eff_profile.max_feed_mm_s * 0.99, op.base_feed_mm_s)),
         )
         nom_sub = subdivide_motion_plan(bundle.task, bundle.nominal_motion, max_cut_seg_mm=spec.subdivide_max_mm)
-        naive_plan = retime_motion_plan_constant_speed(bundle.task, nom_sub, spec.base_feed_mm_s)
 
         is_rough_or_rest = op.op_kind in ("pocket_rough", "pocket_rest_finish", "pocket_adaptive")
         is_locked_finishing = op.op_kind in (
@@ -6544,9 +6597,19 @@ def execute_tamp_pipeline(
             verify_posted=not is_rough_or_rest,
             initial_stock_z=z_ipw_op1,
             lock_trajectory_geometry=is_locked_finishing,
+            enforce_physics_envelope=True,
+            machine_profile=eff_profile,
+            cutter_spec=op.tool_record.to_cutter_geometry(),
+            entity_type=op.tool_record.entity_type,
+            strategy=op.strategy,
+            goal=op.goal,
         )
         opt_plan = res_opt.plan
-        same_plan = retime_motion_plan_constant_speed(bundle.task, opt_plan, spec.base_feed_mm_s)
+        v_native_safe = float(
+            res_opt.telemetry.get("summary", {}).get("safe_native_feed_mm_s") or spec.base_feed_mm_s
+        )
+        naive_plan = retime_motion_plan_constant_speed(bundle.task, nom_sub, v_native_safe)
+        same_plan = retime_motion_plan_constant_speed(bundle.task, opt_plan, v_native_safe)
 
         eng_after = analyze_plan_engagement(
             bundle, opt_plan, spec, initial_stock_z=z_ipw_op1, return_final_stock=True
@@ -6567,6 +6630,7 @@ def execute_tamp_pipeline(
                 "work_offset": op.work_offset,
                 "tool_number": op.tool_number,
                 "tool_label": op.tool_record.nominal_label,
+                "safe_native_feed_mm_s": round(v_native_safe, 3),
                 "naive_time_s": eng_naive["summary"]["total_time_s"],
                 "same_speed_time_s": eng_same["summary"]["total_time_s"],
                 "opt_chipload_time_s": eng_after["summary"]["total_time_s"],
@@ -6621,16 +6685,19 @@ def execute_tamp_pipeline(
         "nominal", "Naive Multi-Tool CAM (@2)", naive_seq, features, eff_atc_swap_s,
         gcode_by_dialect=gcode_naive, primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_naive, output_units=unit_out_str,
+        rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
     )
     v_same = _serialize_multitool_variant_for_viewer(
         "tamp_same_speed", "TAMP + DiffCAM (Same Speed)", same_seq, features, eff_atc_swap_s,
         gcode_by_dialect=gcode_same, primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_same, output_units=unit_out_str,
+        rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
     )
     v_opt = _serialize_multitool_variant_for_viewer(
         "chipload_ste", "TAMP + DiffCAM (Optimal Chipload)", opt_seq, features, eff_atc_swap_s,
         gcode_by_dialect=gcode_opt, primary_dialect=primary_dialect,
         gcode_by_units=gcode_by_units_opt, output_units=unit_out_str,
+        rapid_mm_s=float(eff_profile.rapid_xy_mm_s),
     )
 
     # Count actual physical ATC swaps in sequence
@@ -6666,31 +6733,10 @@ def execute_tamp_pipeline(
                 tdict["tool_material_id"] = tool_material_id
             tools_table[key_tn] = tdict
 
-    operations_table: List[Dict[str, Any]] = []
-    for idx_m, (op, mrow) in enumerate(zip(ops_final, per_op_metrics), start=1):
-        operations_table.append(
-            {
-                "op_index": idx_m,
-                "op_id": op.op_id,
-                "op_kind": op.op_kind,
-                "setup_index": op.setup_index,
-                "work_offset": op.work_offset,
-                "tool_number": op.tool_number,
-                "tool_id": op.tool_record.tool_id,
-                "tool_label": (
-                    re.sub(r"\bT99\b", f"T{op.tool_number}", op.tool_record.nominal_label)
-                    if op.tool_record.entity_type == "probe"
-                    else op.tool_record.nominal_label
-                ),
-                "holder_label": op.holder_spec.description,
-                "spindle_rpm": round(op.spindle_rpm, 1),
-                "base_feed_mm_s": round(op.base_feed_mm_s, 3),
-                "naive_cycle_s": mrow["naive_time_s"],
-                "same_cycle_s": mrow["same_speed_time_s"],
-                "opt_cycle_s": mrow["opt_chipload_time_s"],
-                "notes": op.notes,
-            }
-        )
+    operations_table: List[Dict[str, Any]] = [
+        _build_operation_table_row(idx_m, op, mrow)
+        for idx_m, (op, mrow) in enumerate(zip(ops_final, per_op_metrics), start=1)
+    ]
 
     has_op2_exec = any(op.setup_index >= 2 for op in ops_final)
     setup_summary = (
