@@ -96,8 +96,13 @@ def _deterministic_uuid(key: str) -> uuid.UUID:
 
 
 def narrow_uuid_u64(u: uuid.UUID) -> int:
-    """Upper 64 bits of ``u``, matching ``rustcnc_cam::generation_adapter::narrow_id``."""
-    return (u.int >> 64) & 0xFFFFFFFFFFFFFFFF
+    """SplitMix64 narrowing matching ``rustcnc_cam::generation_adapter::narrow_id``."""
+    hi = (u.int >> 64) & 0xFFFFFFFFFFFFFFFF
+    lo = u.int & 0xFFFFFFFFFFFFFFFF
+    x = (hi ^ ((lo * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+    x = (((x ^ (x >> 30)) & 0xFFFFFFFFFFFFFFFF) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = (((x ^ (x >> 27)) & 0xFFFFFFFFFFFFFFFF) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
 
 
 def _fmt_mm(val: float) -> str:

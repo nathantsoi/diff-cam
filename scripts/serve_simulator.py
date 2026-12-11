@@ -72,6 +72,7 @@ from cam.physics_optimizer import (
     strategy_and_goal_for_op_kind,
 )
 from cam.probing import PROBING_DRIVERS
+from cam.sc_export import export_sc_project
 from cam.step_brep import is_step_payload
 from cam.tamp_planner import (
     MAX_CUSTOM_STOCK_XY_MM,
@@ -128,6 +129,7 @@ EXTENSION_CONTENT_TYPES: Dict[str, str] = {
     ".js": "application/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".stl": "application/octet-stream",
+    ".sc": "application/octet-stream",
     ".rustcnc": "application/octet-stream",
     ".camotics": "application/json; charset=utf-8",
     ".nc": "text/plain; charset=utf-8",
@@ -311,6 +313,8 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
         self.run_dir = Path(run_dir).resolve()
         self.sim_data_root = safe_resolve_under(self.run_dir, "simulator_viewer")
         self.rustcnc_root = safe_resolve_under(self.run_dir, "rustcnc_projects")
+        self.sc_root = safe_resolve_under(self.run_dir, "sc_projects")
+        self.sc_root.mkdir(parents=True, exist_ok=True)
         self.camotics_root = safe_resolve_under(self.run_dir, "camotics_projects")
         self.haas_root = safe_resolve_under(self.run_dir, "haas_ngc_packets")
         self.tamp_packets_root = safe_resolve_under(self.run_dir, "tamp_shop_packets")
@@ -403,7 +407,9 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
             "chipload_gain_pct": opt_gain,
             "shac_cycle_time_s": same_s,
             "shac_gain_pct": same_gain,
-            "rustcnc_download_url": str(doc.get("rustcnc_download_url") or ""),
+            "sc_download_url": str(doc.get("sc_download_url") or f"/downloads/sc/{cid}.sc"),
+            "rustcnc_download_url": str(doc.get("rustcnc_download_url") or doc.get("sc_download_url") or f"/downloads/sc/{cid}.sc"),
+            "haas_nc_url": str(doc.get("haas_nc_url") or ""),
             "case_json_url": f"/data/cases/{cid}.json",
         }
         if doc.get("has_soft_jaw_fixture"):
@@ -411,6 +417,7 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
             for sj_key in (
                 "soft_jaw_case_id",
                 "soft_jaw_case_json_url",
+                "soft_jaw_sc_download_url",
                 "soft_jaw_haas_nc_url",
                 "soft_jaw_haas_nc_mm_url",
                 "soft_jaw_haas_nc_inch_url",
@@ -492,7 +499,14 @@ class SimulatorHTTPServer(ThreadingHTTPServer):
             src_cad_id = entry["source_cad_id"]
             if src_cad_id in self.cad_registry and cid not in self.cad_registry:
                 self.cad_registry[cid] = self.cad_registry[src_cad_id]
-            m_prog = re.search(r"/O(\d{5})_", entry["rustcnc_download_url"])
+            nc_hint = str(
+                entry.get("haas_nc_url")
+                or doc.get("haas_nc_url")
+                or doc.get("haas_nc_mm_url")
+                or entry.get("rustcnc_download_url")
+                or ""
+            )
+            m_prog = re.search(r"/O(\d{5})_", nc_hint)
             if m_prog:
                 self.next_program_number = max(self.next_program_number, int(m_prog.group(1)) + 1)
 
@@ -666,6 +680,8 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 bucket, fname = segments[1], segments[2]
                 if not SAFE_FILENAME_RE.fullmatch(fname):
                     return None, False, HTTPStatus.NOT_FOUND
+                if bucket == "sc" and fname.endswith(".sc"):
+                    return self._resolve_sc_download(raw_target, fname)
                 if bucket == "rustcnc" and fname.endswith(".rustcnc"):
                     return safe_resolve_under(srv.rustcnc_root, fname), True, None
                 if bucket == "camotics" and fname.endswith((".camotics", ".nc")):
@@ -677,6 +693,102 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             return None, False, HTTPStatus.FORBIDDEN
 
         return None, False, HTTPStatus.NOT_FOUND
+
+    def _resolve_sc_download(self, raw_target: str, fname: str) -> Tuple[Optional[Path], bool, Optional[HTTPStatus]]:
+        """Validate ``/downloads/sc/<case_id>.sc`` query options and pack/cache an editable ``.sc`` archive."""
+        srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
+        case_id = fname[:-3]
+        if not SAFE_ID_RE.fullmatch(case_id):
+            return None, False, HTTPStatus.NOT_FOUND
+
+        parsed = urllib.parse.urlsplit(raw_target)
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        raw_variant = str((qs.get("variant") or [""])[0] or "").strip()
+        if raw_variant and not SAFE_ID_RE.fullmatch(raw_variant):
+            return None, False, HTTPStatus.BAD_REQUEST
+        raw_sj = str((qs.get("include_soft_jaws") or ["0"])[0] or "0").strip().lower()
+        include_sj = raw_sj in ("1", "true", "yes", "on")
+
+        try:
+            case_json_path = safe_resolve_under(srv.sim_data_root, f"cases/{case_id}.json")
+        except ValueError:
+            return None, False, HTTPStatus.FORBIDDEN
+        if not case_json_path.is_file() or case_json_path.is_symlink():
+            return None, False, HTTPStatus.NOT_FOUND
+
+        try:
+            case_doc = json.loads(case_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None, False, HTTPStatus.INTERNAL_SERVER_ERROR
+        if not isinstance(case_doc, dict):
+            return None, False, HTTPStatus.INTERNAL_SERVER_ERROR
+
+        cache_tag = raw_variant or "default"
+        cache_name = f"{case_id}__{cache_tag}__{'sj1' if include_sj else 'sj0'}.sc"
+        try:
+            cache_path = safe_resolve_under(srv.sc_root, cache_name)
+        except ValueError:
+            return None, False, HTTPStatus.FORBIDDEN
+
+        need_build = not cache_path.is_file() or cache_path.is_symlink()
+        if not need_build:
+            try:
+                need_build = cache_path.stat().st_mtime < case_json_path.stat().st_mtime
+            except OSError:
+                need_build = True
+
+        if need_build:
+            cad_path: Optional[Path] = None
+            target_stl_path: Optional[Path] = None
+            soft_jaw_doc: Optional[Dict[str, Any]] = None
+            soft_jaw_stl_path: Optional[Path] = None
+            with srv.state_lock:
+                src_cad_id = str(case_doc.get("source_cad_id") or "").strip()
+                reg = srv.cad_registry.get(case_id) or (srv.cad_registry.get(src_cad_id) if src_cad_id else None)
+                if reg and reg[0].is_file() and not reg[0].is_symlink():
+                    cad_path = reg[0]
+            try:
+                cand_stl = safe_resolve_under(srv.sim_data_root, f"meshes/{case_id}_target.stl")
+                if cand_stl.is_file() and not cand_stl.is_symlink():
+                    target_stl_path = cand_stl
+            except ValueError:
+                pass
+
+            if include_sj and case_doc.get("soft_jaw_case_id"):
+                sj_id = str(case_doc.get("soft_jaw_case_id") or "").strip()
+                if SAFE_ID_RE.fullmatch(sj_id):
+                    try:
+                        sj_json_p = safe_resolve_under(srv.sim_data_root, f"cases/{sj_id}.json")
+                        if sj_json_p.is_file() and not sj_json_p.is_symlink():
+                            loaded_sj = json.loads(sj_json_p.read_text(encoding="utf-8"))
+                            if isinstance(loaded_sj, dict):
+                                soft_jaw_doc = loaded_sj
+                        sj_stl_p = safe_resolve_under(srv.sim_data_root, f"meshes/{sj_id}_target.stl")
+                        if sj_stl_p.is_file() and not sj_stl_p.is_symlink():
+                            soft_jaw_stl_path = sj_stl_p
+                    except Exception:
+                        pass
+
+            srv.sc_root.mkdir(parents=True, exist_ok=True)
+            tmp_path = srv.sc_root / f".{cache_name}.{secrets.token_hex(6)}.tmp"
+            try:
+                export_sc_project(
+                    case_doc,
+                    tmp_path,
+                    variant_id=raw_variant or None,
+                    include_soft_jaws=include_sj,
+                    cad_path=cad_path,
+                    target_stl_path=target_stl_path,
+                    soft_jaw_doc=soft_jaw_doc,
+                    soft_jaw_stl_path=soft_jaw_stl_path,
+                )
+                os.replace(tmp_path, cache_path)
+            except Exception as exc:
+                LOGGER.warning("Failed packing .sc archive for %s: %s", case_id, exc)
+                tmp_path.unlink(missing_ok=True)
+                return None, False, HTTPStatus.INTERNAL_SERVER_ERROR
+
+        return cache_path, True, None
 
     def _handle_api_session(self) -> None:
         srv: SimulatorHTTPServer = self.server  # type: ignore[assignment]
@@ -1221,6 +1333,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
             srv.cad_registry[part_id] = (cad_path, fname_hint)
             srv.dynamic_cases.pop(part_id, None)
             srv.dynamic_cases[part_id] = manifest_entry
+            if srv.sc_root.is_dir():
+                sc_re = re.compile(rf"^{re.escape(part_id)}(?:__[A-Za-z0-9_-]+)*\.sc$")
+                self._unlink_matching_files(srv.sc_root, sc_re)
             srv._save_quarantine_index_unlocked()
             srv._sync_manifest_custom_case_unlocked(part_id, manifest_entry)
 
@@ -1445,6 +1560,9 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 sj_case_json_path.unlink(missing_ok=True)
             self._unlink_matching_files(safe_resolve_under(srv.sim_data_root, "meshes"), mesh_re)
             self._unlink_matching_files(srv.haas_root, haas_re)
+            if srv.sc_root.is_dir():
+                sc_del_re = re.compile(rf"^{escaped_id}(?:__[A-Za-z0-9_-]+)*\.sc$")
+                self._unlink_matching_files(srv.sc_root, sc_del_re)
             self._unlink_safe_file(srv.rustcnc_root, f"{case_id}.rustcnc")
             self._unlink_safe_file(srv.camotics_root, f"{case_id}.camotics")
 

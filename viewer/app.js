@@ -7083,6 +7083,7 @@
     userSelectedUnits: false,
     dlNcBlobUrl: "",
     dlSoftJawsBlobUrl: "",
+    standaloneDownloadBlobUrls: [],
     parentPartCase: null,
     parentPartCaseUrl: "",
     parentTargetPositions: null,
@@ -7568,6 +7569,8 @@
       Math.abs(state.aggressiveness - 1.0) < 1e-3 &&
       (!caseData.stock_material_id || caseData.stock_material_id === state.stockMaterialId);
 
+    syncRustcncScLink();
+
     const dlSoftJaws = document.getElementById("dl-softjaws-nc");
     if (dlSoftJaws) {
       if (state.dlSoftJawsBlobUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
@@ -7617,6 +7620,28 @@
         dlSoftJaws.setAttribute("href", "#");
       }
     }
+  }
+
+  function syncRustcncScLink() {
+    const dlSc = document.getElementById("dl-rustcnc");
+    if (!dlSc || !state.currentCase) return;
+    const caseData = state.currentCase;
+    const ownerPart = state.parentPartCase || (!caseData.is_soft_jaw_fixture ? caseData : null);
+    const hasSj = Boolean(ownerPart && caseHasCompanionSoftJaws(ownerPart) && !caseData.is_soft_jaw_fixture);
+    const sjWrap = document.getElementById("dl-softjaws-sc-wrap");
+    const sjCb = document.getElementById("dl-include-softjaws");
+    if (sjWrap) sjWrap.classList.toggle("hidden", !hasSj);
+    const includeSj = Boolean(hasSj && sjCb && sjCb.checked);
+    const cid = String(caseData.case_id || "part");
+    const vid = String((state.currentVariant && state.currentVariant.id) || "chipload_ste");
+    const base =
+      caseData.sc_download_url ||
+      (caseData.rustcnc_download_url && String(caseData.rustcnc_download_url).endsWith(".sc")
+        ? caseData.rustcnc_download_url
+        : "/downloads/sc/" + encodeURIComponent(cid) + ".sc");
+    const sep = String(base).includes("?") ? "&" : "?";
+    dlSc.setAttribute("href", base + sep + "variant=" + encodeURIComponent(vid) + "&include_soft_jaws=" + (includeSj ? "1" : "0"));
+    dlSc.setAttribute("download", cid + ".sc");
   }
 
   function setDisplayUnits(units, markUserSelected) {
@@ -9674,12 +9699,22 @@
     const cid = String(caseData.case_id || "part");
     const dlBase = cid.endsWith("__softjaws") ? cid.slice(0, -10) + "_softjaws" : cid;
     const unitTag = isInch ? "in" : "mm";
-    const filename = dlBase + "_wips_ots_measure_" + unitTag + dialExt;
+    const rawScopeSlug = String(opts.scopeSlug || "").replace(/[^A-Za-z0-9_-]+/g, "");
+    const safeScopeSlug = rawScopeSlug ? (rawScopeSlug.startsWith("_") ? rawScopeSlug : "_" + rawScopeSlug) : "";
+    const setupSuffix = opts.setupLabelSuffix ? String(opts.setupLabelSuffix).trim() : "";
+    const filename = dlBase + "_wips_ots_measure" + safeScopeSlug + "_" + unitTag + dialExt;
 
     const lines = [];
     if (dial !== "mazak" && dial !== "rs274") lines.push("%");
     const progNum = "O" + String(Number((sheet && sheet.program_number) || 2001) + 90).padStart(5, "0");
-    lines.push(progNum + " (" + sanitizeGcodeComment("WIPS OTS ONE-TIME TOOL MEASURE - " + dlBase) + ")");
+    lines.push(
+      progNum +
+        " (" +
+        sanitizeGcodeComment(
+          "WIPS OTS ONE-TIME TOOL MEASURE - " + dlBase + (setupSuffix ? " - " + setupSuffix : "")
+        ) +
+        ")"
+    );
     lines.push("(USE ONCE BEFORE RUNNING G54/G55 MACHINING PROGRAM; OFFSETS SAVE TO H#/D#)");
     lines.push(dial === "rs274" ? "G90 G94 G17 G91.1 G40 G49 G80" : "G90 G94 G17 G40 G49 G80");
     lines.push(isInch ? "G20" : "G21");
@@ -9753,7 +9788,12 @@
       opCount: selectedTools.length,
       toolCount: selectedTools.length,
       totalDurationS: Number((selectedTools.length * 14.0).toFixed(1)),
-      setupLabel: "WIPS OTS One-Time Tool Measurement (" + info.label + ")",
+      setupLabel:
+        "WIPS OTS One-Time Tool Measurement" +
+        (setupSuffix ? " · " + setupSuffix : "") +
+        " (" +
+        info.label +
+        ")",
     };
   }
 
@@ -10348,9 +10388,7 @@
     state.gcodeProgramCache = null;
     syncVariantButtonsLabels();
 
-    if (state.currentCase.rustcnc_download_url) {
-      document.getElementById("dl-rustcnc").setAttribute("href", state.currentCase.rustcnc_download_url);
-    }
+    syncRustcncScLink();
     if (variant.camotics_project_url) {
       document.getElementById("dl-camotics").setAttribute("href", variant.camotics_project_url);
     }
@@ -15855,6 +15893,8 @@
     if (unitMmBtn) unitMmBtn.addEventListener("click", () => setDisplayUnits("mm", true));
     const unitInBtn = document.getElementById("unit-in-btn");
     if (unitInBtn) unitInBtn.addEventListener("click", () => setDisplayUnits("inch", true));
+    const incSjCb = document.getElementById("dl-include-softjaws");
+    if (incSjCb) incSjCb.addEventListener("change", () => syncRustcncScLink());
     const machOutSel = document.getElementById("mach-output-units");
     if (machOutSel) {
       machOutSel.addEventListener("change", (e) => {
@@ -17028,9 +17068,64 @@
     updateModalCribBadge();
   }
 
+  function revokeStandaloneDownloadBlobUrls() {
+    if (!Array.isArray(state.standaloneDownloadBlobUrls) || state.standaloneDownloadBlobUrls.length === 0) {
+      state.standaloneDownloadBlobUrls = [];
+      return;
+    }
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      for (const blobUrl of state.standaloneDownloadBlobUrls) {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+    state.standaloneDownloadBlobUrls = [];
+  }
+
+  function buildStandaloneGcodeDownloadLink(linkId, labelText, exportRes, scope) {
+    if (!exportRes || !exportRes.ok) return null;
+    let href = "#";
+    if (
+      typeof Blob !== "undefined" &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      const blob = new Blob([exportRes.text], { type: "text/plain;charset=utf-8" });
+      href = URL.createObjectURL(blob);
+      state.standaloneDownloadBlobUrls.push(href);
+    }
+    const linkEl = el("a", {
+      id: linkId,
+      className: "btn btn-tiny btn-accent standalone-dl-link no-print",
+      href,
+      download: exportRes.filename,
+      "data-export-scope": scope,
+      text: labelText,
+      title:
+        "Download " +
+        exportRes.filename +
+        " (" +
+        exportRes.setupLabel +
+        " \u00b7 " +
+        exportRes.lineCount +
+        " lines)",
+    });
+    if (href === "#") {
+      linkEl.addEventListener("click", (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        openExportNcModal(scope);
+      });
+    }
+    return linkEl;
+  }
+
   function renderStandaloneSetupSheetPage(caseData, opts) {
     const root = document.getElementById("standalone-setup-sheet");
     if (!root) return;
+    revokeStandaloneDownloadBlobUrls();
     if (document.documentElement && document.documentElement.classList) {
       document.documentElement.classList.add("setup-sheet-standalone");
     }
@@ -17106,6 +17201,17 @@
       state.stockMaterialId = String(sheet.stock_material_id);
     }
     const vp = formatVariantPolicySummary(variant, state.speedPolicy, state.aggressiveness);
+    const rawDialect =
+      (caseData.cad_metadata && caseData.cad_metadata.primary_dialect) ||
+      (state.machineConfig && state.machineConfig.default_dialect) ||
+      state.gcodeDialect ||
+      "haas_ngc";
+    const activeDialect = DIALECT_LABELS[rawDialect] ? rawDialect : "haas_ngc";
+    state.gcodeDialect = activeDialect;
+    const dialExt = activeDialect === "mazak" ? ".eia" : ".nc";
+    const activeMaxRpm = Math.round(Number((state.machineConfig && state.machineConfig.max_rpm) || 5000));
+    const activeMinRpm = Math.round(Number((state.machineConfig && state.machineConfig.min_rpm) || 100));
+    const activeProbeTool = Math.round(Number((state.machineConfig && state.machineConfig.probe_tool_number) || 10));
     const rawPartId = String(
       options.ownerPartId || caseData.source_owner_case_id || sheet.part_id || caseData.case_id || ""
     );
@@ -17375,6 +17481,25 @@
       const checklistItems = isIn
         ? st.checklist_in || st.checklist || []
         : st.checklist_mm || st.checklist || [];
+      const wcsUpper = wcs.toUpperCase();
+      const setupScope = isSoftJawFixture ? "all" : isOp2 || wcsUpper === "G55" ? "g55" : "g54";
+      const wcsSlug = wcsUpper.toLowerCase().replace(/[^a-z0-9_-]+/g, "") || (isOp2 ? "g55" : "g54");
+      const setupExport = buildFilteredGcodeExport(caseData, variant, activeDialect, curUnits, {
+        scope: setupScope,
+        stockMaterialId: state.stockMaterialId,
+        speedPolicy: state.speedPolicy,
+        aggressiveness: state.aggressiveness,
+        defaultSpindleRpm: state.baselinePhysics ? state.baselinePhysics.spindle_rpm : activeMaxRpm,
+        maxSpindleRpm: activeMaxRpm,
+        minSpindleRpm: activeMinRpm,
+        probeToolNumber: activeProbeTool,
+      });
+      const setupDlLink = buildStandaloneGcodeDownloadLink(
+        "dl-standalone-nc-" + wcsSlug,
+        "Download " + wcsUpper + " (" + dialExt + ")",
+        setupExport,
+        setupScope
+      );
 
       cards.push(
         el("section", { className: "standalone-card" }, [
@@ -17392,7 +17517,14 @@
               }),
               el("p", { className: "standalone-sub", text: String(st.vise_configuration || "Kurt DX6 Vise") }),
             ]),
-            el("span", { className: "standalone-badge", text: String(st.stage_badge || (wcs + " PROBE")) }),
+            el(
+              "div",
+              { className: "standalone-card-head-right" },
+              [
+                el("span", { className: "standalone-badge", text: String(st.stage_badge || (wcs + " PROBE")) }),
+                setupDlLink,
+              ].filter(Boolean)
+            ),
           ]),
           el("div", { className: "standalone-kv-grid" }, [
             kvBox(wcs + " WCS Datum Origin", "Top-Center (X0, Y0, Z0)"),
@@ -17491,6 +17623,13 @@
           ]),
         ]);
       });
+      const otsExport = buildOtsToolMeasureGcodeExport(caseData, activeDialect, curUnits, { variant });
+      const otsDlLink = buildStandaloneGcodeDownloadLink(
+        "dl-standalone-nc-ots",
+        "Download Tool Probe (" + dialExt + ")",
+        otsExport,
+        "ots_measure"
+      );
       cards.push(
         el("section", { className: "standalone-card" }, [
           el("div", { className: "standalone-card-head" }, [
@@ -17498,10 +17637,17 @@
               className: "standalone-title",
               text: "Program Tool List & WIPS-R Offsets (" + toolsSched.length + " Tools)",
             }),
-            el("span", {
-              className: "standalone-badge",
-              text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
-            }),
+            el(
+              "div",
+              { className: "standalone-card-head-right" },
+              [
+                el("span", {
+                  className: "standalone-badge",
+                  text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
+                }),
+                otsDlLink,
+              ].filter(Boolean)
+            ),
           ]),
           el("table", { className: "standalone-table" }, [
             el("thead", {}, [

@@ -58,7 +58,11 @@
       <div class="field-group" role="group" aria-label="Artifact downloads">
         <span class="field-label">Export to External Simulator / CNC</span>
         <div class="download-group">
-          <a id="dl-rustcnc" class="btn btn-accent" href="#" download="part.rustcnc">RustCNC (.rustcnc)</a>
+          <a id="dl-rustcnc" class="btn btn-accent" href="#" download="part.sc">Download .sc (RustCNC)</a>
+          <label id="dl-softjaws-sc-wrap" class="checkbox-inline hidden" title="Bundle G56 soft jaws as Setup 3 inside the downloaded .sc file">
+            <input type="checkbox" id="dl-include-softjaws" />
+            <span>Include G56 Soft Jaws</span>
+          </label>
           <a id="dl-camotics" class="btn btn-secondary" href="#" download="part.camotics">CAMotics (.camotics)</a>
           <button type="button" id="dl-nc" class="btn btn-secondary" title="Export G-code (.nc) for G54, G55, Both, or individual toolpaths">Export G-Code (.nc)&hellip;</button>
           <a id="dl-softjaws-nc" class="btn btn-secondary hidden" href="#" download="softjaws_g56.nc" title="Download companion G56 6061-T6 soft-jaw fixture G-code (.nc)">Soft Jaws G56 (.nc)</a>

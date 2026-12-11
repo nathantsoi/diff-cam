@@ -77,6 +77,7 @@ from cam.arbitrary_cad_ops import (
     build_levelset_clearing_motion_plan,
     build_thread_mill_motion_plan,
     build_wips_probe_motion_plan,
+    estimate_ipw_wall_stock_mm,
     optimize_arbitrary_cwe_plan,
     trace_iso_contours_2d,
 )
@@ -763,6 +764,7 @@ class RecognizedFeatures:
     stock_boxes_mm: Tuple[Tuple[Tuple[float, float, float], Tuple[float, float, float]], ...] = ()
     spacer_box_mm: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = None
     is_soft_jaw_fixture: bool = False
+    part_to_g54_transform: Optional[Tuple[Tuple[float, float, float, float], ...]] = None
 
 
 def rasterize_stl_top_heightfield(
@@ -1412,6 +1414,16 @@ def load_cad_part(
         auto_stock_dims_mm=(auto_lx, auto_ly, auto_lz),
         min_stock_dims_mm=(round(span_x, 4), round(span_y, 4), round(req_lz, 4)),
         has_custom_stock=has_custom,
+        part_to_g54_transform=tuple(
+            (
+                float(step_res.setup_rotation[r, 0]),
+                float(step_res.setup_rotation[r, 1]),
+                float(step_res.setup_rotation[r, 2]),
+                float(shift[r]),
+            )
+            for r in range(3)
+        )
+        + ((0.0, 0.0, 0.0, 1.0),),
     )
 
 
@@ -1879,6 +1891,16 @@ def recognize_part_from_stl(
         auto_stock_dims_mm=(auto_lx, auto_ly, auto_lz),
         min_stock_dims_mm=(round(span_x, 4), round(span_y, 4), round(req_stl_lz, 4)),
         has_custom_stock=has_custom,
+        part_to_g54_transform=tuple(
+            (
+                float(brep_res.setup_rotation[r, 0]),
+                float(brep_res.setup_rotation[r, 1]),
+                float(brep_res.setup_rotation[r, 2]),
+                float(shift[r]),
+            )
+            for r in range(3)
+        )
+        + ((0.0, 0.0, 0.0, 1.0),),
     )
 
 
@@ -1952,6 +1974,59 @@ def _plan_milling_op_physics(
         locked_doc_mm=locked_doc_mm,
         locked_woc_mm=locked_woc_mm,
         arc_dia_mm=arc_dia_mm,
+    )
+
+
+def _plan_contour_finish_physics(
+    *,
+    op_kind: str,
+    stock_material_id: str,
+    tool_record: CatalogToolRecord,
+    tool_material_id: str,
+    machine: MachineEnvelopeSpec | MachineProfile,
+    wall_height_mm: float,
+    wall_woc_mm: float,
+    max_doc_cap_mm: Optional[float] = None,
+) -> OptimizedEngagementResult:
+    """Solve contour finishing physics preferring a single full-wall pass when feasible.
+
+    Uses the actual radial stock thickness (from roughing stock-to-leave or the live IPW)
+    and searches from minimum axial passes (``ceil(wall_height / geom_cap)``) upward so a
+    pre-roughed wall within flute length & deflection limits gets one clean full-height contour.
+    """
+    flute_cap = 0.80 * float(tool_record.flute_length_mm)
+    geom_cap = min(flute_cap, 2.0 * float(tool_record.diameter_mm))
+    if max_doc_cap_mm is not None:
+        geom_cap = min(geom_cap, float(max_doc_cap_mm))
+    geom_cap = max(0.5, geom_cap)
+
+    eff_wall_h = max(0.5, float(wall_height_mm))
+    eff_woc = max(ROUGH_STOCK_TO_LEAVE_MM, min(float(tool_record.diameter_mm), float(wall_woc_mm)))
+    min_passes = max(1, int(math.ceil(max(0.0, eff_wall_h - 0.05) / geom_cap)))
+    max_passes = max(min_passes, min(8, int(math.ceil(eff_wall_h / max(0.5, 0.20 * float(tool_record.diameter_mm))))))
+
+    for n_passes in range(min_passes, max_passes + 1):
+        cand_doc = round(min(geom_cap, eff_wall_h / n_passes), 4)
+        res = _plan_milling_op_physics(
+            op_kind=op_kind,
+            stock_material_id=stock_material_id,
+            tool_record=tool_record,
+            tool_material_id=tool_material_id,
+            machine=machine,
+            locked_doc_mm=cand_doc,
+            locked_woc_mm=eff_woc,
+        )
+        if res.solution.is_feasible and res.solution.deflection_utilization_pct <= 85.0 and res.feed_mm_s >= 0.5:
+            return res
+
+    return _plan_milling_op_physics(
+        op_kind=op_kind,
+        stock_material_id=stock_material_id,
+        tool_record=tool_record,
+        tool_material_id=tool_material_id,
+        machine=machine,
+        max_doc_mm=geom_cap,
+        locked_woc_mm=eff_woc,
     )
 
 
@@ -2816,16 +2891,14 @@ def _plan_arbitrary_cad_operations(
 
         # Dedicated final 2.5D wall & floor contour finishing pass (removes 0.010 in stock to 0.000 in)
         tnum_cf1, hld_cf1, asm_cf1 = _assign_tnum(t_finish)
-        max_doc_cf1 = min(8.0, 0.75 * t_finish.flute_length_mm, max(0.8, z_top_s1_eff - z_bot_s1_eff))
-        woc_cf1 = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
-        fs_cf1 = _plan_milling_op_physics(
+        fs_cf1 = _plan_contour_finish_physics(
             op_kind="contour_finish",
             stock_material_id=stock_material_id,
             tool_record=t_finish,
             tool_material_id=_eff_tool_mat(t_finish),
             machine=mach_phys,
-            max_doc_mm=max_doc_cf1,
-            locked_woc_mm=woc_cf1,
+            wall_height_mm=max(0.8, z_top_s1_eff - z_bot_s1_eff),
+            wall_woc_mm=ROUGH_STOCK_TO_LEAVE_MM,
         )
         ops.append(
             PlannedOperationSpec(
@@ -3013,15 +3086,14 @@ def _plan_arbitrary_cad_operations(
                     )
 
                 tnum_cf2, hld_cf2, asm_cf2 = _assign_tnum(t_finish)
-                woc_cf2 = min(0.22 * t_finish.diameter_mm, max(0.45, ROUGH_STOCK_TO_LEAVE_MM + 0.10 * t_finish.diameter_mm))
-                fs_cf2 = _plan_milling_op_physics(
+                fs_cf2 = _plan_contour_finish_physics(
                     op_kind="op2_contour_finish",
                     stock_material_id=stock_material_id,
                     tool_record=t_finish,
                     tool_material_id=_eff_tool_mat(t_finish),
                     machine=mach_phys,
-                    max_doc_mm=min(8.0, 0.75 * t_finish.flute_length_mm, max(0.8, z_top_s2_eff - z_bot_s2_eff)),
-                    locked_woc_mm=woc_cf2,
+                    wall_height_mm=max(0.8, z_top_s2_eff - z_bot_s2_eff),
+                    wall_woc_mm=ROUGH_STOCK_TO_LEAVE_MM,
                 )
                 ops.append(
                     PlannedOperationSpec(
@@ -5312,15 +5384,14 @@ def plan_and_execute_soft_jaw_fixture(
             )
         )
 
-    woc_f = round(0.22 * t_finish.diameter_mm, 3)
-    fs_f = _plan_milling_op_physics(
+    fs_f = _plan_contour_finish_physics(
         op_kind="contour_finish",
         stock_material_id="al_6061_t6",
         tool_record=t_finish,
         tool_material_id=_eff_tool_mat(t_finish),
         machine=eff_profile,
-        max_doc_mm=max(1.0, pocket_depth),
-        locked_woc_mm=woc_f,
+        wall_height_mm=max(1.0, pocket_depth),
+        wall_woc_mm=ROUGH_STOCK_TO_LEAVE_MM,
     )
     tnum_f, hld_f, asm_f = _assign_tnum(t_finish)
     ops.append(
@@ -5508,6 +5579,26 @@ def plan_and_execute_soft_jaw_fixture(
             })
             continue
         elif op.op_kind == "contour_finish":
+            eff_ipw_woc, _, _ = estimate_ipw_wall_stock_mm(
+                cavity.xs_mm,
+                cavity.ys_mm,
+                cavity.z_target_cut_mm,
+                z_active,
+                r_cut,
+                z_top_mm=0.0,
+                z_bottom_mm=cavity.seat_z_mm,
+            )
+            if eff_ipw_woc > 0.0:
+                fs_ipw = _plan_contour_finish_physics(
+                    op_kind=op.op_kind,
+                    stock_material_id="al_6061_t6",
+                    tool_record=op.tool_record,
+                    tool_material_id=_eff_tool_mat(op.tool_record),
+                    machine=eff_profile,
+                    wall_height_mm=max(0.5, 0.0 - float(cavity.seat_z_mm)),
+                    wall_woc_mm=eff_ipw_woc,
+                )
+                op = dataclasses.replace(op, **_op_fields_from_opt(fs_ipw, mach))
             nom_p = build_contour_finishing_motion_plan(
                 cavity.xs_mm,
                 cavity.ys_mm,
@@ -6446,6 +6537,26 @@ def execute_tamp_pipeline(
                 z_bot_lim = float(np.min(z_tgt_mill)) if op.setup_index >= 2 else float(features.part_min_mm[2])
                 if jaw_ceil_active is not None:
                     z_bot_lim = max(z_bot_lim, jaw_ceil_active)
+                eff_ipw_woc, _, _ = estimate_ipw_wall_stock_mm(
+                    features.xs_mm,
+                    features.ys_mm,
+                    z_tgt_mill,
+                    z_active,
+                    r_cut,
+                    z_top_st,
+                    z_bot_lim,
+                )
+                if eff_ipw_woc > 0.0:
+                    fs_ipw = _plan_contour_finish_physics(
+                        op_kind=op.op_kind,
+                        stock_material_id=stock_material_id,
+                        tool_record=op.tool_record,
+                        tool_material_id=(tool_material_id or op.tool_record.tool_material_id),
+                        machine=eff_profile,
+                        wall_height_mm=max(0.5, z_top_st - z_bot_lim),
+                        wall_woc_mm=eff_ipw_woc,
+                    )
+                    op = dataclasses.replace(op, **_op_fields_from_opt(fs_ipw, eff_mach))
                 z_opt_tgt = z_tgt_mill
                 nom_p = build_contour_finishing_motion_plan(
                     features.xs_mm,
@@ -6924,6 +7035,29 @@ def execute_tamp_pipeline(
             "machine_profile_id": eff_profile.id,
             "machine_config": eff_profile.to_dict(),
         },
+        "part_to_g54_transform": [list(row) for row in features.part_to_g54_transform]
+        if features.part_to_g54_transform is not None
+        else None,
+        "part_bounds_mm": [list(features.part_min_mm), list(features.part_max_mm)],
+        "feature_hints": {
+            "pockets": [
+                {
+                    "xy_bounds": [list(p.min_xy_mm), list(p.max_xy_mm)],
+                    "floor_z_mm": float(p.floor_z_mm),
+                }
+                for p in features.pockets
+            ],
+            "contour_bottom_z_mm": float(features.part_min_mm[2]),
+            "holes": [
+                [
+                    [float(h.center_xy_mm[0]), float(h.center_xy_mm[1])],
+                    0.5 * float(h.diameter_mm),
+                    max(0.5, float(h.z_top_mm) - float(h.z_bottom_mm)),
+                ]
+                for h in features.holes
+            ],
+            "has_freeform": bool(features.brep_op1_freeform or features.brep_op2_freeform),
+        },
     }
 
     t_naive = float(v_naive["cycle_time_s"])
@@ -7199,7 +7333,9 @@ def export_tamp_result_to_viewer_bundle(
             operations_table=res.operations_table,
         ),
         "target_stl_url": f"/data/meshes/{pid}_target.stl",
-        "rustcnc_download_url": haas_url,
+        "sc_download_url": f"/downloads/sc/{pid}.sc",
+        "rustcnc_download_url": f"/downloads/sc/{pid}.sc",
+        "haas_nc_url": haas_url,
         "haas_nc_mm_url": haas_mm_url,
         "haas_nc_inch_url": haas_in_url,
         "output_units": str(res.output_units or "mm"),
@@ -7262,7 +7398,9 @@ def export_tamp_result_to_viewer_bundle(
         "chipload_gain_pct": res.opt_chipload_gain_pct,
         "shac_cycle_time_s": res.same_speed_total_time_s,
         "shac_gain_pct": res.same_speed_gain_pct,
-        "rustcnc_download_url": haas_url,
+        "sc_download_url": f"/downloads/sc/{pid}.sc",
+        "rustcnc_download_url": f"/downloads/sc/{pid}.sc",
+        "haas_nc_url": haas_url,
         "case_json_url": f"/data/cases/{pid}.json",
     }
 
@@ -7286,7 +7424,8 @@ def export_tamp_result_to_viewer_bundle(
             target_dict["has_soft_jaw_fixture"] = True
             target_dict["soft_jaw_case_id"] = sj_id
             target_dict["soft_jaw_case_json_url"] = f"/data/cases/{sj_id}.json"
-            target_dict["soft_jaw_haas_nc_url"] = sj_case_json["rustcnc_download_url"]
+            target_dict["soft_jaw_sc_download_url"] = sj_case_json["sc_download_url"]
+            target_dict["soft_jaw_haas_nc_url"] = sj_case_json["haas_nc_url"]
             target_dict["soft_jaw_haas_nc_mm_url"] = sj_case_json["haas_nc_mm_url"]
             target_dict["soft_jaw_haas_nc_inch_url"] = sj_case_json["haas_nc_inch_url"]
             if sj_summary is not None:

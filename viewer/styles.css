@@ -2916,6 +2916,13 @@ body.setup-sheet-standalone #export-nc-modal {
   color: #ffffff;
 }
 
+.standalone-sheet .btn-primary:hover,
+.standalone-sheet .btn-accent:hover {
+  background: #0369a1;
+  border-color: #075985;
+  color: #ffffff;
+}
+
 .standalone-card {
   background: #ffffff;
   border: 1px solid #cbd5e1;
@@ -2934,6 +2941,18 @@ body.setup-sheet-standalone #export-nc-modal {
   flex-wrap: wrap;
   border-bottom: 1px solid #e2e8f0;
   padding-bottom: 8px;
+}
+
+.standalone-card-head-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.standalone-dl-link {
+  white-space: nowrap;
 }
 
 .standalone-title {

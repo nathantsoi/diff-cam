@@ -872,7 +872,7 @@ global.document = {
 };
 const naiveVariant = Object.assign({}, variant, { id: "nominal_cam", label: "Nominal CAM" });
 try {
-  app.renderStandaloneSetupSheetPage(Object.assign({}, dualCase, { variants: [naiveVariant, variant] }), {
+  app.renderStandaloneSetupSheetPage(Object.assign({}, otsExpCase, { variants: [naiveVariant, variant] }), {
     ownerPartId: "unit-dual-op",
     units: "inch",
   });
@@ -885,6 +885,30 @@ try {
   assert.strictEqual(hasSvg(standaloneRoot), true, "Standalone setup sheet must include rendered setup SVG");
   const hasNodeId = (n, id) =>
     Boolean(n && ((n.attrs && n.attrs.id === id) || (Array.isArray(n.children) && n.children.some((c) => hasNodeId(c, id)))));
+  const findNodeById = (n, id) => {
+    if (!n) return null;
+    if (n.attrs && n.attrs.id === id) return n;
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) {
+        const hit = findNodeById(c, id);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  const findHeadById = (n, id) => {
+    if (!n) return null;
+    if (String(n.className || "").split(/\\s+/).includes("standalone-card-head") && hasNodeId(n, id)) {
+      return n;
+    }
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) {
+        const hit = findHeadById(c, id);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
   assert.strictEqual(
     hasNodeId(standaloneRoot, "btn-standalone-download-nc"),
     true,
@@ -903,7 +927,27 @@ try {
   assert(hasNodeId(standaloneRoot, "standalone-variant-select"));
   assert(hasNodeId(standaloneRoot, "standalone-policy-select"));
 
-  app.renderStandaloneSetupSheetPage(Object.assign({}, dualCase, { variants: [naiveVariant, variant] }), {
+  const g54LinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-g54");
+  const g55LinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-g55");
+  const otsLinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-ots");
+  assert(g54LinkIn && g55LinkIn && otsLinkIn, "Standalone sheet must render G54, G55, and Tool Probe download links");
+  assert.strictEqual(g54LinkIn.tagName, "A");
+  assert.strictEqual(g55LinkIn.tagName, "A");
+  assert.strictEqual(otsLinkIn.tagName, "A");
+  assert(String(g54LinkIn.className || "").includes("no-print") && g54LinkIn.attrs.href);
+  assert(String(g55LinkIn.className || "").includes("no-print") && g55LinkIn.attrs.href);
+  assert(String(otsLinkIn.className || "").includes("no-print") && otsLinkIn.attrs.href);
+  assert.strictEqual(g54LinkIn.attrs["data-export-scope"], "g54");
+  assert.strictEqual(g55LinkIn.attrs["data-export-scope"], "g55");
+  assert.strictEqual(otsLinkIn.attrs["data-export-scope"], "ots_measure");
+  assert(String(g54LinkIn.attrs.download || "").endsWith("_diffcam_same-speed_g54_in.nc"), g54LinkIn.attrs.download);
+  assert(String(g55LinkIn.attrs.download || "").endsWith("_diffcam_same-speed_g55_in.nc"), g55LinkIn.attrs.download);
+  assert(String(otsLinkIn.attrs.download || "").endsWith("_wips_ots_measure_in.nc"), otsLinkIn.attrs.download);
+  assert(collectText(findHeadById(standaloneRoot, "dl-standalone-nc-g54")).includes("Setup 1 (G54)"));
+  assert(collectText(findHeadById(standaloneRoot, "dl-standalone-nc-g55")).includes("Setup 2 (G55)"));
+  assert(collectText(findHeadById(standaloneRoot, "dl-standalone-nc-ots")).includes("Program Tool List & WIPS-R Offsets"));
+
+  app.renderStandaloneSetupSheetPage(Object.assign({}, otsExpCase, { variants: [naiveVariant, variant] }), {
     ownerPartId: "unit-dual-op",
     units: "mm",
     variantId: "nominal_cam",
@@ -911,6 +955,12 @@ try {
   });
   const naiveText = collectText(standaloneRoot);
   assert(naiveText.includes("Naive (Nominal CAM) \u00b7 Optimal Chipload (100%)"), naiveText.slice(0, 300));
+  const g54LinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-g54");
+  const g55LinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-g55");
+  const otsLinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-ots");
+  assert(g54LinkMm && String(g54LinkMm.attrs.download || "").endsWith("_naive_opt-chipload_g54_mm.nc"));
+  assert(g55LinkMm && String(g55LinkMm.attrs.download || "").endsWith("_naive_opt-chipload_g55_mm.nc"));
+  assert(otsLinkMm && String(otsLinkMm.attrs.download || "").endsWith("_wips_ots_measure_mm.nc"));
 } finally {
   delete global.document;
 }

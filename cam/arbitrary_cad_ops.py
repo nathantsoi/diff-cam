@@ -1366,6 +1366,71 @@ def _refine_horizontal_floors_from_triangles(
     return sorted(set(refined), reverse=True)
 
 
+def estimate_ipw_wall_stock_mm(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    z_target_eff: np.ndarray,
+    z_ipw: np.ndarray,
+    cutter_radius_mm: float,
+    z_top_mm: float,
+    z_bottom_mm: float,
+) -> Tuple[float, float, bool]:
+    """Estimate remaining radial wall stock and wall verticality from the dexel IPW.
+
+    Returns ``(effective_radial_woc_mm, max_radial_woc_mm, is_vertical_wall)``.
+    """
+    pitch = float(xs[1] - xs[0]) if len(xs) > 1 else 0.5
+    dz = float(z_top_mm - z_bottom_mm)
+    if dz <= 0.15:
+        return 0.0, 0.0, True
+
+    z_top_chk = float(z_top_mm) - min(0.85, 0.25 * dz)
+    z_bot_chk = float(z_bottom_mm) + min(0.35, 0.20 * dz)
+    part_top = z_target_eff > (z_top_chk + 0.05)
+    part_bot = z_target_eff > (z_bot_chk + 0.05)
+    step_diff = part_bot & (~part_top)
+    if np.any(step_diff):
+        is_vertical = bool(np.any(part_top)) and (
+            float(np.max(distance_transform_edt(~part_top)[step_diff]) * pitch) <= max(0.85, 2.2 * pitch)
+        )
+    else:
+        is_vertical = True
+
+    z_lo_s = float(z_bottom_mm) + min(0.20, 0.15 * dz)
+    z_hi_s = float(z_top_mm) - min(0.20, 0.15 * dz)
+    if z_hi_s <= z_lo_s:
+        z_samples = [0.5 * (float(z_bottom_mm) + float(z_top_mm))]
+    else:
+        z_samples = [float(z_s) for z_s in np.linspace(z_lo_s, z_hi_s, 4)]
+
+    radial_samples: List[np.ndarray] = []
+    for z_s in z_samples:
+        part_sol = z_target_eff > (z_s + 0.05)
+        ipw_sol = z_ipw > (z_s + 0.05)
+        uncut = ipw_sol & (~part_sol)
+        if not np.any(part_sol) or not np.any(uncut):
+            continue
+        d_part = distance_transform_edt(~part_sol) * pitch
+        path_c = (d_part >= max(0.25 * pitch, float(cutter_radius_mm) - 0.55 * pitch)) & (
+            d_part <= float(cutter_radius_mm) + 0.75 * pitch
+        )
+        if not np.any(path_c):
+            continue
+        in_sweep = (distance_transform_edt(~path_c) * pitch) <= (float(cutter_radius_mm) + 0.25 * pitch)
+        wall_uncut = uncut & in_sweep
+        if np.any(wall_uncut):
+            radial_samples.append(d_part[wall_uncut])
+
+    if not radial_samples:
+        return 0.0, 0.0, is_vertical
+
+    all_d = np.concatenate(radial_samples)
+    p85 = float(np.percentile(all_d, 85))
+    max_woc = float(np.max(all_d))
+    eff_woc = max(ROUGH_STOCK_TO_LEAVE_MM, min(2.0 * float(cutter_radius_mm), p85 - 0.5 * pitch))
+    return round(eff_woc, 4), round(max_woc, 4), is_vertical
+
+
 def build_contour_finishing_motion_plan(
     xs: np.ndarray,
     ys: np.ndarray,
@@ -1564,7 +1629,10 @@ def build_contour_finishing_motion_plan(
     simp_wall = min(0.012, 0.03 * pitch)
     simp_floor = min(0.06, 0.14 * pitch)
     closed_tol = max(0.35, 1.15 * pitch)
-    step_floor = min(max(0.35, float(woc_mm)), max(0.45, 0.55 * 2.0 * cutter_radius_mm))
+    step_floor = min(
+        max(0.45, 0.14 * 2.0 * cutter_radius_mm, float(woc_mm)),
+        max(0.45, 0.55 * 2.0 * cutter_radius_mm),
+    )
     v_fin = 0.85 * float(base_feed_mm_s)
     v_glide = min(rapid_mm_s * 0.85, 2.25 * float(base_feed_mm_s))
 
@@ -2087,9 +2155,21 @@ def build_contour_finishing_motion_plan(
 
         # 2b. Climb-milled wall finishing passes: exact CAD Line+Arc analytical offsets when mesh is available
         dz_wall = z_prev_f - z_floor
-        fin_doc = max(doc_mm, 1.5)
-        n_w = max(1, min(4, int(math.ceil(max(0.0, dz_wall) / fin_doc))))
-        wall_zs = [z_floor if w_i == n_w - 1 else round(z_prev_f - ((w_i + 1) / n_w) * dz_wall, 4) for w_i in range(n_w)]
+        _, _, is_vertical_wall = estimate_ipw_wall_stock_mm(
+            xs, ys, z_tgt_eff, z_sim, cutter_radius_mm, z_prev_f, z_floor
+        )
+        fin_doc = max(float(doc_mm), 1.5)
+        if not is_vertical_wall:
+            fin_doc = min(fin_doc, max(1.5, 0.30 * 2.0 * cutter_radius_mm))
+        n_w = (
+            1
+            if dz_wall <= fin_doc + 0.05
+            else max(1, min(4, int(math.ceil(max(0.0, dz_wall - 0.05) / fin_doc))))
+        )
+        wall_zs = [
+            z_floor if w_i == n_w - 1 else round(z_prev_f - ((w_i + 1) / n_w) * dz_wall, 4)
+            for w_i in range(n_w)
+        ]
 
         for z_w in wall_zs:
             d_w, sm_w = _get_dist_and_safe(z_w)
