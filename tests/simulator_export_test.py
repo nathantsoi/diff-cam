@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import json
@@ -1418,6 +1419,81 @@ def test_evaluate_physics_endpoint_security_and_results(tmp_path: Path, sample_t
         assert ok_doc["native"]["over_limit_time_pct"] == pytest.approx(0.0, abs=1e-6)
         assert ok_doc["diffcam"]["over_limit_time_pct"] == pytest.approx(0.0, abs=1e-6)
         assert ok_doc["diffcam"]["total_time_s"] > 0.0
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_preview_part_upload_step_and_validation(tmp_path: Path) -> None:
+    """Verify POST /api/preview-part handles uploaded STEP payloads cleanly and rejects invalid CAD with HTTP 400."""
+    step_path = PROJECT_ROOT.parent / "example_parts" / "Titan-M3.step"
+    if not step_path.is_file():
+        pytest.skip(f"Missing sample STEP fixture: {step_path}")
+
+    run_dir = tmp_path / "preview_run"
+    sim_dir = run_dir / "simulator_viewer"
+    sim_dir.mkdir(parents=True)
+    (sim_dir / "manifest.json").write_text(json.dumps({"cases": []}), encoding="utf-8")
+
+    srv = SimulatorHTTPServer(("127.0.0.1", 0), viewer_root=PROJECT_ROOT / "viewer", run_dir=run_dir)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+        conn.request("GET", "/api/session")
+        r_sess = conn.getresponse()
+        sess_doc = json.loads(r_sess.read())
+        assert r_sess.status == 200
+        cookie_hdr = r_sess.getheader("Set-Cookie") or ""
+        sid_pair = cookie_hdr.split(";", 1)[0]
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Origin": f"http://127.0.0.1:{port}",
+            "Cookie": sid_pair,
+            "X-CSRF-Token": sess_doc["csrf_token"],
+        }
+
+        # 1. Valid STEP upload returns 200 with auto stock & tool preview
+        step_b64 = base64.b64encode(step_path.read_bytes()).decode("ascii")
+        conn.request(
+            "POST",
+            "/api/preview-part",
+            body=json.dumps({
+                "source_mode": "upload",
+                "filename": "Titan-M3.step",
+                "cad_base64": step_b64,
+                "unit_system": "inches",
+            }),
+            headers=auth_headers,
+        )
+        r_ok = conn.getresponse()
+        ok_doc = json.loads(r_ok.read())
+        assert r_ok.status == 200
+        assert ok_doc["ok"] is True
+        assert str(ok_doc["source_cad_id"]).startswith("cad-")
+        assert ok_doc["filename"] == "Titan-M3.step"
+        assert len(ok_doc["auto_stock_dims_mm"]) == 3
+        assert len(ok_doc["used_tool_ids"]) > 0
+
+        # 2. Invalid STEP content returns 400 JSON error (never drops the connection)
+        bad_b64 = base64.b64encode(b"not a step file").decode("ascii")
+        conn.request(
+            "POST",
+            "/api/preview-part",
+            body=json.dumps({
+                "source_mode": "upload",
+                "filename": "bad.step",
+                "cad_base64": bad_b64,
+            }),
+            headers=auth_headers,
+        )
+        r_bad = conn.getresponse()
+        bad_doc = json.loads(r_bad.read())
+        assert r_bad.status == 400
+        assert "error" in bad_doc
         conn.close()
     finally:
         srv.shutdown()

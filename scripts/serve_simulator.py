@@ -1314,10 +1314,12 @@ class SimulatorRequestHandler(BaseHTTPRequestHandler):
                 return
 
         if source_mode == "upload":
-            cad_path, fname_hint, src_cad_id, err_st, err_msg = self._save_uploaded_cad_to_quarantine(srv, req_data)
+            cad_path, fname_hint, src_cad_id, err_st, err_msg = self._quarantine_uploaded_cad(
+                srv, str(req_data.get("filename") or ""), str(req_data.get("cad_base64") or "")
+            )
         else:
             cad_path, fname_hint, src_cad_id, err_st, err_msg = self._resolve_replan_or_example_cad(srv, source_mode, req_data)
-        if err_st is not None or cad_path is None:
+        if err_st is not None or cad_path is None or fname_hint is None or src_cad_id is None:
             self._send_json(err_st or HTTPStatus.BAD_REQUEST, {"error": err_msg or "Invalid CAD source."})
             return
 
