@@ -558,8 +558,9 @@ class ProbingDriver(ABC):
         dialect_id: str,
         work_offset: str,
         setup_index: int,
+        probe_gap_mm: Optional[float] = None,
     ) -> List[str]:
-        """Emit spindle-probe activation lines immediately after ``G43 H99``."""
+        """Emit spindle-probe activation / banner lines immediately after ``G43 H99``."""
 
     @abstractmethod
     def format_probe_Protected_move(
@@ -586,6 +587,7 @@ class ProbingDriver(ABC):
         xyz_p: int,
         probe_gap_mm: Optional[float] = None,
         clamp_axis: Optional[str] = None,
+        z_pre_position_mm: Optional[float] = None,
     ) -> List[str]:
         """Emit WCS offset update + spindle-probe deactivation lines at the end of a probe op."""
 
@@ -611,13 +613,14 @@ class ProbingDriver(ABC):
         z_safe_out = fmt_real(float(len_out(max(20.0, sp.z_safe_mm), machine_cfg)), xyz_p, force_decimal=True)
         z_app_out = fmt_real(float(len_out(sp.pre_position_z_mm, machine_cfg)), xyz_p, force_decimal=True)
         f_prot = fmt_real(float(feed_out(sp.protected_feed_mm_min, machine_cfg)), feed_p, force_decimal=True)
+        is_haas_rect = dialect_id == "haas_ngc" and (probe_gap_mm is None or float(probe_gap_mm) <= 0.0)
 
         out: List[str] = [
             f"({sanitize_comment(f'--- SETUP {setup_index} {sp.model_id.upper()} WCS PROBE {work_offset} ---')})",
             f"T{t_prb} M6",
             work_offset,
             "G90 G0 X0.0 Y0.0",
-            f"G43 H{t_prb} Z{z_safe_out}",
+            f"G43 H{t_prb} Z{z_app_out if is_haas_rect else z_safe_out}",
         ]
         out.extend(
             self.emit_wcs_probe_on_lines(
@@ -625,16 +628,18 @@ class ProbingDriver(ABC):
                 dialect_id=dialect_id,
                 work_offset=work_offset,
                 setup_index=setup_index,
+                probe_gap_mm=probe_gap_mm,
             )
         )
-        out.append(
-            self.format_probe_Protected_move(
-                f"Z{z_app_out}",
-                f_prot,
-                config=config,
-                dialect_id=dialect_id,
+        if not is_haas_rect:
+            out.append(
+                self.format_probe_Protected_move(
+                    f"Z{z_app_out}",
+                    f_prot,
+                    config=config,
+                    dialect_id=dialect_id,
+                )
             )
-        )
         out.extend(
             self.emit_wcs_probe_off_and_update_lines(
                 config=config,
@@ -647,6 +652,7 @@ class ProbingDriver(ABC):
                 xyz_p=xyz_p,
                 probe_gap_mm=probe_gap_mm,
                 clamp_axis=clamp_axis,
+                z_pre_position_mm=sp.pre_position_z_mm,
             )
         )
         out.extend(home_z_blocks)
@@ -664,6 +670,8 @@ class ProbingDriver(ABC):
         mode_id, _ = classify_ots_tool_mode(tool, config)
         t_num = int(tool.tool_number)
         if mode_id == "spindle_probe_master":
+            if dialect_id == "haas_ngc":
+                return f"T{t_num} Master OMP40-2 (G65 P9995 A20. / A13.)"
             return f"T{t_num} Master OMP40-2 (G65 P9832 / P9811 / P9812)"
         if mode_id == "manual_offset":
             return f"Manual H{t_num} / D{t_num}"
@@ -793,11 +801,14 @@ class HaasWipsRDriver(ProbingDriver):
         dialect_id: str,
         work_offset: str,
         setup_index: int,
+        probe_gap_mm: Optional[float] = None,
     ) -> List[str]:
         _ = config
         stage_tag = "POST-FLIP RE-PROBE" if setup_index >= 2 else "INITIAL WCS PROBE"
         if dialect_id == "rs274":
             return [f"({sanitize_comment(f'OMP40-2 {stage_tag} FOR {work_offset}')})"]
+        if dialect_id == "haas_ngc" and (probe_gap_mm is None or float(probe_gap_mm) <= 0.0):
+            return [f"({sanitize_comment(f'RECTANGLE BLOCK PROBE WITH Z - {work_offset} {stage_tag}')})"]
         if dialect_id == "haas_ngc":
             return [f"G65 P9832 ({sanitize_comment(f'WIPS-R OMP40-2 OPTICAL PROBE ON - {stage_tag}')})"]
         return [f"G65 P9832 ({sanitize_comment(f'RENISHAW OMP40-2 PROBE ON - {stage_tag}')})"]
@@ -828,6 +839,7 @@ class HaasWipsRDriver(ProbingDriver):
         xyz_p: int,
         probe_gap_mm: Optional[float] = None,
         clamp_axis: Optional[str] = None,
+        z_pre_position_mm: Optional[float] = None,
     ) -> List[str]:
         sp = config.spindle_probe
         w_num, p_idx = _wcs_codes(work_offset)
@@ -868,16 +880,15 @@ class HaasWipsRDriver(ProbingDriver):
                 f"({sanitize_comment(f'OMP40-2 {stage_note}SET {work_offset} Z0 DATUM')})"
             ]
         if dialect_id == "haas_ngc":
+            z_pre_mm = float(z_pre_position_mm) if z_pre_position_mm is not None else float(sp.z_safe_mm)
+            z_probe_travel_mm = max(z_pre_mm + float(sp.z_jog_tolerance_mm) + 2.0, z_pre_mm + 6.0)
+            z_travel_out = fmt_real(float(len_out(-abs(z_probe_travel_mm), machine_cfg)), xyz_p, force_decimal=True)
             return [
-                f"G65 P9811 Z0.0 Q{q_out} S{p_idx}. "
-                f"({sanitize_comment(f'OMP40-2 {stage_note}SET {work_offset} TOP Z0 DATUM')})",
-                f"G65 P9812 X{sx_out} Z{z_side_out} Q{q_out} R{r_out} S{p_idx}. "
-                f"({sanitize_comment(f'OMP40-2 {stage_note}SET {work_offset} X WEB CENTER')})",
-                f"G65 P9812 Y{sy_out} Z{z_side_out} Q{q_out} R{r_out} S{p_idx}. "
-                f"({sanitize_comment(f'OMP40-2 {stage_note}SET {work_offset} Y WEB CENTER')})",
-                f"G65 P9995 W{w_num}. A20. X{sx_out} Y{sy_out} Z{z_side_out} "
-                f"({sanitize_comment(f'WIPS-R UPDATE {work_offset} WORK OFFSET')})",
-                "G65 P9833 (WIPS-R OMP40-2 OPTICAL PROBE OFF)",
+                f"G65 P9995 W{w_num}. A20. H{z_travel_out} "
+                f"({sanitize_comment(f'WIPS {stage_note}TOP Z0 PROBE {work_offset}')})",
+                work_offset,
+                f"G65 P9995 W{w_num}. A13. D{sx_out} E{sy_out} H [ [ {z_side_out} ] + [ #5083 - #5043 ] ] I0. J0. "
+                f"({sanitize_comment(f'WIPS {stage_note}RECT BLOCK XY CENTER {work_offset}')})",
             ]
         return [
             f"G65 P9811 Z0.0 Q{q_out} S{p_idx}. "

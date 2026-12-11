@@ -647,6 +647,19 @@ assert(expBoth.text.includes("G54") && expBoth.text.includes("G55") && expBoth.t
 const expG54 = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "g54", probeToolNumber: 10 });
 assert.strictEqual(expG54.ok, true);
 assert(expG54.filename.endsWith("_diffcam_same-speed_g54_in.nc"), expG54.filename);
+assert(expG54.text.includes("G65 P9995 W54. A20. H-"), "Haas G54 export must use P9995 A20. Z probe");
+assert(
+  expG54.text.includes("G65 P9995 W54. A13. D") && expG54.text.includes("#5083 - #5043"),
+  "Haas G54 export must use P9995 A13. Rectangle Block XY probe"
+);
+assert(
+  !expG54.text.includes("G65 P9832") &&
+    !expG54.text.includes("G65 P9833") &&
+    !expG54.text.includes("G65 P9811") &&
+    !expG54.text.includes("G65 P9812"),
+  "Haas Rectangle Block probing must not wrap P9995 in P9832/P9833 or mix P9811/P9812"
+);
+assert(!expG54.text.includes("Z0.0200") && !expG54.text.includes("Z0.0008"), "Raw probe animation moves must not be emitted");
 const expNaiveOpt = app.buildFilteredGcodeExport(
   dualCase,
   Object.assign({}, variant, { id: "nominal_cam", label: "Nominal CAM" }),
@@ -661,6 +674,16 @@ const expG55 = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch
 assert.strictEqual(expG55.ok, true);
 assert(expG55.filename.endsWith("_g55_in.nc"));
 assert(expG55.text.includes("G55") && !expG55.text.includes("G54") && !expG55.text.includes("M00"));
+assert(expG55.text.includes("G65 P9995 W55. A20. H-") && expG55.text.includes("G65 P9995 W55. A13. D"));
+assert(
+  !expG55.text.includes("G65 P9832") &&
+    !expG55.text.includes("G65 P9833") &&
+    !expG55.text.includes("G65 P9811") &&
+    !expG55.text.includes("G65 P9812")
+);
+const oG54Match = /^O(\\d{5})\\b/m.exec(expG54.text);
+const oG55Match = /^O(\\d{5})\\b/m.exec(expG55.text);
+assert(oG54Match && oG55Match && oG54Match[1] !== oG55Match[1], "G54 and G55 exports must use distinct O-numbers");
 const expSingleOp = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", {
   scope: "custom",
   selectedOpKeys: ["s1_op3_rough"],
@@ -750,6 +773,16 @@ const otsFanuc = app.buildOtsToolMeasureGcodeExport(otsExpCase, "fanuc", "mm", {
 assert.strictEqual(otsFanuc.ok, true);
 assert.strictEqual(otsFanuc.toolCount, 1);
 assert(otsFanuc.text.includes("G65 P9832") && otsFanuc.text.includes("G65 P9857 B3. T1."));
+const otsG55Scoped = app.buildOtsToolMeasureGcodeExport(otsExpCase, "haas_ngc", "inch", {
+  selectedToolNumbers: [2],
+  scopeSlug: "_g55",
+  setupLabelSuffix: "Setup 2 (G55)",
+});
+assert.strictEqual(otsG55Scoped.ok, true);
+assert.strictEqual(otsG55Scoped.toolCount, 1);
+assert(otsG55Scoped.filename.endsWith("_wips_ots_measure_g55_in.nc"), otsG55Scoped.filename);
+assert(!otsG55Scoped.text.includes("T1 M06") && otsG55Scoped.text.includes("T2 M06"));
+assert(otsG55Scoped.setupLabel.includes("Setup 2 (G55)"));
 // Default G54/G55 machining export calls G43 H# and does NOT re-run P9995 A0. OTS measurement
 assert(expBoth.text.includes("G43 H1") && expBoth.text.includes("G43 H2") && !expBoth.text.includes("G65 P9995 A0."));
 
@@ -927,25 +960,87 @@ try {
   assert(hasNodeId(standaloneRoot, "standalone-variant-select"));
   assert(hasNodeId(standaloneRoot, "standalone-policy-select"));
 
+  const findNode = (n, pred) => {
+    if (!n) return null;
+    if (pred(n)) return n;
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) {
+        const hit = findNode(c, pred);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  const findSetupSection = (n, wcs) =>
+    findNode(n, (node) => node.attrs && node.attrs["data-work-offset"] === wcs);
+
   const g54LinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-g54");
   const g55LinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-g55");
   const otsLinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-ots");
-  assert(g54LinkIn && g55LinkIn && otsLinkIn, "Standalone sheet must render G54, G55, and Tool Probe download links");
+  const otsG54LinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-ots-g54");
+  const otsG55LinkIn = findNodeById(standaloneRoot, "dl-standalone-nc-ots-g55");
+  assert(
+    g54LinkIn && g55LinkIn && otsLinkIn && otsG54LinkIn && otsG55LinkIn,
+    "Standalone sheet must render G54, G55, All-Tools OTS, and per-setup OTS download links"
+  );
   assert.strictEqual(g54LinkIn.tagName, "A");
   assert.strictEqual(g55LinkIn.tagName, "A");
   assert.strictEqual(otsLinkIn.tagName, "A");
+  assert.strictEqual(otsG54LinkIn.tagName, "A");
+  assert.strictEqual(otsG55LinkIn.tagName, "A");
   assert(String(g54LinkIn.className || "").includes("no-print") && g54LinkIn.attrs.href);
   assert(String(g55LinkIn.className || "").includes("no-print") && g55LinkIn.attrs.href);
   assert(String(otsLinkIn.className || "").includes("no-print") && otsLinkIn.attrs.href);
+  assert(String(otsG54LinkIn.className || "").includes("no-print") && otsG54LinkIn.attrs.href);
+  assert(String(otsG55LinkIn.className || "").includes("no-print") && otsG55LinkIn.attrs.href);
   assert.strictEqual(g54LinkIn.attrs["data-export-scope"], "g54");
   assert.strictEqual(g55LinkIn.attrs["data-export-scope"], "g55");
   assert.strictEqual(otsLinkIn.attrs["data-export-scope"], "ots_measure");
+  assert.strictEqual(otsG54LinkIn.attrs["data-export-scope"], "ots_measure");
+  assert.strictEqual(otsG55LinkIn.attrs["data-export-scope"], "ots_measure");
   assert(String(g54LinkIn.attrs.download || "").endsWith("_diffcam_same-speed_g54_in.nc"), g54LinkIn.attrs.download);
   assert(String(g55LinkIn.attrs.download || "").endsWith("_diffcam_same-speed_g55_in.nc"), g55LinkIn.attrs.download);
   assert(String(otsLinkIn.attrs.download || "").endsWith("_wips_ots_measure_in.nc"), otsLinkIn.attrs.download);
+  assert(String(otsG54LinkIn.attrs.download || "").endsWith("_wips_ots_measure_g54_in.nc"), otsG54LinkIn.attrs.download);
+  assert(String(otsG55LinkIn.attrs.download || "").endsWith("_wips_ots_measure_g55_in.nc"), otsG55LinkIn.attrs.download);
   assert(collectText(findHeadById(standaloneRoot, "dl-standalone-nc-g54")).includes("Setup 1 (G54)"));
   assert(collectText(findHeadById(standaloneRoot, "dl-standalone-nc-g55")).includes("Setup 2 (G55)"));
-  assert(collectText(findHeadById(standaloneRoot, "dl-standalone-nc-ots")).includes("Program Tool List & WIPS-R Offsets"));
+
+  const secG54 = findSetupSection(standaloneRoot, "G54");
+  const secG55 = findSetupSection(standaloneRoot, "G55");
+  assert(secG54 && secG55, "Standalone sheet must render separate G54 and G55 setup cards");
+  assert(hasNodeId(secG54, "dl-standalone-nc-g54") && hasNodeId(secG54, "dl-standalone-nc-ots-g54"));
+  assert(hasNodeId(secG55, "dl-standalone-nc-g55") && hasNodeId(secG55, "dl-standalone-nc-ots-g55"));
+  const secG54Text = collectText(secG54);
+  const secG55Text = collectText(secG55);
+  const findAllNodes = (n, pred, out = []) => {
+    if (!n) return out;
+    if (pred(n)) out.push(n);
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) findAllNodes(c, pred, out);
+    }
+    return out;
+  };
+  const g54Tables = findAllNodes(secG54, (n) => n.tagName === "TABLE");
+  const g55Tables = findAllNodes(secG55, (n) => n.tagName === "TABLE");
+  assert.strictEqual(g54Tables.length, 2, "G54 section should have tool table + ops table");
+  assert.strictEqual(g55Tables.length, 2, "G55 section should have tool table + ops table");
+  const getTbodyRowFirstCells = (tbl) => {
+    const tbody = findNode(tbl, (n) => n.tagName === "TBODY");
+    return (tbody ? tbody.children : []).map((tr) => collectText(tr.children[0]).trim().split(/\\s+/)[0]);
+  };
+  const g54ToolIds = getTbodyRowFirstCells(g54Tables[0]);
+  const g54OpIds = getTbodyRowFirstCells(g54Tables[1]);
+  const g55ToolIds = getTbodyRowFirstCells(g55Tables[0]);
+  const g55OpIds = getTbodyRowFirstCells(g55Tables[1]);
+  assert(secG54Text.includes("Setup 1 (G54) Tool List & WIPS-R Length Measurement"), secG54Text);
+  assert(secG54Text.includes("Setup 1 (G54) Toolpaths"), secG54Text);
+  assert(g54ToolIds.includes("T1") && g54ToolIds.includes("T2"), "G54 tool table should include T1 and T2: " + g54ToolIds.join(","));
+  assert.deepStrictEqual(g54OpIds, ["Op1", "Op2", "Op3"]);
+  assert(secG55Text.includes("Setup 2 (G55) Tool List & WIPS-R Length Measurement"), secG55Text);
+  assert(secG55Text.includes("Setup 2 (G55) Toolpaths"), secG55Text);
+  assert(g55ToolIds.includes("T1") && !g55ToolIds.includes("T2"), "G55 tool table should only include G55 tools (T1, not T2): " + g55ToolIds.join(","));
+  assert.deepStrictEqual(g55OpIds, ["Op4", "Op5"]);
 
   app.renderStandaloneSetupSheetPage(Object.assign({}, otsExpCase, { variants: [naiveVariant, variant] }), {
     ownerPartId: "unit-dual-op",
@@ -958,9 +1053,22 @@ try {
   const g54LinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-g54");
   const g55LinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-g55");
   const otsLinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-ots");
+  const otsG54LinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-ots-g54");
+  const otsG55LinkMm = findNodeById(standaloneRoot, "dl-standalone-nc-ots-g55");
   assert(g54LinkMm && String(g54LinkMm.attrs.download || "").endsWith("_naive_opt-chipload_g54_mm.nc"));
   assert(g55LinkMm && String(g55LinkMm.attrs.download || "").endsWith("_naive_opt-chipload_g55_mm.nc"));
   assert(otsLinkMm && String(otsLinkMm.attrs.download || "").endsWith("_wips_ots_measure_mm.nc"));
+  assert(otsG54LinkMm && String(otsG54LinkMm.attrs.download || "").endsWith("_wips_ots_measure_g54_mm.nc"));
+  assert(otsG55LinkMm && String(otsG55LinkMm.attrs.download || "").endsWith("_wips_ots_measure_g55_mm.nc"));
+
+  // Setup filter tab (setupIdx: 2) renders only Setup 2 (G55)
+  app.renderStandaloneSetupSheetPage(Object.assign({}, otsExpCase, { variants: [naiveVariant, variant] }), {
+    ownerPartId: "unit-dual-op",
+    units: "inch",
+    setupIdx: 2,
+  });
+  assert.strictEqual(Boolean(findSetupSection(standaloneRoot, "G54")), false);
+  assert.strictEqual(Boolean(findSetupSection(standaloneRoot, "G55")), true);
 } finally {
   delete global.document;
 }

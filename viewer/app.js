@@ -6142,7 +6142,7 @@
     if (et === "probe") {
       return {
         mode: "spindle_probe_master",
-        label: "OMP40-2 Master WCS Probe (P9832)",
+        label: "OMP40-2 Master WCS Probe (P9995)",
       };
     }
     if (!otsEnabled) {
@@ -6489,7 +6489,7 @@
       const otsInfo = classifyOtsModeForTool(etype, dMm, true);
       const macroStrMm =
         otsInfo.mode === "spindle_probe_master"
-          ? "T" + tn + " Master OMP40-2 (G65 P9832 / P9811 / P9812)"
+          ? "T" + tn + " Master OMP40-2 (G65 P9995 A20. / A13.)"
           : "G65 P9995 A0. " +
             (otsInfo.mode === "ots_length_and_diameter" ? "B3." : "B1.") +
             " C2. T" +
@@ -6500,7 +6500,7 @@
             dMm.toFixed(2);
       const macroStrIn =
         otsInfo.mode === "spindle_probe_master"
-          ? "T" + tn + " Master OMP40-2 (G65 P9832 / P9811 / P9812)"
+          ? "T" + tn + " Master OMP40-2 (G65 P9995 A20. / A13.)"
           : "G65 P9995 A0. " +
             (otsInfo.mode === "ots_length_and_diameter" ? "B3." : "B1.") +
             " C2. T" +
@@ -9180,7 +9180,13 @@
     if (dial !== "mazak" && dial !== "rs274") {
       lines.push("%");
     }
-    const oWord = dial === "haas_ngc" ? "O01001" : "O1001";
+    const rawProgNum = Number(optCfg.programNumber);
+    const hasCustomProgNum = Number.isInteger(rawProgNum) && rawProgNum >= 1;
+    const pNumVal = hasCustomProgNum ? rawProgNum : 1001;
+    const oWord =
+      dial === "haas_ngc"
+        ? "O" + String(((pNumVal - 1) % 99999) + 1).padStart(5, "0")
+        : "O" + String(((pNumVal - 1) % 8999) + 1).padStart(4, "0");
     const safeTitle = sanitizeGcodeComment((caseData.case_id || "part") + " - " + (variant.label || "CAM"));
     if (dial !== "rs274") {
       lines.push(oWord + " (" + safeTitle + ")");
@@ -9226,6 +9232,8 @@
     } else {
       lines.push(isInch ? "G00 G17 G20 G40 G49 G80 G90 G94" : "G00 G17 G21 G40 G49 G80 G90 G94");
     }
+    lines.push(dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0");
+    if (dial === "fanuc" || dial === "makino") lines.push("G90");
 
     // Cutting tools are pre-measured ahead of time by default; only emit in-program OTS preamble if explicitly opted in
     const hasExplicitOtsOps = segs.some((s) => String(s.op_kind || "") === "ots_tool_set");
@@ -9282,6 +9290,51 @@
     const smaxFb = (caseData.stock_max_mm || [25, 20, 0]).map(Number);
     const sxFb = fmtC(Math.max(4.0, smaxFb[0] - sminFb[0]));
     const syFb = fmtC(Math.max(4.0, smaxFb[1] - sminFb[1]));
+    const resolveSideTouchZMmForSetup = (setupIdx) => {
+      const setupsArr =
+        caseData && caseData.setup_sheet && Array.isArray(caseData.setup_sheet.setups)
+          ? caseData.setup_sheet.setups
+          : [];
+      const stMatch = setupsArr.find((st) => Number(st && st.setup_index) === Number(setupIdx));
+      if (stMatch && Number.isFinite(Number(stMatch.side_touch_z_mm))) {
+        return Number(stMatch.side_touch_z_mm);
+      }
+      const whSetups =
+        (caseData && caseData.workholding && caseData.workholding.setups) || {};
+      const whSt = whSetups[String(setupIdx)] || whSetups["1"] || {};
+      const jawTop =
+        Number.isFinite(Number(whSt.jaw_top_z_mm))
+          ? Number(whSt.jaw_top_z_mm)
+          : Number(setupIdx) >= 2
+            ? -3.2
+            : sminFb[2] + 2.0;
+      return computeSafeSideTouchZMm(0.0, 3.5, jawTop, sminFb[2]);
+    };
+    const emitHaasWipsRectBlock = (wcsInfo, setupIdx, zPreMm, toolNum) => {
+      const tNumUse = Number.isFinite(Number(toolNum)) ? Math.round(Number(toolNum)) : probeToolNum;
+      const zPreVal = Number.isFinite(Number(zPreMm)) ? Number(zPreMm) : 8.0;
+      const zTravelVal = -(Math.abs(zPreVal) + 6.0);
+      const zSideVal = resolveSideTouchZMmForSetup(setupIdx);
+      lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
+      lines.push("G43 H" + tNumUse + " Z" + fmtC(zPreVal));
+      lines.push("(RECTANGLE BLOCK PROBE WITH Z - " + wcsInfo.wcs + ")");
+      lines.push("G65 P9995 W" + wcsInfo.gNum + ". A20. H" + fmtC(zTravelVal) + " (WIPS TOP Z0 PROBE)");
+      const zLine = lines.length;
+      lines.push(wcsInfo.wcs);
+      lines.push(
+        "G65 P9995 W" +
+          wcsInfo.gNum +
+          ". A13. D" +
+          sxFb +
+          " E" +
+          syFb +
+          " H [ [ " +
+          fmtC(zSideVal) +
+          " ] + [ #5083 - #5043 ] ] I0. J0. (WIPS RECT BLOCK XY CENTER)"
+      );
+      const xyLine = lines.length;
+      return { zLine, xyLine };
+    };
     const firstIsProbe =
       segs.length > 0 &&
       (String(segs[0].op_kind || "").toLowerCase() === "wips_probe" ||
@@ -9299,21 +9352,17 @@
       lines.push("(--- STEP 1 : RENISHAW OMP40-2 WCS PROBE " + initWcsInfo.wcs + " ---)");
       lines.push("T" + probeToolNum + " M06");
       lines.push(initWcsInfo.wcs);
-      lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
-      lines.push("G43 H" + probeToolNum + " Z" + fmtC(25.0));
       if (dial === "haas_ngc") {
-        lines.push("G65 P9832 (WIPS-R OMP40-2 OPTICAL PROBE ON)");
-        lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
-        lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S" + initWcsInfo.pIdx + ". (SET " + initWcsInfo.wcs + " TOP Z0 DATUM)");
-        lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S" + initWcsInfo.pIdx + ". (SET " + initWcsInfo.wcs + " X WEB CENTER)");
-        lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(-3.5) + " Q" + fmtC(5.0) + " R" + fmtC(8.0) + " S" + initWcsInfo.pIdx + ". (SET " + initWcsInfo.wcs + " Y WEB CENTER)");
-        lines.push("G65 P9995 W" + initWcsInfo.gNum + ". A20. X" + sxFb + " Y" + syFb + " Z" + fmtC(-3.5));
-        lines.push("G65 P9833 (WIPS-R OMP40-2 OPTICAL PROBE OFF)");
+        emitHaasWipsRectBlock(initWcsInfo, 1, 8.0, probeToolNum);
       } else if (dial === "rs274") {
+        lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
+        lines.push("G43 H" + probeToolNum + " Z" + fmtC(25.0));
         lines.push("G38.2 Z" + fmtC(-5.0) + " F" + fPrbSlow + " (PROBE " + initWcsInfo.wcs + " TOP Z0)");
         lines.push("G10 L20 P" + initWcsInfo.pIdx + " Z" + fmtC(0.0));
         lines.push("G00 Z" + fmtC(15.0));
       } else {
+        lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
+        lines.push("G43 H" + probeToolNum + " Z" + fmtC(25.0));
         lines.push("G65 P9832 (OMP40-2 PROBE ON)");
         lines.push("G65 P9810 Z" + fmtC(10.0) + " F" + fPrbFast);
         lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(5.0) + " S" + initWcsInfo.pIdx + ".");
@@ -9329,6 +9378,9 @@
     let curSetup = segs.length > 0 ? Number(segs[0].setup_index || 1) : 1;
     let curWorkOffset = "";
     let curOpKind = "";
+    let curIsCuttingOp = false;
+    let activeProbeMacroLines = null;
+    let probeSegCounter = 0;
     let lastModal = "";
     let lastFeedStr = "";
 
@@ -9340,15 +9392,18 @@
       const nextOpKind = String(s.op_kind || "");
 
       if (nextSetup !== curSetup && curTool > 0) {
-        if (info.cancelSmooth) lines.push(info.cancelSmooth);
-        lines.push("M09");
-        lines.push("M05");
+        if (curIsCuttingOp) {
+          if (info.cancelSmooth) lines.push(info.cancelSmooth);
+          lines.push("M09");
+          lines.push("M05");
+        }
         lines.push(dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0");
         if (dial === "fanuc" || dial === "makino") lines.push("G90");
         lines.push("M00 (OP2 FLIP PART 180 DEG IN " + sanitizeGcodeComment(nextWcs) + " SOFT JAWS)");
         curSetup = nextSetup;
         curTool = -1; // Force tool offset re-activation on Op2
         curOpKind = "";
+        curIsCuttingOp = false;
       } else {
         curSetup = nextSetup;
       }
@@ -9358,9 +9413,11 @@
 
       if (nextTool !== curTool || nextWcs !== curWorkOffset || otsTransitionToCut || enterOts) {
         if (curTool > 0 && nextTool !== curTool) {
-          if (info.cancelSmooth) lines.push(info.cancelSmooth);
-          lines.push("M09");
-          lines.push("M05");
+          if (curIsCuttingOp) {
+            if (info.cancelSmooth) lines.push(info.cancelSmooth);
+            lines.push("M09");
+            lines.push("M05");
+          }
           lines.push(dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0");
           if (dial === "fanuc" || dial === "makino") lines.push("G90");
         }
@@ -9392,22 +9449,44 @@
               : "Y";
           const sjUAx = sjClampAx === "X" ? "Y" : "X";
           const sjUSpan = Number((caseData && caseData.workholding && caseData.workholding.jaw_width_mm) || 152.4);
-          lines.push("G43 H" + nextTool + " Z" + fmtC(25.0));
           if (dial === "haas_ngc") {
-            lines.push("G65 P9832 (ACTIVATE SPINDLE PROBE)");
             if (isSjProbe) {
+              const initX = s.start && s.start[0] !== undefined ? s.start[0] : 0.0;
+              const initY = s.start && s.start[1] !== undefined ? s.start[1] : 0.0;
+              lines.push("G90 G00 X" + fmtC(initX) + " Y" + fmtC(initY));
+              lines.push("G43 H" + nextTool + " Z" + fmtC(8.0));
+              lines.push("G65 P9832 (ACTIVATE SPINDLE PROBE)");
               lines.push("G65 P9811 Z0.0 Q" + fmtC(10.0) + " S" + nextWcsInfo.pIdx + ". (SET " + nextWcsInfo.wcs + " FIXED SOFT-JAW Z0)");
+              const zLineSj = lines.length;
               lines.push("G65 P9812 " + sjUAx + fmtC(sjUSpan) + " Z" + fmtC(-3.5) + " Q" + fmtC(10.0) + " R" + fmtC(6.0) + " S" + nextWcsInfo.pIdx + ". (SET " + nextWcsInfo.wcs + " SOFT-JAW " + sjUAx + " WEB)");
               lines.push("G65 P9812 " + sjClampAx + fmtC(sjGapMm) + " Q" + fmtC(10.0) + " S" + nextWcsInfo.pIdx + ". (SET " + nextWcsInfo.wcs + " PRELOAD GAP " + sjClampAx + " SLOT CENTER)");
+              const xyLineSj = lines.length;
               lines.push("G65 P9833 (DEACTIVATE SPINDLE PROBE)");
+              activeProbeMacroLines = { zLine: zLineSj, xyLine: xyLineSj };
             } else {
-              lines.push("G65 P9995 W" + nextWcsInfo.gNum + ". A20. (WIPS AUTO WCS PROBE)");
+              const zInitMm = s.start && s.start[2] !== undefined ? Number(s.start[2]) : 8.0;
+              activeProbeMacroLines = emitHaasWipsRectBlock(nextWcsInfo, nextSetup, Math.max(8.0, zInitMm), nextTool);
             }
           } else if (dial === "rs274") {
+            lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
+            lines.push("G43 H" + nextTool + " Z" + fmtC(25.0));
             lines.push("G10 L20 P" + nextWcsInfo.pIdx + " X0.0 Y0.0 Z0.0 (SET " + nextWcsInfo.wcs + " DATUM)");
+            activeProbeMacroLines = null;
           } else {
-            lines.push("(SPINDLE PROBE CALIBRATE " + nextWcs + ")");
+            const zSideOther = resolveSideTouchZMmForSetup(nextSetup);
+            lines.push("G90 G00 X" + fmtC(0.0) + " Y" + fmtC(0.0));
+            lines.push("G43 H" + nextTool + " Z" + fmtC(8.0));
+            lines.push("G65 P9832 (OMP40-2 PROBE ON)");
+            lines.push("G65 P9811 Z" + fmtC(0.0) + " Q" + fmtC(10.0) + " S" + nextWcsInfo.pIdx + ".");
+            const zLineOth = lines.length;
+            lines.push("G65 P9812 X" + sxFb + " Z" + fmtC(zSideOther) + " Q" + fmtC(10.0) + " R" + fmtC(6.0) + " S" + nextWcsInfo.pIdx + ".");
+            lines.push("G65 P9812 Y" + syFb + " Z" + fmtC(zSideOther) + " Q" + fmtC(10.0) + " R" + fmtC(6.0) + " S" + nextWcsInfo.pIdx + ".");
+            const xyLineOth = lines.length;
+            lines.push("G65 P9833 (OMP40-2 PROBE OFF)");
+            activeProbeMacroLines = { zLine: zLineOth, xyLine: xyLineOth };
           }
+          probeSegCounter = 0;
+          curIsCuttingOp = false;
         } else if (isOtsOp) {
           const dMm = Number(tSpec.diameter_mm || 5.0);
           const stkMm = Number(tSpec.holder_bottom_mm || 28.0);
@@ -9443,6 +9522,8 @@
           } else {
             lines.push("G65 P9857 " + bArg + " T" + nextTool + ". D" + fmtC(dMm) + " (OTS SET H" + nextTool + ")");
           }
+          activeProbeMacroLines = null;
+          curIsCuttingOp = false;
         } else {
           const rpm = Math.min(
             Math.round(maxRpmCap),
@@ -9452,6 +9533,8 @@
           lines.push("G43 H" + nextTool + " Z" + fmtC(s.start && s.start[2] !== undefined ? s.start[2] : 15.0));
           lines.push("M08");
           if (smoothCmd) lines.push(smoothCmd);
+          activeProbeMacroLines = null;
+          curIsCuttingOp = true;
         }
         curTool = nextTool;
         curWorkOffset = nextWcs;
@@ -9464,6 +9547,23 @@
 
       if (String(s.class || "") === "tool_change") {
         const ln = lines.length;
+        segToLine[i] = ln;
+        if (!lineToSeg.has(ln)) lineToSeg.set(ln, i);
+        continue;
+      }
+
+      const isProbeSeg =
+        curOpKind === "wips_probe" ||
+        nextTool === probeToolNum ||
+        nextTool >= 90 ||
+        String(s.entity_type || "").toLowerCase() === "probe";
+      if (isProbeSeg && dial !== "rs274" && activeProbeMacroLines) {
+        const zEndVal = s.end && s.end[2] !== undefined ? Number(s.end[2]) : 0.0;
+        const ln =
+          probeSegCounter < 3 || Math.abs(zEndVal) <= 0.5
+            ? activeProbeMacroLines.zLine
+            : activeProbeMacroLines.xyLine;
+        probeSegCounter += 1;
         segToLine[i] = ln;
         if (!lineToSeg.has(ln)) lineToSeg.set(ln, i);
         continue;
@@ -9541,9 +9641,11 @@
       }
     }
 
-    if (info.cancelSmooth) lines.push(info.cancelSmooth);
-    lines.push("M09");
-    lines.push("M05");
+    if (curIsCuttingOp) {
+      if (info.cancelSmooth) lines.push(info.cancelSmooth);
+      lines.push("M09");
+      lines.push("M05");
+    }
     lines.push(dial === "fanuc" || dial === "makino" ? "G28 G91 Z0.0" : "G90 G53 G00 Z0.0");
     if (dial === "fanuc" || dial === "makino") lines.push("G90");
     lines.push("M30");
@@ -9635,6 +9737,18 @@
     });
     const skipFallbackProbe = scope === "custom" ? !Boolean(opts.includeAutoProbe) : false;
 
+    const baseProgNum = Number(
+      (caseData && caseData.setup_sheet && caseData.setup_sheet.program_number) || 1001
+    );
+    const progNumber =
+      Number.isInteger(baseProgNum) && baseProgNum >= 1
+        ? scope === "g55"
+          ? baseProgNum + 1
+          : baseProgNum
+        : scope === "g55"
+          ? 1002
+          : 1001;
+
     const prog = synthesizeClientGcode(caseData, filteredVariant, dial, u, {
       stockMaterialId: opts.stockMaterialId,
       speedPolicy: opts.speedPolicy,
@@ -9643,6 +9757,7 @@
       maxSpindleRpm: opts.maxSpindleRpm,
       minSpindleRpm: opts.minSpindleRpm,
       probeToolNumber: opts.probeToolNumber,
+      programNumber: progNumber,
       skipFallbackProbe,
     });
 
@@ -17193,6 +17308,13 @@
     const setups = Array.isArray(sheet.setups) ? sheet.setups : [];
     const toolsSched = Array.isArray(sheet.tools_schedule) ? sheet.tools_schedule : [];
     const derivedOps = deriveCaseOperations(caseData, variant);
+    const activeSetupIdxRaw = Number(options.setupIdx !== undefined ? options.setupIdx : 0);
+    const activeSetupIdx =
+      setups.length > 1 &&
+      Number.isInteger(activeSetupIdxRaw) &&
+      setups.some((s) => Number(s.setup_index || 1) === activeSetupIdxRaw)
+        ? activeSetupIdxRaw
+        : 0;
     state.currentCase = caseData;
     state.currentVariant = variant;
     state.operations = derivedOps;
@@ -17244,6 +17366,7 @@
       const nVid = (nextOpts && nextOpts.variantId !== undefined) ? nextOpts.variantId : vp.variantId;
       const nPol = (nextOpts && nextOpts.policy !== undefined) ? nextOpts.policy : vp.policyId;
       const nAggr = (nextOpts && nextOpts.aggr !== undefined) ? nextOpts.aggr : state.aggressiveness;
+      const nSetupIdx = (nextOpts && nextOpts.setupIdx !== undefined) ? Number(nextOpts.setupIdx) : activeSetupIdx;
       if (typeof window !== "undefined" && window.history && window.history.replaceState && rawPartId) {
         const nextUrl = buildSetupSheetUrl(window.location.pathname || "/", rawPartId, {
           units: nUnits,
@@ -17261,6 +17384,7 @@
         variantId: nVid,
         policy: nPol,
         aggr: nAggr,
+        setupIdx: nSetupIdx,
       });
     };
 
@@ -17389,6 +17513,107 @@
         el("span", { className: "standalone-kv-val", text: value }),
       ]);
 
+    const hasAllCuttingTools = toolsSched.some((t) => !isProbeToolRecord(t));
+    let headerAllOtsLink = null;
+    if (setups.length > 1 && hasAllCuttingTools) {
+      const allOtsExport = buildOtsToolMeasureGcodeExport(caseData, activeDialect, curUnits, { variant });
+      headerAllOtsLink = buildStandaloneGcodeDownloadLink(
+        "dl-standalone-nc-ots",
+        "Download All Tools Measure (" + dialExt + ")",
+        allOtsExport,
+        "ots_measure"
+      );
+    }
+
+    const activeMach =
+      sheet.machine ||
+      caseData.machine_config ||
+      (caseData.cad_metadata && caseData.cad_metadata.machine_config) ||
+      state.machineConfig;
+    let machSubSection = null;
+    if (activeMach && typeof activeMach === "object") {
+      const trav =
+        Array.isArray(activeMach.travel_xyz_mm) && activeMach.travel_xyz_mm.length === 3
+          ? activeMach.travel_xyz_mm
+          : [406.4, 304.8, 254.0];
+      const fmtTravel =
+        trav.map((d) => (isIn ? (Number(d || 0) / INCH_MM).toFixed(2) : Number(d || 0).toFixed(1))).join(" \u00d7 ") +
+        (isIn ? " in" : " mm");
+      machSubSection = el("div", { className: "standalone-subblock" }, [
+        el("div", { className: "standalone-subhead" }, [
+          el("h3", {
+            className: "standalone-subtitle",
+            text: "Machine Configuration \u2014 " + String(activeMach.label || "Haas Mini Mill"),
+          }),
+          el("span", {
+            className: "standalone-badge",
+            text:
+              String(activeMach.spindle_taper || "CT40") +
+              " \u00b7 " +
+              String(activeMach.tool_changer_capacity || 10) +
+              "T ATC \u00b7 Probe T" +
+              String(activeMach.probe_tool_number || activeProbeTool),
+          }),
+        ]),
+        el("div", { className: "standalone-kv-grid" }, [
+          kvBox(
+            "Spindle Speed Envelope",
+            Math.round(Number(activeMach.min_rpm || 100)) +
+              " \u2013 " +
+              Math.round(Number(activeMach.max_rpm || 5000)) +
+              " RPM"
+          ),
+          kvBox(
+            "Spindle Power / Torque",
+            Number(activeMach.spindle_power_kw || 5.6).toFixed(1) +
+              " kW \u00b7 " +
+              Number(activeMach.max_machine_torque_nm || 45).toFixed(1) +
+              " Nm"
+          ),
+          kvBox(
+            "Max Feed / Rapid XY",
+            formatFeedRate(Number(activeMach.max_feed_mm_s || 50), curUnits) +
+              " \u00b7 " +
+              formatFeedRate(Number(activeMach.rapid_xy_mm_s || 150), curUnits)
+          ),
+          kvBox("Axis Travel (X \u00d7 Y \u00d7 Z)", fmtTravel),
+        ]),
+      ]);
+    }
+
+    let setupFilterTabsEl = null;
+    if (setups.length > 1) {
+      const tabButtons = [
+        (() => {
+          const bAll = el("button", {
+            type: "button",
+            className: activeSetupIdx === 0 ? "btn btn-tiny btn-active" : "btn btn-tiny",
+            text: "All Setups (G54 + G55)",
+          });
+          bAll.addEventListener("click", () => rerenderWithUrl({ setupIdx: 0 }));
+          return bAll;
+        })(),
+        ...setups.map((st) => {
+          const sIdx = Number(st.setup_index || 1);
+          const sWcs = String(st.work_offset || (sIdx >= 2 ? "G55" : "G54"));
+          const bSt = el("button", {
+            type: "button",
+            className: activeSetupIdx === sIdx ? "btn btn-tiny btn-active" : "btn btn-tiny",
+            text:
+              "Setup " +
+              sIdx +
+              " (" +
+              sWcs +
+              "): " +
+              (sIdx >= 2 ? "Post-Flip Re-Probe" : "Initial Step-1 Probe"),
+          });
+          bSt.addEventListener("click", () => rerenderWithUrl({ setupIdx: sIdx }));
+          return bSt;
+        }),
+      ];
+      setupFilterTabsEl = el("div", { className: "setup-stage-tabs no-print" }, tabButtons);
+    }
+
     const headerCard = el("section", { className: "standalone-card" }, [
       el("div", { className: "standalone-card-head" }, [
         el("div", {}, [
@@ -17404,14 +17629,21 @@
               (sheet.stock_material_label ? " \u00b7 " + String(sheet.stock_material_label) : ""),
           }),
         ]),
-        el("span", {
-          className: "standalone-badge",
-          text: isSoftJawFixture
-            ? "OP2 SOFT JAWS (G56)"
-            : setups.length >= 2
-              ? setups.length + " SETUPS (G54 + G55)"
-              : "1 SETUP (G54)",
-        }),
+        el(
+          "div",
+          { className: "standalone-card-head-right" },
+          [
+            el("span", {
+              className: "standalone-badge",
+              text: isSoftJawFixture
+                ? "OP2 SOFT JAWS (G56)"
+                : setups.length >= 2
+                  ? setups.length + " SETUPS (G54 + G55)"
+                  : "1 SETUP (G54)",
+            }),
+            headerAllOtsLink,
+          ].filter(Boolean)
+        ),
       ]),
       el("div", { className: "standalone-kv-grid" }, [
         kvBox("Strategy & Speed Policy", vp.badgeText),
@@ -17426,11 +17658,129 @@
             (sheet.probe_tools_in_program ? "In-Program OTS" : "Pre-Measured OTS Offsets")
         ),
       ]),
-    ]);
+      machSubSection,
+      setupFilterTabsEl,
+    ].filter(Boolean));
 
     const cards = [toolbar, headerCard];
 
-    for (const st of setups) {
+    const fmtDiaTool = (mmVal) => {
+      const v = Number(mmVal || 0);
+      return isIn ? (v / INCH_MM).toFixed(4) + '"' : v.toFixed(2) + " mm";
+    };
+    const fmtLenTool = (mmVal) => formatLength(Number(mmVal || 0), curUnits, 1, 3);
+
+    const buildToolScheduleRow = (t, usedOpsOverride) => {
+      const isPrb = isProbeToolRecord(t);
+      const effG = getEffectiveToolGeometry(t);
+      const usedOpsList = Array.isArray(usedOpsOverride) ? usedOpsOverride : t.used_in_ops || [];
+      const geomText = isPrb
+        ? fmtDiaTool(t.diameter_mm || 6.0) +
+          " Ruby \u00b7 Stickout " +
+          fmtLenTool(effG.stickout_mm) +
+          " \u00b7 Shaft " +
+          fmtDiaTool(effG.shank_diameter_mm)
+        : fmtDiaTool(t.diameter_mm) +
+          " \u00b7 " +
+          effG.flutes +
+          " FL \u00b7 LOC " +
+          fmtLenTool(effG.flute_length_mm) +
+          " \u00b7 Stickout " +
+          fmtLenTool(effG.stickout_mm);
+      const geomSub = isPrb
+        ? String(pkg.spindle_probe_holder || "CAT40 OMP40-2")
+        : "Exposed Shaft: " +
+          fmtLenTool(effG.exposed_shank_mm) +
+          " \u00b7 OAL: " +
+          fmtLenTool(effG.overall_length_mm) +
+          " \u00b7 Shank: " +
+          fmtDiaTool(effG.shank_diameter_mm);
+      const badgeCls = isPrb
+        ? "ots-badge ots-badge-probe"
+        : t.ots_mode === "ots_length_and_diameter"
+          ? "ots-badge ots-badge-rot"
+          : "ots-badge ots-badge-len";
+      const badgeShort = isPrb
+        ? "OMP40-2 WCS"
+        : t.ots_mode === "ots_length_and_diameter"
+          ? "OTS Len+Dia (B3)"
+          : "OTS Len (B1)";
+      return el("tr", {}, [
+        el("td", {}, [
+          el("div", { className: "standalone-mono", text: "T" + t.tool_number }),
+          el("div", { className: "standalone-sub", text: String(t.offset_registers || "") }),
+        ]),
+        el("td", {}, [
+          el("div", { text: String(t.label || "") }),
+          el("div", {
+            className: "standalone-sub",
+            text:
+              String(t.holder_label || "") +
+              (usedOpsList.length > 0 ? " \u00b7 Used: " + usedOpsList.join(", ") : ""),
+          }),
+        ]),
+        el("td", {}, [
+          el("div", { className: "standalone-mono", text: geomText }),
+          el("div", { className: "standalone-sub", text: geomSub }),
+        ]),
+        el("td", {}, [
+          el("span", { className: badgeCls, text: badgeShort }),
+          el("div", {
+            className: "standalone-sub standalone-mono",
+            text: String(isIn ? t.ots_macro_preview_in || t.ots_macro_preview || "" : t.ots_macro_preview_mm || t.ots_macro_preview || ""),
+          }),
+        ]),
+      ]);
+    };
+
+    const buildOpsTableEl = (opsList, includeSetupCol) =>
+      el("table", { className: "standalone-table" }, [
+        el("thead", {}, [
+          el(
+            "tr",
+            {},
+            [
+              el("th", { text: "Op" }),
+              includeSetupCol ? el("th", { text: "Setup / WCS" }) : null,
+              el("th", { text: "Tool" }),
+              el("th", { text: "Toolpath / Operation" }),
+              el("th", { text: "Est. Time" }),
+            ].filter(Boolean)
+          ),
+        ]),
+        el(
+          "tbody",
+          {},
+          opsList.map((op) =>
+            el(
+              "tr",
+              {},
+              [
+                el("td", { className: "standalone-mono" }, [
+                  el("div", { className: "standalone-op-cell" }, [
+                    el("span", { className: "op-swatch op-swatch-" + Number(op.colorIdx || 0) }),
+                    el("span", { text: "Op" + op.opIndex }),
+                  ]),
+                ]),
+                includeSetupCol
+                  ? el("td", { className: "standalone-mono", text: "Setup " + op.setupIndex + " (" + op.workOffset + ")" })
+                  : null,
+                el("td", { className: "standalone-mono", text: "T" + op.toolNumber + " \u00b7 " + String(op.toolLabel || "") }),
+                el("td", {}, [
+                  el("div", { text: String(op.shortKind || op.opKind || "") }),
+                  op.notes ? el("div", { className: "standalone-sub", text: String(op.notes) }) : null,
+                ]),
+                el("td", { className: "standalone-mono", text: op.durationS.toFixed(1) + "s" }),
+              ].filter(Boolean)
+            )
+          )
+        ),
+      ]);
+
+    const visibleSetups =
+      activeSetupIdx > 0 ? setups.filter((s) => Number(s.setup_index || 1) === activeSetupIdx) : setups;
+
+    for (const st of visibleSetups) {
       const whm = computeSetupWorkholdingMetrics(sheet, st);
       const isOp2 = Number(st.setup_index || 1) >= 2;
       const wcs = String(st.work_offset || (isOp2 ? "G55" : "G54"));
@@ -17501,205 +17851,257 @@
         setupScope
       );
 
-      cards.push(
-        el("section", { className: "standalone-card" }, [
-          el("div", { className: "standalone-card-head" }, [
-            el("div", {}, [
-              el("h2", {
-                className: "standalone-title",
-                text:
-                  "Setup " +
-                  st.setup_index +
-                  " (" +
-                  wcs +
-                  ") \u2014 " +
-                  (isOp2 ? "Post-Flip Re-Probe" : isSoftJawFixture ? "Soft Jaw Carving" : "Initial Step-1 Probe"),
-              }),
-              el("p", { className: "standalone-sub", text: String(st.vise_configuration || "Kurt DX6 Vise") }),
-            ]),
-            el(
-              "div",
-              { className: "standalone-card-head-right" },
-              [
-                el("span", { className: "standalone-badge", text: String(st.stage_badge || (wcs + " PROBE")) }),
-                setupDlLink,
-              ].filter(Boolean)
-            ),
-          ]),
-          el("div", { className: "standalone-kv-grid" }, [
-            kvBox(wcs + " WCS Datum Origin", "Top-Center (X0, Y0, Z0)"),
-            kvBox("Pre-Run OMP40-2 Tip Pos", preTipText),
-            kvBox(
-              "Side Web Touch Z (Safe)",
-              "Z " +
-                formatCoord(st.side_touch_z_mm !== undefined ? st.side_touch_z_mm : -3.5, curUnits) +
-                " (> Jaw " +
-                formatCoord(st.jaw_top_z_mm !== undefined ? st.jaw_top_z_mm : -5.0, curUnits) +
-                ")"
-            ),
-            kvBox(
-              "Clamping Face (Jaw Height)",
-              formatLength(whm.jawHeightMm, curUnits, 2, 3) + " (Bite " + formatLength(whm.gripZMm, curUnits, 2, 3) + ")"
-            ),
-            kvBox("Stock Top Above Vise Top", formatLength(whm.stockAboveViseMm, curUnits, 2, 3) + stickoutSub),
-            kvBox(
-              whm.isSoftJawSetup ? "Workholding Seating" : "Recommended Parallels (Target " + formatLength(whm.exactParallelMm, curUnits, 2, 3) + ")",
-              recParText
-            ),
-          ]),
-          el("div", { className: "setup-diagram-wrap" }, [
-            buildSetupSheetDiagramSvg(sheet, st),
-            el("div", { className: "setup-diagram-caption" }, [
-              el("div", { className: "setup-diagram-caption-par", text: parLine }),
-              el("div", { className: "setup-diagram-caption-note", text: noteLine }),
-            ]),
-          ]),
-          el(
-            "ol",
-            { className: "standalone-checklist" },
-            checklistItems.map((line) => el("li", { text: String(line) }))
-          ),
-        ])
-      );
-    }
+      const setupIdxNum = Number(st.setup_index || 1);
+      const setupOps =
+        setups.length <= 1
+          ? derivedOps
+          : derivedOps.filter(
+              (op) =>
+                Number(op.setupIndex || 1) === setupIdxNum ||
+                String(op.workOffset || "").toUpperCase() === wcsUpper
+            );
+      const setupDurS = setupOps.reduce((acc, o) => acc + Number(o.durationS || 0), 0);
 
-    if (toolsSched.length > 0) {
-      const toolTableRows = toolsSched.map((t) => {
-        const isPrb = isProbeToolRecord(t);
-        const effG = getEffectiveToolGeometry(t);
-        const fmtDia = (mmVal) => {
-          const v = Number(mmVal || 0);
-          return isIn ? (v / INCH_MM).toFixed(4) + '"' : v.toFixed(2) + " mm";
-        };
-        const fmtLen = (mmVal) => formatLength(Number(mmVal || 0), curUnits, 1, 3);
-        const geomText = isPrb
-          ? fmtDia(t.diameter_mm || 6.0) +
-            " Ruby \u00b7 Stickout " +
-            fmtLen(effG.stickout_mm) +
-            " \u00b7 Shaft " +
-            fmtDia(effG.shank_diameter_mm)
-          : fmtDia(t.diameter_mm) +
-            " \u00b7 " +
-            effG.flutes +
-            " FL \u00b7 LOC " +
-            fmtLen(effG.flute_length_mm) +
-            " \u00b7 Stickout " +
-            fmtLen(effG.stickout_mm);
-        const geomSub = isPrb
-          ? String(pkg.spindle_probe_holder || "CAT40 OMP40-2")
-          : "Exposed Shaft: " +
-            fmtLen(effG.exposed_shank_mm) +
-            " \u00b7 OAL: " +
-            fmtLen(effG.overall_length_mm) +
-            " \u00b7 Shank: " +
-            fmtDia(effG.shank_diameter_mm);
-        return el("tr", {}, [
-          el("td", {}, [
-            el("div", { className: "standalone-mono", text: "T" + t.tool_number }),
-            el("div", { className: "standalone-sub", text: String(t.offset_registers || "") }),
-          ]),
-          el("td", {}, [
-            el("div", { text: String(t.label || "") }),
-            el("div", {
-              className: "standalone-sub",
-              text: String(t.holder_label || "") + " \u00b7 Used: " + (t.used_in_ops || []).join(", "),
-            }),
-          ]),
-          el("td", {}, [
-            el("div", { className: "standalone-mono", text: geomText }),
-            el("div", { className: "standalone-sub", text: geomSub }),
-          ]),
-          el("td", {}, [
-            el("div", {
-              className: "standalone-mono",
-              text: String(
-                isPrb ? "OMP40-2 WCS" : t.ots_mode === "ots_length_and_diameter" ? "OTS Len+Dia (B3)" : "OTS Len (B1)"
-              ),
-            }),
-            el("div", {
-              className: "standalone-sub",
-              text: String(isIn ? t.ots_macro_preview_in || t.ots_macro_preview || "" : t.ots_macro_preview_mm || t.ots_macro_preview || ""),
-            }),
-          ]),
-        ]);
-      });
-      const otsExport = buildOtsToolMeasureGcodeExport(caseData, activeDialect, curUnits, { variant });
-      const otsDlLink = buildStandaloneGcodeDownloadLink(
-        "dl-standalone-nc-ots",
-        "Download Tool Probe (" + dialExt + ")",
-        otsExport,
-        "ots_measure"
-      );
-      cards.push(
-        el("section", { className: "standalone-card" }, [
-          el("div", { className: "standalone-card-head" }, [
+      const setupToolNumSet = new Set();
+      const setupUsedOpsByTool = new Map();
+      for (const op of setupOps) {
+        const tn = Number(op.toolNumber || 1);
+        setupToolNumSet.add(tn);
+        if (!setupUsedOpsByTool.has(tn)) setupUsedOpsByTool.set(tn, []);
+        setupUsedOpsByTool.get(tn).push("Op" + op.opIndex + " (" + String(op.workOffset || wcsUpper) + ")");
+      }
+      let setupTools = [];
+      if (setups.length <= 1) {
+        setupTools = toolsSched;
+      } else if (setupToolNumSet.size > 0) {
+        setupTools = toolsSched.filter((t) => setupToolNumSet.has(Number(t.tool_number)));
+      } else {
+        setupTools = toolsSched.filter((t) =>
+          (t.used_in_ops || []).some((lbl) => String(lbl).toUpperCase().indexOf(wcsUpper) >= 0)
+        );
+        if (setupTools.length === 0 && setupIdxNum === 1) setupTools = toolsSched;
+      }
+      const setupCuttingToolNums = setupTools
+        .filter((t) => !isProbeToolRecord(t))
+        .map((t) => Number(t.tool_number));
+      const setupOtsExport =
+        setupCuttingToolNums.length > 0
+          ? buildOtsToolMeasureGcodeExport(caseData, activeDialect, curUnits, {
+              variant,
+              selectedToolNumbers: setupCuttingToolNums,
+              scopeSlug: setups.length > 1 ? "_" + wcsSlug : "",
+              setupLabelSuffix: "Setup " + setupIdxNum + " (" + wcsUpper + ")",
+            })
+          : null;
+      const setupOtsDlLink = setupOtsExport
+        ? buildStandaloneGcodeDownloadLink(
+            setups.length > 1 ? "dl-standalone-nc-ots-" + wcsSlug : "dl-standalone-nc-ots",
+            "Download " + wcsUpper + " Tool Measure (" + dialExt + ")",
+            setupOtsExport,
+            "ots_measure"
+          )
+        : null;
+
+      const setupSubParts = [String(st.vise_configuration || "Kurt DX6 Vise")];
+      if (setupTools.length > 0) setupSubParts.push(setupTools.length + " tools");
+      if (setupOps.length > 0) {
+        setupSubParts.push(setupOps.length + " ops \u00b7 Est. " + setupDurS.toFixed(1) + "s");
+      }
+
+      const setupCardChildren = [
+        el("div", { className: "standalone-card-head" }, [
+          el("div", {}, [
             el("h2", {
               className: "standalone-title",
-              text: "Program Tool List & WIPS-R Offsets (" + toolsSched.length + " Tools)",
+              text:
+                "Setup " +
+                st.setup_index +
+                " (" +
+                wcs +
+                ") \u2014 " +
+                (isOp2 ? "Post-Flip Re-Probe" : isSoftJawFixture ? "Soft Jaw Carving" : "Initial Step-1 Probe"),
             }),
-            el(
-              "div",
-              { className: "standalone-card-head-right" },
-              [
-                el("span", {
-                  className: "standalone-badge",
-                  text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
-                }),
-                otsDlLink,
-              ].filter(Boolean)
-            ),
+            el("p", { className: "standalone-sub", text: setupSubParts.join(" \u00b7 ") }),
           ]),
-          el("table", { className: "standalone-table" }, [
-            el("thead", {}, [
-              el("tr", {}, [
-                el("th", { text: "Tool / Reg" }),
-                el("th", { text: "Tool & Holder (Used In)" }),
-                el("th", { text: "Cutter & Shaft Geometry" }),
-                el("th", { text: "WIPS-R Calibration" }),
-              ]),
+          el(
+            "div",
+            { className: "standalone-card-head-right" },
+            [
+              el("span", { className: "standalone-badge", text: String(st.stage_badge || (wcs + " PROBE")) }),
+              setupDlLink,
+            ].filter(Boolean)
+          ),
+        ]),
+        el("div", { className: "standalone-kv-grid" }, [
+          kvBox(wcs + " WCS Datum Origin", "Top-Center (X0, Y0, Z0)"),
+          kvBox("Pre-Run OMP40-2 Tip Pos", preTipText),
+          kvBox(
+            "Side Web Touch Z (Safe)",
+            "Z " +
+              formatCoord(st.side_touch_z_mm !== undefined ? st.side_touch_z_mm : -3.5, curUnits) +
+              " (> Jaw " +
+              formatCoord(st.jaw_top_z_mm !== undefined ? st.jaw_top_z_mm : -5.0, curUnits) +
+              ")"
+          ),
+          kvBox(
+            "Clamping Face (Jaw Height)",
+            formatLength(whm.jawHeightMm, curUnits, 2, 3) + " (Bite " + formatLength(whm.gripZMm, curUnits, 2, 3) + ")"
+          ),
+          kvBox("Stock Top Above Vise Top", formatLength(whm.stockAboveViseMm, curUnits, 2, 3) + stickoutSub),
+          kvBox(
+            whm.isSoftJawSetup ? "Workholding Seating" : "Recommended Parallels (Target " + formatLength(whm.exactParallelMm, curUnits, 2, 3) + ")",
+            recParText
+          ),
+        ]),
+        el("div", { className: "setup-diagram-wrap" }, [
+          buildSetupSheetDiagramSvg(sheet, st),
+          el("div", { className: "setup-diagram-caption" }, [
+            el("div", { className: "setup-diagram-caption-par", text: parLine }),
+            el("div", { className: "setup-diagram-caption-note", text: noteLine }),
+          ]),
+        ]),
+        el(
+          "ol",
+          { className: "standalone-checklist" },
+          checklistItems.map((line) => el("li", { text: String(line) }))
+        ),
+      ];
+
+      if (setupTools.length > 0) {
+        const setupToolRows = setupTools.map((t) =>
+          buildToolScheduleRow(t, setupUsedOpsByTool.get(Number(t.tool_number)))
+        );
+        setupCardChildren.push(
+          el("div", { className: "standalone-subblock" }, [
+            el("div", { className: "standalone-subhead" }, [
+              el("h3", {
+                className: "standalone-subtitle",
+                text:
+                  "Setup " +
+                  setupIdxNum +
+                  " (" +
+                  wcsUpper +
+                  ") Tool List & WIPS-R Length Measurement (" +
+                  setupTools.length +
+                  " Tools \u00b7 " +
+                  setupCuttingToolNums.length +
+                  " Cutting)",
+              }),
+              el(
+                "div",
+                { className: "standalone-card-head-right" },
+                [
+                  el("span", {
+                    className: "standalone-badge",
+                    text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
+                  }),
+                  setupOtsDlLink,
+                ].filter(Boolean)
+              ),
             ]),
-            el("tbody", {}, toolTableRows),
-          ]),
-        ])
+            el("table", { className: "standalone-table" }, [
+              el("thead", {}, [
+                el("tr", {}, [
+                  el("th", { text: "Tool / Reg" }),
+                  el("th", { text: "Tool & Holder (Used In " + wcsUpper + ")" }),
+                  el("th", { text: "Cutter & Shaft Geometry" }),
+                  el("th", { text: "WIPS-R Calibration" }),
+                ]),
+              ]),
+              el("tbody", {}, setupToolRows),
+            ]),
+          ])
+        );
+      }
+
+      if (setupOps.length > 0) {
+        setupCardChildren.push(
+          el("div", { className: "standalone-subblock" }, [
+            el("div", { className: "standalone-subhead" }, [
+              el("h3", {
+                className: "standalone-subtitle",
+                text: "Setup " + setupIdxNum + " (" + wcsUpper + ") Toolpaths (" + setupOps.length + " Ops)",
+              }),
+              el("span", {
+                className: "standalone-badge",
+                text: "Est. " + wcsUpper + " " + formatTime(setupDurS) + " (" + setupDurS.toFixed(1) + "s)",
+              }),
+            ]),
+            buildOpsTableEl(setupOps, false),
+          ])
+        );
+      }
+
+      cards.push(
+        el(
+          "section",
+          {
+            className: "standalone-card standalone-setup-section",
+            "data-setup-index": String(setupIdxNum),
+            "data-work-offset": wcsUpper,
+          },
+          setupCardChildren
+        )
       );
     }
 
-    if (derivedOps.length > 0) {
-      const opTableRows = derivedOps.map((op) =>
-        el("tr", {}, [
-          el("td", { className: "standalone-mono", text: "Op" + op.opIndex }),
-          el("td", { className: "standalone-mono", text: "Setup " + op.setupIndex + " (" + op.workOffset + ")" }),
-          el("td", { className: "standalone-mono", text: "T" + op.toolNumber + " \u00b7 " + String(op.toolLabel || "") }),
-          el("td", {}, [
-            el("div", { text: String(op.shortKind || op.opKind || "") }),
-            op.notes ? el("div", { className: "standalone-sub", text: String(op.notes) }) : null,
-          ]),
-          el("td", { className: "standalone-mono", text: op.durationS.toFixed(1) + "s" }),
-        ])
-      );
-      cards.push(
-        el("section", { className: "standalone-card" }, [
-          el("div", { className: "standalone-card-head" }, [
-            el("h2", { className: "standalone-title", text: "Operations Sequence (" + derivedOps.length + " Ops)" }),
-            el("span", {
-              className: "standalone-badge",
-              text: "Est. Total " + derivedOps.reduce((acc, o) => acc + Number(o.durationS || 0), 0).toFixed(1) + "s",
-            }),
-          ]),
-          el("table", { className: "standalone-table" }, [
-            el("thead", {}, [
-              el("tr", {}, [
-                el("th", { text: "Op" }),
-                el("th", { text: "Setup / WCS" }),
-                el("th", { text: "Tool" }),
-                el("th", { text: "Operation / Notes" }),
-                el("th", { text: "Est. Time" }),
-              ]),
+    if (setups.length === 0) {
+      if (toolsSched.length > 0) {
+        const otsExport = buildOtsToolMeasureGcodeExport(caseData, activeDialect, curUnits, { variant });
+        const otsDlLink = buildStandaloneGcodeDownloadLink(
+          "dl-standalone-nc-ots",
+          "Download Tool Probe (" + dialExt + ")",
+          otsExport,
+          "ots_measure"
+        );
+        cards.push(
+          el("section", { className: "standalone-card" }, [
+            el("div", { className: "standalone-card-head" }, [
+              el("h2", {
+                className: "standalone-title",
+                text: "Program Tool List & WIPS-R Offsets (" + toolsSched.length + " Tools)",
+              }),
+              el(
+                "div",
+                { className: "standalone-card-head-right" },
+                [
+                  el("span", {
+                    className: "standalone-badge",
+                    text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
+                  }),
+                  otsDlLink,
+                ].filter(Boolean)
+              ),
             ]),
-            el("tbody", {}, opTableRows),
-          ]),
-        ])
-      );
+            el("table", { className: "standalone-table" }, [
+              el("thead", {}, [
+                el("tr", {}, [
+                  el("th", { text: "Tool / Reg" }),
+                  el("th", { text: "Tool & Holder (Used In)" }),
+                  el("th", { text: "Cutter & Shaft Geometry" }),
+                  el("th", { text: "WIPS-R Calibration" }),
+                ]),
+              ]),
+              el("tbody", {}, toolsSched.map((t) => buildToolScheduleRow(t, null))),
+            ]),
+          ])
+        );
+      }
+
+      if (derivedOps.length > 0) {
+        cards.push(
+          el("section", { className: "standalone-card" }, [
+            el("div", { className: "standalone-card-head" }, [
+              el("h2", { className: "standalone-title", text: "Operations Sequence (" + derivedOps.length + " Ops)" }),
+              el("span", {
+                className: "standalone-badge",
+                text: "Est. Total " + derivedOps.reduce((acc, o) => acc + Number(o.durationS || 0), 0).toFixed(1) + "s",
+              }),
+            ]),
+            buildOpsTableEl(derivedOps, true),
+          ])
+        );
+      }
     }
 
     root.replaceChildren(...cards);

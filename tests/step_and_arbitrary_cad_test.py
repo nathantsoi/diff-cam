@@ -223,12 +223,15 @@ def test_probing_dual_setup_6_dialects_and_3d_ball_scallop() -> None:
         assert len(seg_map) == len(opt_segs)
         assert all(1 <= ln <= line_count for ln in seg_map)
 
-    # Haas WIPS-R probes ONLY the workpiece (G54 & G55 OMP40-2); pre-measured tools are NOT probed in-program
+    # Haas WIPS-R probes ONLY the workpiece (G54 & G55 OMP40-2 Rectangle Block); pre-measured tools are NOT probed in-program
     haas_txt = res_op2.gcode_by_dialect["haas_ngc"]["text"]
     assert "G65 P9995 A0." not in haas_txt
-    assert haas_txt.count("G65 P9832") == 2  # once for G54 Step 1, once for G55 post-flip!
-    assert "G65 P9995 W54. A20." in haas_txt
-    assert "G65 P9995 W55. A20." in haas_txt
+    assert "G65 P9832" not in haas_txt and "G65 P9833" not in haas_txt
+    assert "G65 P9810" not in haas_txt and "G65 P9811" not in haas_txt and "G65 P9812" not in haas_txt
+    assert "G65 P9995 W54. A20. H-" in haas_txt
+    assert "G65 P9995 W54. A13. D" in haas_txt and "#5083 - #5043" in haas_txt
+    assert "G65 P9995 W55. A20. H-" in haas_txt
+    assert "G65 P9995 W55. A13. D" in haas_txt
     # RS274 uses G38.2 touch probe + G10 L20 on workpiece (no G10 L1 per-tool probing)
     assert "G38.2" in res_op2.gcode_by_dialect["rs274"]["text"]
     assert "G10 L1" not in res_op2.gcode_by_dialect["rs274"]["text"]

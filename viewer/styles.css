@@ -3101,6 +3101,71 @@ body.setup-sheet-standalone #export-nc-modal {
   color: #475569;
 }
 
+.standalone-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.standalone-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-top: 1px solid #e2e8f0;
+  padding-top: 10px;
+}
+
+.standalone-subtitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.standalone-op-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.standalone-sheet .setup-stage-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.standalone-sheet .ots-badge {
+  display: inline-block;
+  margin-bottom: 3px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.standalone-sheet .ots-badge-probe {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+
+.standalone-sheet .ots-badge-rot {
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+
+.standalone-sheet .ots-badge-len {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
 /* --- DiffCAM vs Naive CAM Optimization Mode Comparison Page --- */
 .cmp-tab-head-row {
   display: flex;
@@ -3744,5 +3809,16 @@ body.compare-standalone .modal-backdrop {
     break-inside: avoid;
     page-break-inside: avoid;
     border-color: #94a3b8;
+  }
+
+  .standalone-setup-section + .standalone-setup-section {
+    break-before: page;
+    page-break-before: always;
+  }
+
+  .standalone-subhead,
+  .setup-diagram-wrap {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }

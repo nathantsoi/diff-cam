@@ -43,6 +43,7 @@ from cam.dialects.base import (
     len_out,
     posted_work_vector,
     sanitize_comment,
+    xy_words,
 )
 from cam.gcode_parser import _typed_plane_axes
 from cam.posts import UnsupportedPostError
@@ -260,15 +261,16 @@ def _emit_probing_cycle(
     lines.append(f"T{t_num} M6")
     lines.append(work_offset)
     lines.append("G90 G0 X0.0 Y0.0")
-    lines.append(f"G43 H{t_num} Z{z_safe_out}")
+    lines.append(f"G43 H{t_num} Z{z_approach_out if dialect_id == 'haas_ngc' else z_safe_out}")
 
     if dialect_id == "haas_ngc":
+        z_travel_out = fmt_real(float(len_out(-(10.0 + 6.0), cfg)), xyz_p, force_decimal=True)
         lines.extend(
             [
-                "G65 P9832 (WIPS PROBE ON)",
-                f"G65 P9810 Z{z_approach_out} F{f_probe} (PROTECTED POSITIONING)",
-                f"G65 P9995 W{w_num}. A20. X{sx_out} Y{sy_out} Z{z_web_depth_out} (RECTANGULAR STOCK + Z DATUM)",
-                "G65 P9833 (WIPS PROBE OFF)",
+                f"(RECTANGLE BLOCK PROBE WITH Z - {work_offset})",
+                f"G65 P9995 W{w_num}. A20. H{z_travel_out} (WIPS TOP Z0 PROBE)",
+                work_offset,
+                f"G65 P9995 W{w_num}. A13. D{sx_out} E{sy_out} H [ [ {z_web_depth_out} ] + [ #5083 - #5043 ] ] I0. J0. (WIPS RECT BLOCK XY CENTER)",
             ]
         )
     elif dialect_id == "rs274":
@@ -580,6 +582,8 @@ def format_multitool_program(
             if rpm_int > 0 and not is_probe_op:
                 lines.append(f"S{fmt_int(rpm_int, name='S')} M3")
                 spindle_active = True
+            if is_probe_op:
+                lines.append(f"G90 G0 {xy_words(float(init_out[0]), float(init_out[1]), xyz_p, force_decimal=True)}")
             lines.append(f"G43 H{fmt_int(t_num, name='H')} Z{z_init_str}")
             if is_probe_op:
                 lines.extend(
@@ -588,6 +592,7 @@ def format_multitool_program(
                         dialect_id=dialect_id,
                         work_offset=wcs,
                         setup_index=int(op.setup_index),
+                        probe_gap_mm=soft_jaw_spacer_gap_mm,
                     )
                 )
             elif is_ots_op:
@@ -621,10 +626,52 @@ def format_multitool_program(
                 flat_segment_lines.append(atc_action_line)
         prev_viewer_tool = t_num
 
+        op_seg_lines: List[int] = []
+        if is_probe_op and dialect_id != "rs274":
+            op_side_z = (
+                float(op.side_touch_z_mm)
+                if op.side_touch_z_mm is not None
+                else min(
+                    (float(s.end_mm[2]) for s in op.motion_plan.segments if s.kind != C.SegmentKind.RAPID),
+                    default=-float(eff_probing.spindle_probe.side_touch_depth_mm),
+                )
+            )
+            probe_lines = probe_driver.emit_wcs_probe_off_and_update_lines(
+                config=eff_probing,
+                dialect_id=dialect_id,
+                work_offset=wcs,
+                setup_index=int(op.setup_index),
+                stock_dims_mm=stock_dims_mm,
+                side_touch_z_mm=op_side_z,
+                machine_cfg=cfg,
+                xyz_p=xyz_p,
+                probe_gap_mm=soft_jaw_spacer_gap_mm,
+                clamp_axis=soft_jaw_clamp_axis,
+                z_pre_position_mm=float(init_work[2]),
+            )
+            first_probe_line = len(lines) + 1
+            lines.extend(probe_lines)
+            z_probe_line = first_probe_line
+            xy_probe_line = first_probe_line
+            for idx_pl, pl_txt in enumerate(probe_lines):
+                if "A20." in pl_txt or "P9811" in pl_txt:
+                    z_probe_line = first_probe_line + idx_pl
+                    break
+            for idx_pl, pl_txt in enumerate(probe_lines):
+                if "A13." in pl_txt or "P9812" in pl_txt:
+                    xy_probe_line = first_probe_line + idx_pl
+                    break
+            for idx_seg, seg in enumerate(op.motion_plan.segments):
+                seg_line_no = z_probe_line if (idx_seg < 3 or abs(float(seg.end_mm[2])) <= 0.5) else xy_probe_line
+                op_seg_lines.append(seg_line_no)
+                flat_segment_lines.append(seg_line_no)
+                viewer_segment_lines.append(seg_line_no)
+            per_op_segment_lines.append(tuple(op_seg_lines))
+            continue
+
         # Rapid to initial state XYZ
         lines.append(f"G0 {axis_words(init_out, xyz_p, force_decimal=True)}")
 
-        op_seg_lines: List[int] = []
         last_linear_kind: Optional[C.SegmentKind] = C.SegmentKind.RAPID
         last_f_str: Optional[str] = None
 
