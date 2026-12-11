@@ -14,6 +14,10 @@ uv run python -m algorithms.optimize --cpu --iters 20 --steps 16 \
 uv run python -m pytest -q
 ```
 
+To bring up the 3D simulator viewer with [Airfield](https://airfield.io), run
+`airfield project up simulator` and open http://127.0.0.1:8765/ (stop with
+`airfield project down simulator`; see `plans/simulator.yaml`).
+
 Use a new output directory for each run. The random initialization is a smoke
 example. To refine an existing CAM seed, add `--initial seed.npy`: a finite
 `(N, 3)` array of tool-tip positions normalized by the one-inch stock box.

@@ -1,0 +1,6 @@
+kind: project
+name: diffcam
+version: 0.1.0
+# Airfield requires a distro on the project marker. No DiffCAM package uses a
+# ROS container: the simulator plan runs on the host through `uv run`.
+ros_distro: jazzy

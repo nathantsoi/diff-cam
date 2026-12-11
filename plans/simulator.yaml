@@ -1,0 +1,18 @@
+# Bring up the DiffCAM Manufacture Simulator: `airfield project up simulator`
+# Open http://127.0.0.1:8765/ ; stop with `airfield project down simulator`.
+# Host panes only (no containers). Override the run with DIFFCAM_RUN_DIR / DIFFCAM_PORT.
+name: simulator
+pre_window: export DIFFCAM_RUN_DIR=${DIFFCAM_RUN_DIR:-runs/pub-v2-20261110} DIFFCAM_PORT=${DIFFCAM_PORT:-8765}
+windows:
+  - name: simulator
+    layout: main-horizontal
+    panes:
+      # Export viewer bundles on first use, then serve on loopback. No bare `uv sync`:
+      # it would strip optional extras (e.g. `optim`) from the shared .venv; `uv run` syncs inexactly.
+      # Airfield emits this line unquoted into tmuxinator YAML: it must not start with `{`, `[`, `&`, `*`, `!`.
+      # `a || b && c` groups as `(a || b) && c` in sh.
+      - >-
+        test -f "$DIFFCAM_RUN_DIR/simulator_viewer/manifest.json" ||
+        uv run python scripts/export_simulator_bundles.py --run-dir "$DIFFCAM_RUN_DIR" &&
+        uv run python scripts/serve_simulator.py --run-dir "$DIFFCAM_RUN_DIR" --port "$DIFFCAM_PORT"
+      -
