@@ -638,7 +638,41 @@ assert.strictEqual(whm.jawHeightMm, 44.45);
 assert.strictEqual(whm.stockAboveViseMm, 10.5);
 assert.strictEqual(whm.recInLabel, '1-5/8"');
 assert.strictEqual(whm.recMmLabel, "42 mm");
-assert(md.includes("Clamping Face (Jaw Height)") && md.includes("Stock Top Above Vise Top") && md.includes("Recommended Parallels"));
+assert(md.includes("Clamping Face (Jaw Height)") && md.includes("Stock Top Above Vise Top") && md.includes("Abs. Min Above Vise (0-Margin)") && md.includes("Recommended Parallels"));
+const whmCutMin = app.computeSetupWorkholdingMetrics(
+  { stock_dims_mm: [66.04, 38.1, 12.7], probe_package: { stylus_diameter_mm: 6.0 } },
+  { setup_index: 1, work_offset: "G54", clamping_axis: "Y", jaw_opening_mm: 38.1, side_touch_z_mm: -3.5 },
+  {
+    caseData: { tools_table: { "1": { tool_number: 1, diameter_mm: 12.7 }, "5": { tool_number: 5, diameter_mm: 6.35 } } },
+    variant: {
+      plan: {
+        segments: [
+          { setup_index: 1, work_offset: "G54", tool_number: 1, start: [0, 15.0, -6.579], end: [0, 16.0, -6.579] },
+          { setup_index: 1, work_offset: "G54", tool_number: 5, start: [0, 0.0, 0.0], end: [0, 0.0, -8.48] },
+        ],
+      },
+    },
+  }
+);
+assert.strictEqual(whmCutMin.absMinAboveViseMm, 6.579);
+assert.strictEqual(whmCutMin.absMinLimiter, "T1");
+assert.strictEqual(whmCutMin.deepestJawCutTool, "T1");
+const whmProbeMin = app.computeSetupWorkholdingMetrics(
+  { stock_dims_mm: [66.04, 38.1, 12.7], probe_package: { stylus_diameter_mm: 6.0 } },
+  { setup_index: 2, work_offset: "G55", clamping_axis: "Y", jaw_opening_mm: 32.97, side_touch_z_mm: -3.5 },
+  {
+    caseData: { tools_table: { "1": { tool_number: 1, diameter_mm: 12.7 } } },
+    variant: {
+      plan: {
+        segments: [
+          { setup_index: 2, work_offset: "G55", tool_number: 1, start: [0, 15.0, -6.121], end: [0, 16.0, -6.121] },
+        ],
+      },
+    },
+  }
+);
+assert.strictEqual(whmProbeMin.absMinAboveViseMm, 6.5);
+assert.strictEqual(whmProbeMin.absMinLimiter, "Probe");
 
 // 10. Filtered G-code export by G54, G55, Both, or individual toolpath
 const expBoth = app.buildFilteredGcodeExport(dualCase, variant, "haas_ngc", "inch", { scope: "all", probeToolNumber: 10 });
@@ -1011,8 +1045,24 @@ try {
   assert(secG54 && secG55, "Standalone sheet must render separate G54 and G55 setup cards");
   assert(hasNodeId(secG54, "dl-standalone-nc-g54") && hasNodeId(secG54, "dl-standalone-nc-ots-g54"));
   assert(hasNodeId(secG55, "dl-standalone-nc-g55") && hasNodeId(secG55, "dl-standalone-nc-ots-g55"));
+  const g54HeadRight = findNode(findHeadById(secG54, "dl-standalone-nc-g54"), (n) =>
+    String(n.className || "").split(/\\s+/).includes("standalone-card-head-right")
+  );
+  const g55HeadRight = findNode(findHeadById(secG55, "dl-standalone-nc-g55"), (n) =>
+    String(n.className || "").split(/\\s+/).includes("standalone-card-head-right")
+  );
+  const g54HeadIds = (g54HeadRight ? g54HeadRight.children : []).map((c) => c && c.attrs && c.attrs.id).filter(Boolean);
+  const g55HeadIds = (g55HeadRight ? g55HeadRight.children : []).map((c) => c && c.attrs && c.attrs.id).filter(Boolean);
+  assert.deepStrictEqual(g54HeadIds, ["dl-standalone-nc-ots-g54", "dl-standalone-nc-g54"]);
+  assert.deepStrictEqual(g55HeadIds, ["dl-standalone-nc-ots-g55", "dl-standalone-nc-g55"]);
   const secG54Text = collectText(secG54);
   const secG55Text = collectText(secG55);
+  assert(secG54Text.includes("PART ZERO SET") && secG54Text.includes("[POSITION]"), secG54Text);
+  assert(secG54Text.toLowerCase().includes("manually probe") && secG54Text.includes("Do NOT use [PART ZERO SET] for Z"), secG54Text);
+  assert(secG54Text.includes("Abs. Min Above Vise (0-Margin)"), secG54Text);
+  assert(secG55Text.includes("PART ZERO SET") && secG55Text.includes("[POSITION]"), secG55Text);
+  assert(secG55Text.toLowerCase().includes("manually probe") && secG55Text.includes("Do NOT use [PART ZERO SET] for Z"), secG55Text);
+  assert(secG55Text.includes("Abs. Min Above Vise (0-Margin)"), secG55Text);
   const findAllNodes = (n, pred, out = []) => {
     if (!n) return out;
     if (pred(n)) out.push(n);

@@ -6290,7 +6290,7 @@
             " mm parallels in Kurt DX6 (" +
             Number(s1Wh.grip_z_mm || 2.0).toFixed(1) +
             " mm grip bite); tap down flush.",
-          "Handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm (+0.39 in) above top surface; set rough initial G54 XYZ.",
+          "First part: manually probe G54 (Z + XY Rectangle Block) via the Haas WIPS GUI before running the program. For rough G54 XY seeding on subsequent parts, handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm (+0.39 in) above top surface; highlight G54 X under [OFFSET] → Work tab, press [PART ZERO SET] (press again on Y), and confirm G54 X/Y cells update immediately to Machine X/Y and [POSITION] → Work reads X 0.000, Y 0.000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
           "Press Cycle Start: " + prbTag + " OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
         checklist_mm: [
@@ -6306,7 +6306,7 @@
             " mm parallels in Kurt DX6 (" +
             Number(s1Wh.grip_z_mm || 2.0).toFixed(1) +
             " mm grip bite); tap down flush.",
-          "Handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm above top surface; set rough initial G54 XYZ.",
+          "First part: manually probe G54 (Z + XY Rectangle Block) via the Haas WIPS GUI before running the program. For rough G54 XY seeding on subsequent parts, handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±5 mm XY and Z = +10 mm above top surface; highlight G54 X under [OFFSET] → Work tab, press [PART ZERO SET] (press again on Y), and confirm G54 X/Y cells update immediately to Machine X/Y and [POSITION] → Work reads X 0.000, Y 0.000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
           "Press Cycle Start: " + prbTag + " OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
         checklist_in: [
@@ -6322,7 +6322,7 @@
             " in parallels in Kurt DX6 (" +
             (Number(s1Wh.grip_z_mm || 2.0) / INCH_MM).toFixed(3) +
             " in grip bite); tap down flush.",
-          "Handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±0.20 in XY and Z = +0.394 in above top surface; set rough initial G54 XYZ.",
+          "First part: manually probe G54 (Z + XY Rectangle Block) via the Haas WIPS GUI before running the program. For rough G54 XY seeding on subsequent parts, handle-jog " + prbTag + " OMP40-2 ruby tip over billet top-center within ±0.20 in XY and Z = +0.394 in above top surface; highlight G54 X under [OFFSET] → Work tab, press [PART ZERO SET] (press again on Y), and confirm G54 X/Y cells update immediately to Machine X/Y and [POSITION] → Work reads X 0.0000, Y 0.0000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
           "Press Cycle Start: " + prbTag + " OMP40-2 probes exact G54 Z0 and XY billet web center as Step 1, then immediately begins Op1 cutting using pre-measured tool offsets.",
         ],
       },
@@ -6368,31 +6368,31 @@
         checklist: [
           "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
           "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat faces +Z) and torque into G55 soft-jaw pocket.",
-          "Verify G55 rough seed is within ±5 mm of flipped center (side touches clear soft jaws at Z = " +
+          "First flipped part: manually probe G55 (Z + XY Rectangle Block) via the Haas WIPS GUI before running Op2. Verify G55 rough seed is within ±5 mm of flipped center (side touches clear soft jaws at Z = " +
             zSideS2.toFixed(2) +
             " mm > jaw top " +
             jawTopS2.toFixed(2) +
-            " mm).",
+            " mm); set rough G55 XY via [OFFSET] → Work → G55 X/Y → [PART ZERO SET] and confirm G55 cells update and [POSITION] → Work reads X 0.000, Y 0.000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
           "Press Cycle Start: " + prbTag + " OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
         checklist_mm: [
           "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
           "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat faces +Z) and torque into G55 soft-jaw pocket.",
-          "Verify G55 rough seed is within ±5 mm of flipped center (side touches clear soft jaws at Z = " +
+          "First flipped part: manually probe G55 (Z + XY Rectangle Block) via the Haas WIPS GUI before running Op2. Verify G55 rough seed is within ±5 mm of flipped center (side touches clear soft jaws at Z = " +
             zSideS2.toFixed(2) +
             " mm > jaw top " +
             jawTopS2.toFixed(2) +
-            " mm).",
+            " mm); set rough G55 XY via [OFFSET] → Work → G55 X/Y → [PART ZERO SET] and confirm G55 cells update and [POSITION] → Work reads X 0.000, Y 0.000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
           "Press Cycle Start: " + prbTag + " OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
         checklist_in: [
           "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and clean G55 contoured 6061 soft jaws.",
           "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat faces +Z) and torque into G55 soft-jaw pocket.",
-          "Verify G55 rough seed is within ±0.20 in of flipped center (side touches clear soft jaws at Z = " +
+          "First flipped part: manually probe G55 (Z + XY Rectangle Block) via the Haas WIPS GUI before running Op2. Verify G55 rough seed is within ±0.20 in of flipped center (side touches clear soft jaws at Z = " +
             (zSideS2 / INCH_MM).toFixed(4) +
             " in > jaw top " +
             (jawTopS2 / INCH_MM).toFixed(4) +
-            " in).",
+            " in); set rough G55 XY via [OFFSET] → Work → G55 X/Y → [PART ZERO SET] and confirm G55 cells update and [POSITION] → Work reads X 0.0000, Y 0.0000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
           "Press Cycle Start: " + prbTag + " OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2.",
         ],
       });
@@ -6606,9 +6606,14 @@
     mm: v,
   }));
 
-  function computeSetupWorkholdingMetrics(sheet, setupObj) {
+  function computeSetupWorkholdingMetrics(sheet, setupObj, opts) {
     const st = setupObj || {};
     const sh = sheet || {};
+    const opt = opts || {};
+    const curCase =
+      opt.caseData || (typeof state !== "undefined" && state.currentCase) || null;
+    const curVariant =
+      opt.variant || (typeof state !== "undefined" && state.currentVariant) || null;
     const isSoftJawSetup = Number(st.setup_index || 1) >= 2 && Number(st.parallel_height_mm || 0) <= 0;
     const jawHeightMm = Number(st.jaw_height_mm || 44.45);
     const gripZMm = Number(st.grip_z_mm !== undefined ? st.grip_z_mm : isSoftJawSetup ? 4.0 : 2.0);
@@ -6663,6 +6668,84 @@
         ? Number(st.recommended_parallel_stickout_mm)
         : Math.max(0.0, stockHeightMm - recMmGripMm);
 
+    // Compute exact 0-margin minimum allowed stock stickout above vise jaws:
+    // max(|deepest Z crossing jaw footprint|, |probe ruby-ball bottom during side touch|).
+    const sideTouchZMm = Number(st.side_touch_z_mm !== undefined ? st.side_touch_z_mm : -3.5);
+    const probeStylusRadMm = 0.5 * Number((sh.probe_package && sh.probe_package.stylus_diameter_mm) || 6.0);
+    const probeBottomZMm = sideTouchZMm - probeStylusRadMm;
+    const setupIdx = Number(st.setup_index || 1);
+    const wcsUpper = String(st.work_offset || (setupIdx >= 2 ? "G55" : "G54")).toUpperCase();
+    const totalSetups = Array.isArray(sh.setups) ? sh.setups.length : 1;
+    const clampAxis = String(
+      st.clamping_axis || (curCase && curCase.workholding && curCase.workholding.clamping_axis) || "Y"
+    ).toUpperCase();
+    const axIdx = clampAxis === "X" ? 0 : 1;
+    const jawHalfSpanMm =
+      0.5 *
+      Math.max(
+        1.0,
+        Number(st.jaw_opening_mm || (stockDims ? stockDims[axIdx] : 38.1))
+      );
+    const toolDiaByNum = new Map();
+    if (curCase && curCase.tools_table) {
+      const tblList = Array.isArray(curCase.tools_table)
+        ? curCase.tools_table
+        : Object.values(curCase.tools_table);
+      for (const tr of tblList) {
+        if (!tr) continue;
+        const tn = Number(tr.tool_number || tr.t_number || 0);
+        const td = Number(tr.diameter_mm || 0);
+        if (tn > 0 && td > 0) toolDiaByNum.set(tn, td);
+      }
+    }
+    if (Array.isArray(sh.tools_schedule)) {
+      for (const tr of sh.tools_schedule) {
+        if (!tr) continue;
+        const tn = Number(tr.tool_number || 0);
+        const td = Number(tr.diameter_mm || 0);
+        if (tn > 0 && td > 0 && !toolDiaByNum.has(tn)) toolDiaByNum.set(tn, td);
+      }
+    }
+    const segs =
+      (curVariant && curVariant.plan && Array.isArray(curVariant.plan.segments) && curVariant.plan.segments) || [];
+    let deepestJawCutZMm = 0.0;
+    let deepestJawCutTool = null;
+    for (const seg of segs) {
+      if (!seg) continue;
+      const opK = String(seg.op_kind || seg.kind || "").toLowerCase();
+      const entT = String(seg.entity_type || "").toLowerCase();
+      if (opK === "wips_probe" || entT === "probe") continue;
+      const segSetup = Number(seg.setup_index || 1);
+      const segWcs = String(seg.work_offset || "").toUpperCase();
+      const inThisSetup =
+        totalSetups <= 1 || segSetup === setupIdx || (segWcs && segWcs === wcsUpper);
+      if (!inThisSetup) continue;
+      const tNum = Number(seg.tool_number || 1);
+      const tDiaMm = Number(seg.tool_diameter_mm || toolDiaByNum.get(tNum) || 12.7);
+      const rMm = 0.5 * Math.max(0.1, tDiaMm);
+      const pts = [seg.start, seg.end];
+      for (const pt of pts) {
+        if (!Array.isArray(pt) || pt.length < 3) continue;
+        const z = Number(pt[2]);
+        const vCoord = Number(pt[axIdx]);
+        if (!Number.isFinite(z) || !Number.isFinite(vCoord)) continue;
+        if (z < 0.0 && Math.abs(vCoord) + rMm > jawHalfSpanMm - 0.5) {
+          if (z < deepestJawCutZMm) {
+            deepestJawCutZMm = z;
+            deepestJawCutTool = "T" + Math.round(tNum);
+          }
+        }
+      }
+    }
+    const cutAbsMinMm = deepestJawCutZMm < 0.0 ? Math.abs(deepestJawCutZMm) : 0.0;
+    const probeAbsMinMm = Math.abs(probeBottomZMm);
+    let absMinAboveViseMm =
+      st.abs_min_above_vise_mm !== undefined && cutAbsMinMm === 0.0
+        ? Math.max(0.0, Number(st.abs_min_above_vise_mm))
+        : Math.max(cutAbsMinMm, probeAbsMinMm);
+    const absMinLimiter =
+      cutAbsMinMm >= probeAbsMinMm && deepestJawCutTool ? deepestJawCutTool : "Probe";
+
     return {
       isSoftJawSetup,
       jawHeightMm: Number(jawHeightMm.toFixed(3)),
@@ -6670,6 +6753,11 @@
       stockHeightMm: Number(stockHeightMm.toFixed(3)),
       jawTopZMm: Number(jawTopZMm.toFixed(3)),
       stockAboveViseMm: Number(stockAboveViseMm.toFixed(3)),
+      absMinAboveViseMm: Number(absMinAboveViseMm.toFixed(3)),
+      absMinLimiter,
+      deepestJawCutZMm: Number(deepestJawCutZMm.toFixed(3)),
+      deepestJawCutTool,
+      probeBottomZMm: Number(probeBottomZMm.toFixed(3)),
       exactParallelMm: Number(exactParallelMm.toFixed(3)),
       recInLabel,
       recInMm: Number(recInMm.toFixed(3)),
@@ -6680,6 +6768,49 @@
       recMmGripMm: Number(recMmGripMm.toFixed(3)),
       recMmStickoutMm: Number(recMmStickoutMm.toFixed(3)),
     };
+  }
+
+  function formatAbsMinAboveViseDetail(whm, u) {
+    if (!whm) return "-";
+    const parts = [];
+    if (whm.deepestJawCutTool) {
+      const cutPart = whm.deepestJawCutTool + " " + formatCoord(whm.deepestJawCutZMm, u);
+      const prbPart = "Probe " + formatCoord(whm.probeBottomZMm, u);
+      if (whm.absMinLimiter === "Probe") {
+        parts.push(prbPart, cutPart);
+      } else {
+        parts.push(cutPart, prbPart);
+      }
+    } else {
+      parts.push("Probe " + formatCoord(whm.probeBottomZMm, u));
+    }
+    return formatLength(whm.absMinAboveViseMm, u, 2, 3) + " (" + parts.join(" · ") + ")";
+  }
+
+  function augmentChecklistWithPartZeroSet(items, wcs, _probeToolNum, isInch) {
+    const raw = Array.isArray(items) ? items.map((s) => String(s)) : [];
+    const wcsTag = String(wcs || "G54").toUpperCase();
+    const zeroRead = isInch ? "X 0.0000, Y 0.0000" : "X 0.000, Y 0.000";
+    if (raw.some((s) => /part zero set/i.test(s) && /manually probe/i.test(s))) return raw;
+    const note =
+      "First part: manually probe " +
+      wcsTag +
+      " (Z + XY) via the Haas WIPS GUI before running the program. For rough " +
+      wcsTag +
+      " XY seeding via [OFFSET] → Work → [PART ZERO SET] (X, then Y), confirm it took when " +
+      wcsTag +
+      " X/Y cells update to Machine X/Y and [POSITION] → Work reads " +
+      zeroRead +
+      ". WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.";
+    const roughIdx = raw.findIndex((s) => /rough|handle-jog|seed/i.test(s));
+    if (roughIdx >= 0) {
+      return raw.map((s, i) => (i === roughIdx ? s.replace(/\.$/, "") + ". " + note : s));
+    }
+    const cycleIdx = raw.findIndex((s) => /press cycle start/i.test(s));
+    if (cycleIdx >= 0) {
+      return raw.slice(0, cycleIdx).concat([note], raw.slice(cycleIdx));
+    }
+    return raw.concat([note]);
   }
 
   function formatSetupSheetMarkdown(sheet, units) {
@@ -6720,7 +6851,12 @@
       const zPreVal = isInch
         ? "+" + (Number(pStart[2] || 10.0) / INCH_MM).toFixed(3) + " in"
         : "+" + Number(pStart[2] || 10.0).toFixed(1) + " mm";
-      const checklist = isInch ? st.checklist_in || st.checklist || [] : st.checklist_mm || st.checklist || [];
+      const rawChecklist = isInch ? st.checklist_in || st.checklist || [] : st.checklist_mm || st.checklist || [];
+      const prbNumMd =
+        (sheet.machine && sheet.machine.probe_tool_number) ||
+        (typeof state !== "undefined" && state.machineConfig && state.machineConfig.probe_tool_number) ||
+        10;
+      const checklist = augmentChecklistWithPartZeroSet(rawChecklist, st.work_offset || "G54", prbNumMd, isInch);
       const whMetrics = computeSetupWorkholdingMetrics(sheet, st);
       out.push("## " + st.title);
       out.push("- Work Offset: " + st.work_offset + " | Vise: " + st.vise_configuration);
@@ -6730,6 +6866,8 @@
             formatLength(whMetrics.jawHeightMm, u, 2, 3) +
             " | Stock Top Above Vise Top: " +
             formatLength(whMetrics.stockAboveViseMm, u, 2, 3) +
+            " | Abs. Min Above Vise (0-Margin): " +
+            formatAbsMinAboveViseDetail(whMetrics, u) +
             " | Soft-Jaw Bite: " +
             formatLength(whMetrics.gripZMm, u, 2, 3)
         );
@@ -6756,7 +6894,9 @@
             formatLength(whMetrics.stockAboveViseMm, u, 2, 3) +
             " (Planned Bite: " +
             formatLength(whMetrics.gripZMm, u, 2, 3) +
-            ")"
+            ")" +
+            " | Abs. Min Above Vise (0-Margin): " +
+            formatAbsMinAboveViseDetail(whMetrics, u)
         );
         out.push(
           "- Recommended Parallels: " +
@@ -12881,7 +13021,10 @@
 
         // Key Part-to-Probe Positioning & Workholding / Parallels Grid
         (() => {
-          const whm = computeSetupWorkholdingMetrics(sheet, activeSetup);
+          const whm = computeSetupWorkholdingMetrics(sheet, activeSetup, {
+            variant: state.currentVariant,
+            caseData: state.currentCase,
+          });
           const recParText = whm.isSoftJawSetup
             ? "Soft Jaws · Bite " + formatLength(whm.gripZMm, uSheet, 2, 3)
             : isInSheet
@@ -12948,7 +13091,14 @@
               el("span", { className: "setup-kv-label", text: "Stock Top Above Vise Top" }),
               el("span", {
                 className: "setup-kv-val setup-kv-cyan",
-                text: formatLength(whm.stockAboveViseMm, uSheet, 2, 3) + stickoutSub,
+                text:
+                  formatLength(whm.stockAboveViseMm, uSheet, 2, 3) +
+                  stickoutSub +
+                  " · Abs. Min: " +
+                  formatLength(whm.absMinAboveViseMm, uSheet, 2, 3) +
+                  " (" +
+                  whm.absMinLimiter +
+                  ")",
               }),
             ]),
             el("div", { className: "setup-kv-box" }, [
@@ -12966,30 +13116,39 @@
 
         // 2-Panel Positioning Diagram (Top XY + Front XZ) + Wrapping Caption Box
         (() => {
-          const whmCap = computeSetupWorkholdingMetrics(sheet, activeSetup);
+          const whmCap = computeSetupWorkholdingMetrics(sheet, activeSetup, {
+            variant: state.currentVariant,
+            caseData: state.currentCase,
+          });
           const isOp2Cap = Number(activeSetup.setup_index || 1) >= 2;
           const wcsCap = String(activeSetup.work_offset || (isOp2Cap ? "G55" : "G54"));
           const preZCap = Number((activeSetup.probe_start_xyz_mm && activeSetup.probe_start_xyz_mm[2]) || 10.0);
           const xyTolCap = Number(activeSetup.xy_jog_tolerance_mm || 5.0);
           const fmtCap = (mmVal) =>
             isInSheet ? (Number(mmVal || 0) / INCH_MM).toFixed(3) + " in" : Number(mmVal || 0).toFixed(2) + " mm";
-          const parLine = isOp2Cap
-            ? "Soft Jaws · Above Vise: " +
-              fmtCap(whmCap.stockAboveViseMm) +
-              " · Bite: " +
-              fmtCap(whmCap.gripZMm) +
-              " · Jaw Height: " +
-              fmtCap(whmCap.jawHeightMm)
-            : "Parallels: " +
-              (isInSheet
-                ? whmCap.recInLabel + " (" + (whmCap.recInMm / INCH_MM).toFixed(3) + " in)"
-                : whmCap.recMmLabel) +
-              " · Above Vise: " +
-              fmtCap(isInSheet ? whmCap.recInStickoutMm : whmCap.recMmStickoutMm) +
-              " · Jaw Height: " +
-              fmtCap(whmCap.jawHeightMm) +
-              " · Bite: " +
-              fmtCap(isInSheet ? whmCap.recInGripMm : whmCap.recMmGripMm);
+          const parLine =
+            (isOp2Cap
+              ? "Soft Jaws · Above Vise: " +
+                fmtCap(whmCap.stockAboveViseMm) +
+                " · Bite: " +
+                fmtCap(whmCap.gripZMm) +
+                " · Jaw Height: " +
+                fmtCap(whmCap.jawHeightMm)
+              : "Parallels: " +
+                (isInSheet
+                  ? whmCap.recInLabel + " (" + (whmCap.recInMm / INCH_MM).toFixed(3) + " in)"
+                  : whmCap.recMmLabel) +
+                " · Above Vise: " +
+                fmtCap(isInSheet ? whmCap.recInStickoutMm : whmCap.recMmStickoutMm) +
+                " · Jaw Height: " +
+                fmtCap(whmCap.jawHeightMm) +
+                " · Bite: " +
+                fmtCap(isInSheet ? whmCap.recInGripMm : whmCap.recMmGripMm)) +
+            " · Abs. Min Above Vise (0-Margin): " +
+            fmtCap(whmCap.absMinAboveViseMm) +
+            " (" +
+            whmCap.absMinLimiter +
+            ")";
           const noteLine = isOp2Cap
             ? "After M00: Flip 180° around X → Re-Probe " + wcsCap + " Top & XY"
             : isInSheet
@@ -13016,9 +13175,13 @@
         el(
           "ol",
           { className: "setup-checklist" },
-          (isInSheet
-            ? activeSetup.checklist_in || activeSetup.checklist || []
-            : activeSetup.checklist_mm || activeSetup.checklist || []
+          augmentChecklistWithPartZeroSet(
+            isInSheet
+              ? activeSetup.checklist_in || activeSetup.checklist || []
+              : activeSetup.checklist_mm || activeSetup.checklist || [],
+            activeSetup.work_offset || "G54",
+            activePrbTnum,
+            isInSheet
           ).map((line) => el("li", { text: String(line) }))
         ),
       ])
@@ -17781,7 +17944,7 @@
       activeSetupIdx > 0 ? setups.filter((s) => Number(s.setup_index || 1) === activeSetupIdx) : setups;
 
     for (const st of visibleSetups) {
-      const whm = computeSetupWorkholdingMetrics(sheet, st);
+      const whm = computeSetupWorkholdingMetrics(sheet, st, { variant, caseData });
       const isOp2 = Number(st.setup_index || 1) >= 2;
       const wcs = String(st.work_offset || (isOp2 ? "G55" : "G54"));
       const preZ = Number((st.probe_start_xyz_mm && st.probe_start_xyz_mm[2]) || 10.0);
@@ -17808,29 +17971,38 @@
           ")";
       const fmtCap = (mmVal) =>
         isIn ? (Number(mmVal || 0) / INCH_MM).toFixed(3) + " in" : Number(mmVal || 0).toFixed(2) + " mm";
-      const parLine = isOp2
-        ? "Soft Jaws \u00b7 Above Vise: " +
-          fmtCap(whm.stockAboveViseMm) +
-          " \u00b7 Bite: " +
-          fmtCap(whm.gripZMm) +
-          " \u00b7 Jaw Height: " +
-          fmtCap(whm.jawHeightMm)
-        : "Parallels: " +
-          (isIn ? whm.recInLabel + " (" + (whm.recInMm / INCH_MM).toFixed(3) + " in)" : whm.recMmLabel) +
-          " \u00b7 Above Vise: " +
-          fmtCap(isIn ? whm.recInStickoutMm : whm.recMmStickoutMm) +
-          " \u00b7 Jaw Height: " +
-          fmtCap(whm.jawHeightMm) +
-          " \u00b7 Bite: " +
-          fmtCap(isIn ? whm.recInGripMm : whm.recMmGripMm);
+      const parLine =
+        (isOp2
+          ? "Soft Jaws \u00b7 Above Vise: " +
+            fmtCap(whm.stockAboveViseMm) +
+            " \u00b7 Bite: " +
+            fmtCap(whm.gripZMm) +
+            " \u00b7 Jaw Height: " +
+            fmtCap(whm.jawHeightMm)
+          : "Parallels: " +
+            (isIn ? whm.recInLabel + " (" + (whm.recInMm / INCH_MM).toFixed(3) + " in)" : whm.recMmLabel) +
+            " \u00b7 Above Vise: " +
+            fmtCap(isIn ? whm.recInStickoutMm : whm.recMmStickoutMm) +
+            " \u00b7 Jaw Height: " +
+            fmtCap(whm.jawHeightMm) +
+            " \u00b7 Bite: " +
+            fmtCap(isIn ? whm.recInGripMm : whm.recMmGripMm)) +
+        " \u00b7 Abs. Min Above Vise (0-Margin): " +
+        fmtCap(whm.absMinAboveViseMm) +
+        " (" +
+        whm.absMinLimiter +
+        ")";
       const noteLine = isOp2
         ? "After M00: Flip 180\u00b0 around X \u2192 Re-Probe " + wcs + " Top & XY"
         : isIn
           ? "Pre-Run: Jog Ruby Tip +" + (preZ / INCH_MM).toFixed(2) + " in Over Billet Center (\u00b1" + (xyTol / INCH_MM).toFixed(2) + " in)"
           : "Pre-Run: Jog Ruby Tip +" + preZ.toFixed(0) + " mm Over Billet Center (\u00b1" + xyTol.toFixed(0) + " mm)";
-      const checklistItems = isIn
-        ? st.checklist_in || st.checklist || []
-        : st.checklist_mm || st.checklist || [];
+      const checklistItems = augmentChecklistWithPartZeroSet(
+        isIn ? st.checklist_in || st.checklist || [] : st.checklist_mm || st.checklist || [],
+        wcs,
+        activeProbeTool,
+        isIn
+      );
       const wcsUpper = wcs.toUpperCase();
       const setupScope = isSoftJawFixture ? "all" : isOp2 || wcsUpper === "G55" ? "g55" : "g54";
       const wcsSlug = wcsUpper.toLowerCase().replace(/[^a-z0-9_-]+/g, "") || (isOp2 ? "g55" : "g54");
@@ -17928,6 +18100,7 @@
             { className: "standalone-card-head-right" },
             [
               el("span", { className: "standalone-badge", text: String(st.stage_badge || (wcs + " PROBE")) }),
+              setupOtsDlLink,
               setupDlLink,
             ].filter(Boolean)
           ),
@@ -17948,6 +18121,7 @@
             formatLength(whm.jawHeightMm, curUnits, 2, 3) + " (Bite " + formatLength(whm.gripZMm, curUnits, 2, 3) + ")"
           ),
           kvBox("Stock Top Above Vise Top", formatLength(whm.stockAboveViseMm, curUnits, 2, 3) + stickoutSub),
+          kvBox("Abs. Min Above Vise (0-Margin)", formatAbsMinAboveViseDetail(whm, curUnits)),
           kvBox(
             whm.isSoftJawSetup ? "Workholding Seating" : "Recommended Parallels (Target " + formatLength(whm.exactParallelMm, curUnits, 2, 3) + ")",
             recParText
@@ -17995,8 +18169,7 @@
                     className: "standalone-badge",
                     text: sheet.probe_tools_in_program ? "IN-PROGRAM OTS" : "PRE-MEASURED G43",
                   }),
-                  setupOtsDlLink,
-                ].filter(Boolean)
+                ]
               ),
             ]),
             el("table", { className: "standalone-table" }, [

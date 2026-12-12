@@ -1123,7 +1123,7 @@ def build_setup_sheet(
             else f"Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm:g} mm ruby ball) in ATC."
         ),
         f"Seat {lx:.1f} × {ly:.1f} × {lz:.1f} mm billet on {float(s1_wh.get('parallel_height_mm', 42.45)):.2f} mm parallels in Kurt DX6 ({float(s1_wh.get('grip_z_mm', 2.0)):.1f} mm grip bite); tap down flush.",
-        f"Handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm:g} mm XY and Z = +{sp.pre_position_z_mm:g} mm (+{sp.pre_position_z_mm / INCH_MM:.2f} in) above top surface; set rough initial G54 XYZ.",
+        f"First part: manually probe G54 (Z + XY Rectangle Block) via the Haas WIPS GUI before running the program. For rough G54 XY seeding on subsequent parts, handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm:g} mm XY and Z = +{sp.pre_position_z_mm:g} mm (+{sp.pre_position_z_mm / INCH_MM:.2f} in) above top surface; highlight G54 X under [OFFSET] → Work tab, press [PART ZERO SET] (press again on Y), and confirm G54 X/Y cells update immediately to Machine X/Y and [POSITION] → Work reads X 0.000, Y 0.000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
         (
             "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting."
             if cfg.probe_tools_in_program
@@ -1137,7 +1137,7 @@ def build_setup_sheet(
             else f"Pre-measure all cutting tools ahead of time on the Renishaw OTS (store H & D offsets in tool table) and verify calibrated OMP40-2 (T{sp.tool_number}, Ø{sp.stylus_diameter_mm / INCH_MM:.3f} in ruby ball) in ATC."
         ),
         f"Seat {lx / INCH_MM:.3f} × {ly / INCH_MM:.3f} × {lz / INCH_MM:.3f} in billet on {float(s1_wh.get('parallel_height_mm', 42.45)) / INCH_MM:.3f} in parallels in Kurt DX6 ({float(s1_wh.get('grip_z_mm', 2.0)) / INCH_MM:.3f} in grip bite); tap down flush.",
-        f"Handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm / INCH_MM:.2f} in XY and Z = +{sp.pre_position_z_mm / INCH_MM:.2f} in above top surface; set rough initial G54 XYZ.",
+        f"First part: manually probe G54 (Z + XY Rectangle Block) via the Haas WIPS GUI before running the program. For rough G54 XY seeding on subsequent parts, handle-jog T{sp.tool_number} OMP40-2 ruby tip over billet top-center within ±{sp.xy_jog_tolerance_mm / INCH_MM:.2f} in XY and Z = +{sp.pre_position_z_mm / INCH_MM:.2f} in above top surface; highlight G54 X under [OFFSET] → Work tab, press [PART ZERO SET] (press again on Y), and confirm G54 X/Y cells update immediately to Machine X/Y and [POSITION] → Work reads X 0.0000, Y 0.0000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
         (
             "Press Cycle Start: OTS automatically sets length (H) & rotating diameter (D) for all cutting tools, then OMP40-2 probes exact G54 Z0 and XY web center before Op1 cutting."
             if cfg.probe_tools_in_program
@@ -1203,13 +1203,13 @@ def build_setup_sheet(
         s2_checklist_mm = [
             "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and install/clean G55 contoured 6061 soft jaws.",
             "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat now faces +Z) and torque into G55 soft-jaw pocket.",
-            f"Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm:g} mm of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2:.2f} mm > jaw top {jaw_top_s2:.2f} mm).",
+            f"First flipped part: manually probe G55 (Z + XY Rectangle Block) via the Haas WIPS GUI before running Op2. Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm:g} mm of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2:.2f} mm > jaw top {jaw_top_s2:.2f} mm); set rough G55 XY via [OFFSET] → Work → G55 X/Y → [PART ZERO SET] and confirm G55 cells update and [POSITION] → Work reads X 0.000, Y 0.000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
             f"Press Cycle Start: T{sp.tool_number} OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2 features.",
         ]
         s2_checklist_in = [
             "At M00 program stop, open Kurt DX6 jaws, clear chips with air blast, and install/clean G55 contoured 6061 soft jaws.",
             "Flip Op1-machined part 180° about the X-axis (unmachined Op1 grip hat now faces +Z) and torque into G55 soft-jaw pocket.",
-            f"Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm / INCH_MM:.2f} in of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2 / INCH_MM:.3f} in > jaw top {jaw_top_s2 / INCH_MM:.3f} in).",
+            f"First flipped part: manually probe G55 (Z + XY Rectangle Block) via the Haas WIPS GUI before running Op2. Ensure G55 rough seed is within ±{sp.xy_jog_tolerance_mm / INCH_MM:.2f} in of flipped center (Z = 0 at flipped hat top, side touches clear soft jaws at Z = {z_side_s2 / INCH_MM:.3f} in > jaw top {jaw_top_s2 / INCH_MM:.3f} in); set rough G55 XY via [OFFSET] → Work → G55 X/Y → [PART ZERO SET] and confirm G55 cells update and [POSITION] → Work reads X 0.0000, Y 0.0000. WARNING: Do NOT use [PART ZERO SET] for Z — it does not work for Z and can write a large, incorrect -Z offset.",
             f"Press Cycle Start: T{sp.tool_number} OMP40-2 automatically re-probes exact G55 Z0 and XY center before facing off the carrier hat and finishing Op2 features.",
         ]
         setups_out.append(
